@@ -27,9 +27,10 @@ every effect is journaled, browser runs get the full durability story:
 ## The pieces
 
 - [`crates/chidori-wasm`](../crates/chidori-wasm/) — the engine and replay
-  runtime behind a small wasm-bindgen boundary, plus `stripTypes()` (the same
-  oxc TypeScript stripping the native runtime uses, so browser agents are
-  written in TS).
+  runtime behind a small wasm-bindgen boundary, plus `agentBundle()`, which wraps
+  an agent source into a durable bundle. Browser agents are written in TS and
+  the engine executes TypeScript directly — as in the native runtime, there
+  is no transpile step, so the bundle carries the source exactly as written.
 - [`sdk/browser`](../sdk/browser/) — `@1kbirds/chidori-browser`, a no-build
   ESM package that presents the `chidori.*` agent API over the runtime and
   implements the host effects with browser primitives.

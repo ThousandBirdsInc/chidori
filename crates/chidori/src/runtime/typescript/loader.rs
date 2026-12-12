@@ -2,7 +2,9 @@
 //! tool loader.
 //!
 //! Given `(specifier, importer)` this resolves to an on-disk file, reads it,
-//! and returns `(module key, ES module source)`:
+//! and returns `(module key, module source)` — the source exactly as it is on
+//! disk; a `.ts`/`.tsx` module is handed to the engine as TypeScript, which
+//! it executes directly (the key's extension selects the language):
 //!
 //! - **Relative imports from agent code** keep the strict project-rooted
 //!   resolution (`resolve_relative_import`) that agent files always had.
@@ -21,11 +23,10 @@ use std::path::Path;
 
 use crate::runtime::snapshot::TypeScriptImportPolicy;
 
-use super::resolver::{ResolutionKind, Resolver, DEFAULT_CONDITIONS};
-use super::transpile::{
-    find_workspace_root, resolve_relative_import, transpile_module, TranspileOptions,
-    NODE_BUILTIN_ALLOWLIST,
+use super::imports::{
+    find_workspace_root, prepare_module, resolve_relative_import, NODE_BUILTIN_ALLOWLIST,
 };
+use super::resolver::{ResolutionKind, Resolver, DEFAULT_CONDITIONS};
 
 /// Resolve `specifier` from `importer_key`, read the module, and produce ES
 /// module source. `node:`-prefixed builtins and vendored packages must be
@@ -89,15 +90,10 @@ pub fn load_module_source(
         return Ok((key, wrap_commonjs(&src)));
     }
 
-    let js = transpile_module(
-        &resolved,
-        &src,
-        &TranspileOptions {
-            import_policy: TypeScriptImportPolicy::Node,
-        },
-    )
-    .map_err(|e| e.to_string())?;
-    Ok((key, js))
+    // Admission only (parse + import policy/resolution): the engine compiles
+    // `src` itself, TypeScript included.
+    prepare_module(&resolved, &src, TypeScriptImportPolicy::Node).map_err(|e| e.to_string())?;
+    Ok((key, src))
 }
 
 fn is_bare_specifier(specifier: &str) -> bool {

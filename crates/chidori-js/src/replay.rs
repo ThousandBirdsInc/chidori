@@ -394,7 +394,7 @@ impl ReplayRuntime {
             started: img.started,
         };
         // Compile (not run) the bundle so imaged closures resolve to bytecode.
-        let proto = crate::compiler::compile_script_cached(&rt.bundle)?;
+        let proto = crate::compiler::compile_bundle_cached(&rt.bundle)?;
         rt.vm.register_image_unit(rt.bundle_hash.clone(), proto);
         rt.vm.restore_image(&img.vm).map_err(|e| e.to_string())?;
         Ok(rt)
@@ -708,7 +708,7 @@ impl ReplayRuntime {
         // (crash recovery, branch delivers, `chidori trace`) pays the oxc
         // pipeline once per thread instead of once per restore. An *edited*
         // bundle is a different source string and simply misses the cache.
-        let proto = crate::compiler::compile_script_cached(&self.bundle)?;
+        let proto = crate::compiler::compile_bundle_cached(&self.bundle)?;
         if self.vm.has_image_baseline() {
             // Imaged closures address their bytecode as (unit, const path);
             // the restoring side recompiles the same source and registers the

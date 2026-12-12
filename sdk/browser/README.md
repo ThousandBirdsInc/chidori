@@ -49,9 +49,10 @@ durability story with **no server at all**:
 </script>
 ```
 
-Agents may be written in TypeScript — sources are stripped by the wasm
-module's oxc transpiler (`filename: 'agent.tsx'` enables JSX). The bundle
-executes top-level with the `chidori` global in scope.
+Agents may be written in TypeScript — the engine executes TypeScript
+directly, with no transpile step (`filename: 'agent.tsx'` enables JSX). The
+bundle executes top-level with the `chidori` global in scope; `import { chidori }
+from "chidori:agent"` is accepted and resolves to that same global.
 
 ## React binding
 

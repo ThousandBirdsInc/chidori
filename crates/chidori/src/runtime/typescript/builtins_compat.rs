@@ -3626,9 +3626,7 @@ export default {
 // links but the returned require throws, matching the loader's leaf-only
 // CommonJS stance.
 static MODULE_SHIM: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
-    use crate::runtime::typescript::transpile::{
-        NODE_BUILTIN_ALLOWLIST, NODE_PREFIX_ONLY_BUILTINS,
-    };
+    use crate::runtime::typescript::imports::{NODE_BUILTIN_ALLOWLIST, NODE_PREFIX_ONLY_BUILTINS};
     let bare: Vec<&str> = NODE_BUILTIN_ALLOWLIST
         .iter()
         .copied()

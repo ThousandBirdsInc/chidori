@@ -10,61 +10,18 @@ use axum::body;
 use axum::extract::{Path, State};
 use std::sync::atomic::Ordering;
 
-/// A failed session's `error` must carry stack frames in ORIGINAL
-/// TypeScript coordinates for every frame, not just the throwing one —
-/// the engine hands the server transpiled-bundle positions, and the
-/// server (whose tokio handlers never set the CLI's thread-local display
-/// root) remaps them against the agent's workspace root.
+/// A failed session's `error` carries the engine's stack frames verbatim:
+/// the engine executes TypeScript directly, so its frames are ALREADY
+/// positions in the original source and the server must not rewrite them.
 #[test]
-fn agent_error_string_remaps_every_frame_to_original_source() {
-    let dir = std::env::temp_dir().join(format!("chidori-srv-frames-{}", uuid::Uuid::new_v4()));
-    std::fs::create_dir_all(&dir).unwrap();
-    let agent_path = dir.join("agent.ts");
-    // The interface block exists only in the original TypeScript, so every
-    // transpiled line number below it disagrees with the original.
-    let src = "interface Row {\n\
-               \x20 id: string;\n\
-               }\n\
-               function inner(row: Row): never {\n\
-               \x20 throw new Error(\"bad \" + row.id);\n\
-               }\n\
-               function outer(): never {\n\
-               \x20 return inner({ id: \"x\" });\n\
-               }\n\
-               export async function agent() { return outer(); }\n";
-    std::fs::write(&agent_path, src).unwrap();
-
-    // Derive the frames' transpiled coordinates the same way the engine
-    // stamps them: the emitted definition line of each function.
-    let (js, _map) =
-        crate::runtime::typescript::transpile::transpile_source_with_map(&agent_path, src).unwrap();
-    let emitted_line = |name: &str| {
-        js.lines()
-            .position(|l| l.contains(&format!("function {name}")))
-            .map(|i| i as u32 + 1)
-            .unwrap()
-    };
-    let (inner_line, outer_line) = (emitted_line("inner"), emitted_line("outer"));
-    // The interface strip is what makes this test meaningful: emitted
-    // positions must disagree with the original definition lines (4, 7).
-    assert_ne!(
-        inner_line, 4,
-        "transpile no longer shifts lines; rewrite this test"
-    );
-
+fn agent_error_string_passes_original_source_frames_through() {
+    let agent_path = std::path::PathBuf::from("/srv/agents/agent.ts");
     let path_str = agent_path.to_string_lossy();
-    let err = anyhow::anyhow!(
-        "JavaScript exception: Error: bad x\n    at inner ({path_str}:{inner_line}:10)\n    at outer ({path_str}:{outer_line}:10)"
+    let text = format!(
+        "JavaScript exception: Error: bad x\n    at inner ({path_str}:5:9)\n    at outer ({path_str}:8:10)"
     );
-    let remapped = agent_error_string(&agent_path, &err);
-    assert!(
-        remapped.contains(&format!("at inner ({path_str}:4:")),
-        "throwing frame lands on the original definition line: {remapped}"
-    );
-    assert!(
-        remapped.contains(&format!("at outer ({path_str}:7:")),
-        "the frame ABOVE the throwing one lands on its original line too: {remapped}"
-    );
+    let err = anyhow::anyhow!(text.clone());
+    assert_eq!(agent_error_string(&agent_path, &err), text);
 
     // Errors without frames pass through byte-identical.
     let plain = anyhow::anyhow!("policy: `tool:x` denied");
@@ -72,8 +29,6 @@ fn agent_error_string_remaps_every_frame_to_original_source() {
         agent_error_string(&agent_path, &plain),
         "policy: `tool:x` denied"
     );
-
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]

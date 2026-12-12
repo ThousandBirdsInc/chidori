@@ -1,6 +1,6 @@
 /**
  * The chidori agent that drives the playground chat. This exact source is
- * transpiled and executed by the wasm engine; it is also displayed on the
+ * executed directly (as TypeScript) by the wasm engine; it is also displayed on the
  * page ("under the hood"), so it is written to read well.
  *
  * The loop is a plain ReAct agent: block on `chidori.input()` for the next

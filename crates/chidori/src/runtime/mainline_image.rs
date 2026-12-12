@@ -72,7 +72,7 @@ pub(crate) fn is_suspendable_pause(effect: &str, err: &str) -> bool {
 #[derive(Serialize, Deserialize)]
 pub(crate) struct MainlineImage {
     version: u32,
-    /// Entry module key (its canonical path) and a hash of its transpiled
+    /// Entry module key (its canonical path) and a hash of its
     /// source. The image's own per-unit digests catch a changed *imported*
     /// module; this catches a changed entry before any of that runs.
     entry_key: String,

@@ -105,7 +105,7 @@ constants, `timers`/`perf_hooks` read the virtual clock, and `zlib` runs
 inline through a flate2-backed native (pure like hashing); the modules
 whose capabilities the runtime does not grant (`child_process`, `tls`, `vm`,
 …) link but throw a clear unsupported error at first use. The
-authoritative list is `NODE_BUILTIN_ALLOWLIST` (`transpile.rs`), kept in sync
+authoritative list is `NODE_BUILTIN_ALLOWLIST` (`imports.rs`), kept in sync
 with `BUILTIN_NAMES` (`builtins.rs`).
 
 This document specifies the inverse policy for a specific class of surfaces:
@@ -310,7 +310,7 @@ Sync + promise variants of: `readFile`, `writeFile`, `appendFile`, `readdir`,
 `rename`, `realpath`. `createReadStream`/`createWriteStream` are buffered shims
 over the above. Everything else throws `ENOSYS`-style clear errors. Register via
 the `node:` builtin allowlist — add `"fs"` to `NODE_BUILTIN_ALLOWLIST`
-(`transpile.rs`) and `BUILTIN_NAMES` (`builtins.rs`) with a shim that calls into
+(`imports.rs`) and `BUILTIN_NAMES` (`builtins.rs`) with a shim that calls into
 host-bound ops (`__chidori_fs_*`) the same way `process` delegates to globals.
 
 ## Subsystem 2 — Crypto
@@ -455,7 +455,7 @@ pub struct RuntimePolicy {
 For each new builtin (`fs`, `crypto`; timers are globals, not a `node:` module
 but `node:timers`/`node:timers/promises` should alias the globals):
 
-- Add the name to `NODE_BUILTIN_ALLOWLIST` (`transpile.rs:57`) and
+- Add the name to `NODE_BUILTIN_ALLOWLIST` (`imports.rs`) and
   `BUILTIN_NAMES` (`builtins.rs:19`) — the comment there already notes the two
   must stay in sync.
 - Add a shim in `builtins.rs` that re-exports the installed globals / host ops,

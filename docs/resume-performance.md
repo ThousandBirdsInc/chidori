@@ -51,6 +51,12 @@ performance side effect over deterministic computation.
 
 ## 2. Landed: transpile cache (`crates/chidori`)
 
+> **Superseded.** chidori no longer transpiles TypeScript at all: the engine
+> compiles the TypeScript AST straight to bytecode
+> (`crates/chidori-js/src/compiler/ts.rs`), so the transpile cache described
+> below was removed along with the transpile step. The module-compile cache
+> (keyed on source text) now covers this cost. Kept for history.
+
 `transpile_module` now memoizes the **pure oxc pipeline**
 (parse → semantic → transform → codegen → strip → collapse) process-wide,
 keyed by the full `(path, source)` pair — hash *plus* equality, so a hit can

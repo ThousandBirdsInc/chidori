@@ -3,7 +3,7 @@
 //! The durable run manifest records the fingerprints and import graph of every
 //! module an agent pulls in, so a resume can validate that the on-disk source
 //! still matches what was recorded. This is engine-agnostic: it walks relative
-//! and `node:` imports, transpile-free, purely to describe the graph. The
+//! and `node:` imports purely to describe the graph. The
 //! pure-Rust engine links and runs the actual module graph itself (see
 //! `rust_engine::load_module_source`).
 
@@ -15,7 +15,7 @@ use anyhow::{Context, Result};
 use crate::runtime::snapshot::{
     RuntimePolicy, SnapshotModuleGraphEntry, SnapshotModuleImport, SourceFingerprint,
 };
-use crate::runtime::typescript::transpile::module_graph_imports;
+use crate::runtime::typescript::imports::module_graph_imports;
 
 /// Module fingerprints for every dependency of `path` (excluding the entry
 /// itself), used to detect source drift on resume.

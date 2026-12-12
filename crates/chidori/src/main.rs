@@ -812,7 +812,7 @@ fn main() {
 /// deep-but-legal recursion instead of letting the guard throw its catchable
 /// RangeError — so every command body (and the isolate worker, whose agent
 /// also runs on its process main thread) executes on one big-stack thread.
-/// One thread per process: the thread-local compile/transpile caches stay
+/// One thread per process: the thread-local compile caches stay
 /// warm for the command's whole lifetime.
 fn on_js_stack<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> T {
     std::thread::Builder::new()
@@ -841,7 +841,7 @@ fn display_project_root_of(command: &Commands) -> Option<PathBuf> {
         Commands::Chat { agent, .. } => agent.clone()?,
         _ => return None,
     };
-    Some(crate::runtime::typescript::transpile::find_workspace_root(
+    Some(crate::runtime::typescript::imports::find_workspace_root(
         &file,
     ))
 }
@@ -1144,8 +1144,8 @@ fn dispatch_command(command: Commands) -> (Result<()>, bool) {
 
 /// Print a failed command's error to stderr. An uncaught JavaScript exception
 /// (the `JavaScript exception:` framing from `runtime::rust_engine`, carrying
-/// the stack frames recorded on the thrown error's `.stack`, already remapped
-/// to original-source coordinates) renders through miette's graphical report
+/// the stack frames recorded on the thrown error's `.stack` — positions in
+/// the original TypeScript, since the engine executes it directly) renders through miette's graphical report
 /// handler — the same presentation TypeScript parse errors already get. The
 /// innermost frames that live in a readable source file additionally render
 /// as a labeled snippet of that file, one caret per frame, the way rustc
@@ -1165,13 +1165,9 @@ fn report_cli_error(e: &anyhow::Error) {
     };
     // `{:#}` prints outer contexts first, so everything before the marker is
     // context ("resume refused: …") and everything after it is the thrown
-    // error's `Name: message` line plus the recorded `    at …` frames. The
-    // frames arrive in transpiled-bundle coordinates; remap them to the
-    // original TypeScript here, at the single display boundary.
-    let body = crate::runtime::rust_engine::remap_stack_frames(
-        &text[idx + "JavaScript exception: ".len()..],
-    );
-    let body = body.as_str();
+    // error's `Name: message` line plus the recorded `    at …` frames —
+    // already in original-TypeScript coordinates (no transpile, no remap).
+    let body = &text[idx + "JavaScript exception: ".len()..];
     let context = text[..idx].trim_end().trim_end_matches(':');
 
     // Snippet: the innermost frame with a readable file anchors it, and every
@@ -2312,14 +2308,12 @@ fn cmd_run_stream(
             Ok(())
         }
         Err(e) => {
-            // Frames arrive in transpiled coordinates; the stream consumer
-            // sees the same original-TypeScript positions the CLI reporter
-            // shows. The returned error stays raw — report_cli_error remaps
-            // it once at its own display boundary.
+            // Frames are original-TypeScript positions; the stream consumer
+            // sees exactly what the CLI reporter shows.
             let line = serde_json::json!({
                 "type": "done",
                 "status": "failed",
-                "error": crate::runtime::rust_engine::remap_stack_frames(&format!("{e:#}")),
+                "error": format!("{e:#}"),
             });
             println!("{line}");
             Err(e)

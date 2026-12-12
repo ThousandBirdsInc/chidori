@@ -15,10 +15,10 @@
 use std::path::Path;
 
 /// Allowlisted builtin names. Kept in sync with `NODE_BUILTIN_ALLOWLIST` in
-/// `transpile.rs`. The first block is served from this file; the rest come
+/// `imports.rs`. The first block is served from this file; the rest come
 /// from `builtins_compat.rs`, which completes coverage of the Node builtin
 /// module suite.
-#[allow(dead_code)] // Reference copy of the allowlist; transpile.rs owns the enforced one.
+#[allow(dead_code)] // Reference copy of the allowlist; imports.rs owns the enforced one.
 pub const BUILTIN_NAMES: &[&str] = &[
     "process",
     "buffer",
@@ -7025,9 +7025,9 @@ mod tests {
                 "BUILTIN_NAMES missing node:{name}"
             );
         }
-        // Allowlist (transpile.rs) and BUILTIN_NAMES (here) must stay in sync,
+        // Allowlist (imports.rs) and BUILTIN_NAMES (here) must stay in sync,
         // and every allowlisted name must have a shim source.
-        for name in crate::runtime::typescript::transpile::NODE_BUILTIN_ALLOWLIST {
+        for name in crate::runtime::typescript::imports::NODE_BUILTIN_ALLOWLIST {
             assert!(
                 BUILTIN_NAMES.contains(name),
                 "allowlist/BUILTIN_NAMES mismatch: {name}"

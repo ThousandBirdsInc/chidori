@@ -52,7 +52,10 @@ jit = [
 
 [dependencies]
 # Front end only: we consume the oxc AST and write no lexer/parser of our own.
-oxc = { version = "0.138", features = ["semantic", "transformer", "codegen"] }
+# Parser + semantic analysis — deliberately NO `transformer` / `codegen`:
+# TypeScript and JSX are compiled straight from their AST to bytecode
+# (`src/compiler/ts.rs`, `src/compiler/jsx.rs`), never transpiled to JS.
+oxc = { version = "0.138", features = ["semantic"] }
 # Span→line/column resolution for parse-error rendering (oxc diagnostics carry
 # miette labeled spans; `SourceCode::read_span` turns a byte offset into a
 # position). Core only — no report-rendering features. Already in the tree

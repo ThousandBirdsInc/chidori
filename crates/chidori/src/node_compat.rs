@@ -38,7 +38,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
-use crate::runtime::typescript::transpile::NODE_BUILTIN_ALLOWLIST;
+use crate::runtime::typescript::imports::NODE_BUILTIN_ALLOWLIST;
 
 /// One vendored test's result.
 #[derive(Clone, Debug, PartialEq, Eq)]

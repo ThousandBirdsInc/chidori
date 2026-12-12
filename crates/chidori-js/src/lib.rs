@@ -42,7 +42,6 @@ pub mod jit;
 #[cfg(feature = "jit")]
 pub(crate) mod jit_ty;
 pub mod journal;
-pub mod jsx;
 pub mod kernel;
 pub mod localize;
 pub mod module;
@@ -78,6 +77,13 @@ pub struct Engine {
     /// QuickJS convention — `agent(input, chidori)` — receive it as a parameter,
     /// in addition to it being reachable as a global.
     chidori: Option<Value>,
+    /// Compile options applied to every module this engine loads (ambient
+    /// import specifiers; a forced source language).
+    pub module_options: compiler::ModuleOptions,
+    /// Picks a module's source language from its registry key when
+    /// `module_options.lang` is unset. `None` uses the key's file extension
+    /// (`.ts`/`.tsx` are TypeScript; anything unrecognized is JavaScript).
+    pub module_lang: Option<fn(&str) -> compiler::SourceLang>,
 }
 
 impl Default for Engine {
@@ -117,7 +123,40 @@ impl Engine {
         Engine {
             vm: Vm::new(),
             chidori: None,
+            module_options: compiler::ModuleOptions::default(),
+            module_lang: None,
         }
+    }
+
+    /// The compile options for the module registered under `key`: the
+    /// engine's [`Engine::module_options`], with the language chosen by
+    /// [`Engine::module_lang`] when the embedder installed one.
+    fn module_options_for(&self, key: &str) -> compiler::ModuleOptions {
+        let mut options = self.module_options.clone();
+        if let (None, Some(lang_of)) = (options.lang, self.module_lang) {
+            options.lang = Some(lang_of(key));
+        }
+        options
+    }
+
+    /// Compile and run a script written in `lang` — TypeScript and JSX
+    /// execute directly (see [`compiler::SourceLang`]); there is no
+    /// transpile step.
+    pub fn eval_lang(&mut self, src: &str, lang: compiler::SourceLang) -> Result<Value, String> {
+        let proto = compiler::compile_script_lang(src, lang)?;
+        let func = self.vm.make_closure(std::rc::Rc::new(proto), Vec::new());
+        let result = self
+            .vm
+            .call(Value::Object(func), Value::Undefined, &[])
+            .map_err(|e| self.vm.error_to_string(&e))?;
+        let _ = self.vm.run_jobs_until_blocked();
+        Ok(result)
+    }
+
+    /// Compile and run TypeScript source as a script. Shorthand for
+    /// [`Engine::eval_lang`] with [`compiler::SourceLang::Ts`].
+    pub fn eval_ts(&mut self, src: &str) -> Result<Value, String> {
+        self.eval_lang(src, compiler::SourceLang::Ts)
     }
 
     /// Compile and run a script to completion (draining microtasks), returning
@@ -1045,7 +1084,7 @@ impl Engine {
         slot: &std::rc::Rc<std::cell::RefCell<Option<Value>>>,
         fallback_export: &str,
     ) -> Result<serde_json::Value, String> {
-        let compiled = compiler::compile_module(src)?;
+        let compiled = compiler::compile_module_with(src, None, &self.module_options)?;
         if !compiled.requested.is_empty() {
             return Err("module imports are not supported in single-file entrypoints".to_string());
         }
@@ -1081,9 +1120,9 @@ impl Engine {
 
     /// Like [`run_entrypoint`], but resolves a multi-file module graph. `entry_key`
     /// is the entry module's registry key (e.g. its canonical path) and `entry_src`
-    /// its already-transpiled source. Each transitively-requested specifier is
+    /// its source (JavaScript or TypeScript). Each transitively-requested specifier is
     /// resolved by the host `load` callback, which maps `(specifier, importer_key)`
-    /// to `(resolved_key, transpiled_source)` — keeping filesystem resolution in the
+    /// to `(resolved_key, source)` — keeping filesystem resolution in the
     /// host while this engine handles ES module linking/evaluation.
     pub fn run_entrypoint_graph(
         &mut self,
@@ -1199,7 +1238,8 @@ impl Engine {
             if registry.modules.contains_key(&key) {
                 continue;
             }
-            let compiled = compiler::compile_module_labeled_cached(&src, Some(&key))
+            let options = self.module_options_for(&key);
+            let compiled = compiler::compile_module_with_cached(&src, Some(&key), &options)
                 .map_err(|e| format!("compiling module '{key}': {e}"))?;
             let cell_of_name = compiled.cell_of_name.clone();
             let requested = compiled.requested.clone();
@@ -1276,7 +1316,8 @@ impl Engine {
             if registry.modules.contains_key(&key) {
                 continue;
             }
-            let compiled = compiler::compile_module_labeled_cached(&src, Some(&key))
+            let options = self.module_options_for(&key);
+            let compiled = compiler::compile_module_with_cached(&src, Some(&key), &options)
                 .map_err(|e| format!("compiling module '{key}': {e}"))?;
             let cell_of_name = compiled.cell_of_name.clone();
             let requested = compiled.requested.clone();

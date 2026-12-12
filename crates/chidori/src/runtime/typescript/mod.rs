@@ -5,7 +5,7 @@ pub mod builtins;
 pub mod builtins_compat;
 pub mod check;
 pub mod helpers;
+pub mod imports;
 pub mod loader;
 pub mod module_graph;
 pub mod resolver;
-pub mod transpile;

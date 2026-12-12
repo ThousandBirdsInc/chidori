@@ -277,7 +277,7 @@ pub async fn resolve(
             {
                 continue;
             }
-            // The chidori runtime transpiles and executes TypeScript itself,
+            // The chidori runtime executes TypeScript directly,
             // so a `typescript` peer (declared by e.g. valibot) is always
             // effectively satisfied; warning about it would be noise on
             // every install.

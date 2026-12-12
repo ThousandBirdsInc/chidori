@@ -563,7 +563,7 @@ export function makeChidoriCommand(deps: CliDeps): ShellCommand {
           return ok ? 0 : 1;
         }
         try {
-          (engine.wasm as { stripTypes: (src: string, name: string) => string }).stripTypes(stripAgentImport(code), file ?? 'agent.ts');
+          (engine.wasm as { agentBundle: (prelude: string, src: string, name: string) => string }).agentBundle('', stripAgentImport(code), file ?? 'agent.ts');
           io.out(`✓ ${file}: parses cleanly; imports chidori:agent and registers run()\n`);
           return 0;
         } catch (err) {

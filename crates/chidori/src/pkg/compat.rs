@@ -18,7 +18,7 @@
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use crate::runtime::typescript::transpile::NODE_BUILTIN_ALLOWLIST;
+use crate::runtime::typescript::imports::NODE_BUILTIN_ALLOWLIST;
 
 /// Every Node builtin module base name (the part before any `/` subpath).
 /// Used to tell a builtin specifier apart from a package import; the subset

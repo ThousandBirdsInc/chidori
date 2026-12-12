@@ -33,7 +33,7 @@ pub enum FromParent {
     /// Optional first frame, sent to a worker spawned *ahead of need* (the warm
     /// pool): seal the sandbox now, then walk and compile `entry_path`'s module
     /// graph — brokering `__module_load` like a run would — so the thread-local
-    /// transpile/compile caches are hot before any [`FromParent::Init`] arrives.
+    /// compile caches are hot before any [`FromParent::Init`] arrives.
     /// Nothing is linked or evaluated, and the caches are keyed by full source,
     /// so a module that changes between prewarm and run simply misses; a
     /// prewarmed worker still serves exactly ONE run and then exits — the

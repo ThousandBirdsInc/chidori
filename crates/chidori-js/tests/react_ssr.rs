@@ -117,8 +117,8 @@ fn use_state_initial_render_works_in_ssr() {
 }
 
 #[test]
-fn jsx_transpiles_to_classic_runtime_and_renders() {
-    use chidori_js::jsx::transpile_jsx;
+fn jsx_executes_directly_against_the_classic_runtime() {
+    use chidori_js::compiler::SourceLang;
     let jsx = r#"
         function App(props) {
             return (
@@ -131,15 +131,10 @@ fn jsx_transpiles_to_classic_runtime_and_renders() {
         }
         globalThis.App = App;
     "#;
-    let js = transpile_jsx(jsx).expect("jsx transpiles");
-    assert!(
-        js.contains("React.createElement"),
-        "expected classic runtime, got:\n{js}"
-    );
-
+    // No transpile step: the JSX source itself is compiled and run.
     let mut e = Engine::new();
     let _dom = load_react(&mut e);
-    e.eval(&js).unwrap();
+    e.eval_lang(jsx, SourceLang::Jsx).unwrap();
     let out = e
         .eval("ReactDOMServer.renderToStaticMarkup(React.createElement(globalThis.App, { title: 'Pro', items: ['A','B'] }))")
         .unwrap();
@@ -151,8 +146,8 @@ fn jsx_transpiles_to_classic_runtime_and_renders() {
 }
 
 #[test]
-fn jsx_strips_typescript_types() {
-    use chidori_js::jsx::transpile_jsx;
+fn tsx_executes_directly() {
+    use chidori_js::compiler::SourceLang;
     let tsx = r#"
         interface Props { label: string; }
         function Tag(props: Props): JSX.Element {
@@ -161,13 +156,66 @@ fn jsx_strips_typescript_types() {
         }
         globalThis.App = Tag;
     "#;
-    let js = transpile_jsx(tsx).expect("tsx transpiles");
-    assert!(!js.contains("interface"), "types should be stripped: {js}");
     let mut e = Engine::new();
     let _dom = load_react(&mut e);
-    e.eval(&js).unwrap();
+    e.eval_lang(tsx, SourceLang::Tsx).unwrap();
     let out = e
         .eval("ReactDOMServer.renderToStaticMarkup(React.createElement(globalThis.App, { label: 'hi' }))")
         .unwrap();
     assert_eq!(e.vm.to_string_lossy(&out), "<span data-n=\"3\">hi</span>");
+}
+
+#[test]
+fn jsx_fragments_spreads_text_and_entities_render() {
+    use chidori_js::compiler::SourceLang;
+    let tsx = r#"
+        const Row = ({ a, b }: { a: string; b: string }) => <td>{a}/{b}</td>;
+        const ns = { Row };
+        function App() {
+            const extra = { id: "x", title: "T" };
+            const kids = [<i key="1">one</i>, <i key="2">two</i>];
+            return (
+                <>
+                    <p {...extra} title="A &amp; B" hidden>
+                        Tom &amp; Jerry &lt;3
+                        second line
+                    </p>
+                    <table><tbody><tr><ns.Row a="1" b="2" /></tr></tbody></table>
+                    <b>{...kids}</b>
+                    <em>{/* nothing */}</em>
+                </>
+            );
+        }
+        globalThis.App = App;
+    "#;
+    let mut e = Engine::new();
+    let _dom = load_react(&mut e);
+    e.eval_lang(tsx, SourceLang::Tsx).unwrap();
+    let out = e
+        .eval("ReactDOMServer.renderToStaticMarkup(React.createElement(globalThis.App))")
+        .unwrap();
+    assert_eq!(
+        e.vm.to_string_lossy(&out),
+        "<p id=\"x\" title=\"A &amp; B\" hidden=\"\">Tom &amp; Jerry &lt;3 second line</p>\
+         <table><tbody><tr><td>1/2</td></tr></tbody></table>\
+         <b><i>one</i><i>two</i></b><em></em>"
+    );
+}
+
+#[test]
+fn jsx_pragma_selects_the_factory() {
+    use chidori_js::compiler::SourceLang;
+    let jsx = r#"
+        /** @jsx h */
+        /** @jsxFrag Frag */
+        const Frag = "frag";
+        function h(tag, props, ...children) { return { tag, props, children }; }
+        JSON.stringify(<a href="/x"><>hi</></a>);
+    "#;
+    let mut e = Engine::new();
+    let out = e.eval_lang(jsx, SourceLang::Jsx).unwrap();
+    assert_eq!(
+        e.vm.to_string_lossy(&out),
+        r#"{"tag":"a","props":{"href":"/x"},"children":[{"tag":"frag","props":null,"children":["hi"]}]}"#
+    );
 }

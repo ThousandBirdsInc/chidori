@@ -143,8 +143,7 @@ impl Resolver {
         // identically here. Prefix-only builtins (`node:test`) are exempt:
         // Node routes their bare names through node_modules.
         if self.builtin_allowlist.iter().any(|b| b == specifier)
-            && !crate::runtime::typescript::transpile::NODE_PREFIX_ONLY_BUILTINS
-                .contains(&specifier)
+            && !crate::runtime::typescript::imports::NODE_PREFIX_ONLY_BUILTINS.contains(&specifier)
         {
             return self.resolve_node_builtin(specifier);
         }

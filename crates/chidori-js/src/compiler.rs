@@ -22,6 +22,152 @@ use oxc::span::SourceType;
 use crate::bytecode::*;
 use crate::value::JsString;
 
+mod jsx;
+mod ts;
+
+/// The source language a compilation unit is written in. The compiler lowers
+/// every variant STRAIGHT to bytecode — TypeScript syntax (types, enums,
+/// namespaces, parameter properties, type-only imports/exports) and JSX are
+/// handled by the compiler itself; there is no TypeScript→JavaScript
+/// transpile step, no generated JS text, and therefore no source map: every
+/// stack-frame position is a position in the file the author wrote.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SourceLang {
+    /// Plain JavaScript.
+    #[default]
+    Js,
+    /// JavaScript with JSX.
+    Jsx,
+    /// TypeScript.
+    Ts,
+    /// TypeScript with JSX.
+    Tsx,
+}
+
+impl SourceLang {
+    /// The language implied by a module label's file extension (`.ts`,
+    /// `.mts`, `.cts`, `.tsx`, `.jsx`, `.js`, `.mjs`, `.cjs`, `.json`), or
+    /// `None` when the label carries no recognized extension.
+    pub fn from_label(label: &str) -> Option<SourceLang> {
+        let name = label.rsplit(['/', '\\']).next().unwrap_or(label);
+        let (_, ext) = name.rsplit_once('.')?;
+        match ext.to_ascii_lowercase().as_str() {
+            "ts" | "mts" | "cts" => Some(SourceLang::Ts),
+            "tsx" => Some(SourceLang::Tsx),
+            "jsx" => Some(SourceLang::Jsx),
+            "js" | "mjs" | "cjs" | "json" => Some(SourceLang::Js),
+            _ => None,
+        }
+    }
+
+    pub fn is_typescript(self) -> bool {
+        matches!(self, SourceLang::Ts | SourceLang::Tsx)
+    }
+
+    pub fn is_jsx(self) -> bool {
+        matches!(self, SourceLang::Jsx | SourceLang::Tsx)
+    }
+
+    fn source_type(self, module: bool) -> SourceType {
+        let base = if module {
+            SourceType::default().with_module(true)
+        } else {
+            SourceType::script()
+        };
+        base.with_typescript(self.is_typescript())
+            .with_jsx(self.is_jsx())
+    }
+}
+
+/// Per-module compile settings (see [`compile_module_with`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ModuleOptions {
+    /// Source language; `None` infers it from the label's extension
+    /// (JavaScript when the label has none).
+    pub lang: Option<SourceLang>,
+    /// Module specifiers whose imports are AMBIENT: the embedder provides
+    /// their bindings as globals, so `import { x } from "<specifier>"` is
+    /// dropped — no module is requested and `x` resolves to the global.
+    pub ambient_modules: Vec<String>,
+}
+
+impl ModuleOptions {
+    fn lang_for(&self, label: Option<&str>) -> SourceLang {
+        self.lang
+            .or_else(|| label.and_then(SourceLang::from_label))
+            .unwrap_or_default()
+    }
+}
+
+/// Settings for compiling a SCRIPT (see [`compile_script_with`]).
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+pub struct ScriptOptions {
+    pub lang: SourceLang,
+    /// Parse with module syntax while still evaluating as a script (global
+    /// declarations, completion value): the form single-file agent sources
+    /// take inside a durable *bundle*. `export` modifiers are accepted and
+    /// ignored; imports are legal only from [`ScriptOptions::ambient_modules`]
+    /// (a script has no module graph to link); top-level `await` is rejected.
+    pub module_syntax: bool,
+    /// Specifiers whose imports are dropped because the embedder provides
+    /// their bindings as globals (see [`ModuleOptions::ambient_modules`]).
+    pub ambient_modules: Vec<String>,
+}
+
+/// First-line pragma that makes a durable bundle self-describing:
+/// `// @chidori-lang ts ambient=chidori:agent`. A bundle is program text
+/// whose hash pins a journal, so its language travels IN the text — the
+/// artifact format (`DurableBlob`) needs no extra field, and a bundle
+/// without the pragma is plain JavaScript exactly as before.
+pub const BUNDLE_LANG_PRAGMA: &str = "// @chidori-lang ";
+
+impl ScriptOptions {
+    /// The header line announcing these options (newline-terminated), to be
+    /// prepended to a bundle. Empty for a plain-JavaScript script.
+    pub fn bundle_header(&self) -> String {
+        let lang = match self.lang {
+            SourceLang::Js if !self.module_syntax && self.ambient_modules.is_empty() => {
+                return String::new()
+            }
+            SourceLang::Js => "js",
+            SourceLang::Jsx => "jsx",
+            SourceLang::Ts => "ts",
+            SourceLang::Tsx => "tsx",
+        };
+        let mut header = format!("{BUNDLE_LANG_PRAGMA}{lang}");
+        for module in &self.ambient_modules {
+            header.push_str(" ambient=");
+            header.push_str(module);
+        }
+        header.push('\n');
+        header
+    }
+
+    /// The options a bundle declares in its first-line pragma; the default
+    /// (plain JavaScript script) when it has none.
+    pub fn from_bundle(bundle: &str) -> ScriptOptions {
+        let Some(rest) = bundle.strip_prefix(BUNDLE_LANG_PRAGMA) else {
+            return ScriptOptions::default();
+        };
+        let line = rest.lines().next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        let lang = match words.next() {
+            Some("ts") => SourceLang::Ts,
+            Some("tsx") => SourceLang::Tsx,
+            Some("jsx") => SourceLang::Jsx,
+            _ => SourceLang::Js,
+        };
+        ScriptOptions {
+            lang,
+            module_syntax: true,
+            ambient_modules: words
+                .filter_map(|w| w.strip_prefix("ambient="))
+                .map(str::to_string)
+                .collect(),
+        }
+    }
+}
+
 /// Decode oxc's lone-surrogate string encoding (see
 /// `oxc StringLiteral::lone_surrogates`): U+FFFD is an escape — `U+FFFD XXXX`
 /// (four lowercase hex digits) denotes the single code unit `XXXX` (a lone
@@ -87,7 +233,7 @@ fn render_diagnostics(
 }
 
 pub fn compile_script(src: &str) -> Result<FuncProto, String> {
-    compile_script_impl(src, false, true, true)
+    compile_script_impl(src, false, true, true, &ScriptOptions::default())
 }
 
 /// Compile a script through a thread-local source→proto cache, so repeated
@@ -106,6 +252,18 @@ pub fn compile_script(src: &str) -> Result<FuncProto, String> {
 /// would produce. Errors are not cached (they are cheap to recompute and keep
 /// the cache success-only).
 pub fn compile_script_cached(src: &str) -> Result<Rc<FuncProto>, String> {
+    compile_script_cached_impl(src, false)
+}
+
+/// As [`compile_script_cached`], for a durable BUNDLE: honors the bundle's
+/// first-line language pragma ([`BUNDLE_LANG_PRAGMA`]), so a bundle holding
+/// TypeScript is compiled directly as TypeScript. The pragma is part of the
+/// cache key by construction (it is part of the source).
+pub fn compile_bundle_cached(bundle: &str) -> Result<Rc<FuncProto>, String> {
+    compile_script_cached_impl(bundle, true)
+}
+
+fn compile_script_cached_impl(src: &str, bundle: bool) -> Result<Rc<FuncProto>, String> {
     // Bound the cache: a process hosts a handful of distinct bundles/preludes;
     // clearing wholesale at the cap is simpler than LRU and keeps worst-case
     // memory proportional to the cap without order-dependent behavior.
@@ -118,7 +276,11 @@ pub fn compile_script_cached(src: &str) -> Result<Rc<FuncProto>, String> {
         if let Some(proto) = cache.borrow().get(src) {
             return Ok(proto.clone());
         }
-        let proto = Rc::new(compile_script(src)?);
+        let proto = Rc::new(if bundle && src.starts_with(BUNDLE_LANG_PRAGMA) {
+            compile_script_with(src, &ScriptOptions::from_bundle(src))?
+        } else {
+            compile_script(src)?
+        });
         let mut cache = cache.borrow_mut();
         if cache.len() >= CACHE_CAP {
             cache.clear();
@@ -147,22 +309,32 @@ pub fn compile_module_labeled_cached(
     src: &str,
     label: Option<&str>,
 ) -> Result<crate::module::CompiledModule, String> {
+    compile_module_with_cached(src, label, &ModuleOptions::default())
+}
+
+/// As [`compile_module_labeled_cached`], with explicit [`ModuleOptions`]
+/// (which are part of the cache key).
+pub fn compile_module_with_cached(
+    src: &str,
+    label: Option<&str>,
+    options: &ModuleOptions,
+) -> Result<crate::module::CompiledModule, String> {
     // A heavy agent graph runs to a few hundred modules; wholesale clear at
     // the cap (as in `compile_script_cached`) keeps worst-case memory
     // proportional to the cap without order-dependent behavior.
     const CACHE_CAP: usize = 1024;
-    type ModuleKey = (Option<String>, String);
+    type ModuleKey = (Option<String>, String, ModuleOptions);
     thread_local! {
         static MODULE_CACHE: std::cell::RefCell<
             std::collections::HashMap<ModuleKey, crate::module::CompiledModule>,
         > = std::cell::RefCell::new(std::collections::HashMap::new());
     }
     MODULE_CACHE.with(|cache| {
-        let key = (label.map(str::to_string), src.to_string());
+        let key = (label.map(str::to_string), src.to_string(), options.clone());
         if let Some(compiled) = cache.borrow().get(&key) {
             return Ok(compiled.clone());
         }
-        let compiled = compile_module_labeled(src, label)?;
+        let compiled = compile_module_with(src, label, options)?;
         let mut cache = cache.borrow_mut();
         if cache.len() >= CACHE_CAP {
             cache.clear();
@@ -177,7 +349,32 @@ pub fn compile_module_labeled_cached(
 /// `fuse = false` and asserts byte-identical observable behavior. Production code
 /// uses [`compile_script`] (fusion on).
 pub fn compile_script_opts(src: &str, fuse: bool) -> Result<FuncProto, String> {
-    compile_script_impl(src, false, fuse, true)
+    compile_script_impl(src, false, fuse, true, &ScriptOptions::default())
+}
+
+/// Compile a script written in `lang` — TypeScript and JSX are lowered
+/// directly to bytecode by the compiler (see [`SourceLang`]).
+pub fn compile_script_lang(src: &str, lang: SourceLang) -> Result<FuncProto, String> {
+    compile_script_with(
+        src,
+        &ScriptOptions {
+            lang,
+            ..ScriptOptions::default()
+        },
+    )
+}
+
+/// Compile a script with explicit [`ScriptOptions`].
+pub fn compile_script_with(src: &str, options: &ScriptOptions) -> Result<FuncProto, String> {
+    let proto = compile_script_impl(src, false, true, true, options)?;
+    if options.module_syntax && proto.code.iter().any(|op| matches!(op, Op::Await)) {
+        return Err(
+            "SyntaxError: top-level await is not available in a script bundle; \
+             await inside an async function"
+                .to_string(),
+        );
+    }
+    Ok(proto)
 }
 
 /// Compile with BOTH optimization passes toggled — used by the localization
@@ -185,7 +382,7 @@ pub fn compile_script_opts(src: &str, fuse: bool) -> Result<FuncProto, String> {
 /// combination executes identically. Production uses [`compile_script`]
 /// (both passes on).
 pub fn compile_script_passes(src: &str, fuse: bool, localize: bool) -> Result<FuncProto, String> {
-    compile_script_impl(src, false, fuse, localize)
+    compile_script_impl(src, false, fuse, localize, &ScriptOptions::default())
 }
 
 /// Compile with the loop-kernel pass toggled — used by the kernel differential
@@ -263,7 +460,7 @@ pub fn compile_script_regs(src: &str, regs: bool) -> Result<FuncProto, String> {
 /// `return` is illegal and the global `var`/function bindings it creates are
 /// DELETABLE (CreateGlobalVarBinding with D=true).
 pub fn compile_indirect_eval(src: &str) -> Result<FuncProto, String> {
-    compile_script_impl(src, true, true, true)
+    compile_script_impl(src, true, true, true, &ScriptOptions::default())
 }
 
 fn compile_script_impl(
@@ -271,7 +468,9 @@ fn compile_script_impl(
     as_eval: bool,
     fuse: bool,
     localize: bool,
+    options: &ScriptOptions,
 ) -> Result<FuncProto, String> {
+    let lang = options.lang;
     let allocator = Allocator::default();
     // Parse as a *script* (the JS default): sloppy unless a `"use strict"`
     // directive (or a class/`module` context) makes it strict. The conformance
@@ -279,7 +478,7 @@ fn compile_script_impl(
     // the real per-variant strictness instead of forcing strict on everything
     // (which previously broke sloppy-mode tests). Strict early-errors still
     // surface as SyntaxError via the semantic pass below when strict.
-    let source_type = SourceType::script();
+    let source_type = lang.source_type(options.module_syntax);
     let ret = Parser::new(&allocator, src, source_type).parse();
     if !ret.diagnostics.is_empty() {
         return Err(format!(
@@ -302,6 +501,10 @@ fn compile_script_impl(
     }
     let mut c = Compiler::new();
     c.source = Rc::from(src);
+    c.lang = lang;
+    c.jsx = jsx::JsxPragmas::from_program(&program, lang);
+    c.ts = ts::analyze(&program, sem.semantic.scoping(), lang, &c.jsx);
+    c.ambient_modules = options.ambient_modules.clone();
     c.toplevel_is_eval = as_eval;
     c.fuse = fuse;
     c.localize = localize;
@@ -611,9 +814,25 @@ pub fn compile_module_labeled(
     src: &str,
     label: Option<&str>,
 ) -> Result<crate::module::CompiledModule, String> {
+    compile_module_with(src, label, &ModuleOptions::default())
+}
+
+/// Compile a module with explicit [`ModuleOptions`]. The source language
+/// comes from the options, else from the label's extension — so a `.ts` /
+/// `.tsx` module is parsed as TypeScript and compiled DIRECTLY to bytecode:
+/// type syntax is skipped, and enums, namespaces, parameter properties,
+/// type-only import/export elision and JSX are lowered by the compiler
+/// itself (see `compiler/ts.rs`, `compiler/jsx.rs`). No JavaScript text is
+/// generated at any point.
+pub fn compile_module_with(
+    src: &str,
+    label: Option<&str>,
+    options: &ModuleOptions,
+) -> Result<crate::module::CompiledModule, String> {
     use crate::module::*;
+    let lang = options.lang_for(label);
     let allocator = Allocator::default();
-    let source_type = SourceType::default().with_module(true);
+    let source_type = lang.source_type(true);
     let ret = Parser::new(&allocator, src, source_type).parse();
     if !ret.diagnostics.is_empty() {
         return Err(format!(
@@ -634,6 +853,10 @@ pub fn compile_module_labeled(
     let mut c = Compiler::new();
     c.source = Rc::from(src);
     c.is_module = true;
+    c.lang = lang;
+    c.jsx = jsx::JsxPragmas::from_program(&program, lang);
+    c.ts = ts::analyze(&program, sem.semantic.scoping(), lang, &c.jsx);
+    c.ambient_modules = options.ambient_modules.clone();
     c.source_label = label.map(Rc::from);
     let (proto, cell_of_name) = c.compile_module_toplevel(&program).map_err(|e| {
         if e.starts_with("SyntaxError") {
@@ -727,6 +950,9 @@ struct FnCtx {
     num_params: u32,
     has_rest: bool,
     param_names: Vec<String>,
+    /// TypeScript parameter properties of a class constructor (see
+    /// `ts::parameter_properties`), assigned onto `this` once it is bound.
+    param_props: Vec<String>,
     mapped_param_cells: Vec<Option<u32>>,
     uses_arguments: bool,
     /// Cell index of the implicit `this` binding (for non-arrow functions).
@@ -832,6 +1058,7 @@ impl FnCtx {
             num_params: 0,
             has_rest: false,
             param_names: Vec::new(),
+            param_props: Vec::new(),
             mapped_param_cells: Vec::new(),
             uses_arguments: false,
             this_cell: None,
@@ -986,6 +1213,23 @@ struct Compiler {
     /// differential test and under the `op-histogram` feature (register
     /// execution would hide per-op counts).
     regify: bool,
+    /// Source language of this compilation (see [`SourceLang`]).
+    lang: SourceLang,
+    /// TypeScript import/export elision facts from the semantic pass (empty
+    /// for JavaScript sources).
+    ts: ts::TsInfo,
+    /// JSX factory / fragment expressions (`React.createElement` unless a
+    /// `@jsx` / `@jsxFrag` pragma comment overrides them).
+    jsx: jsx::JsxPragmas,
+    /// Specifiers whose imports are ambient (see [`ModuleOptions`]).
+    ambient_modules: Vec<String>,
+    /// While compiling a TypeScript `namespace` body: the temp cell holding
+    /// the namespace object that `export` statements assign onto.
+    ns_target: Option<u32>,
+    /// Members (with their statically-known values) of each TypeScript enum
+    /// compiled so far, by enum name — for merged declarations and
+    /// cross-enum constant references.
+    enum_members: std::collections::HashMap<String, Vec<(String, ts::EnumConst)>>,
 }
 
 impl Compiler {
@@ -1016,6 +1260,12 @@ impl Compiler {
             localize: true,
             kernelize: !cfg!(feature = "op-histogram"),
             regify: !cfg!(feature = "op-histogram"),
+            lang: SourceLang::Js,
+            ts: ts::TsInfo::default(),
+            jsx: jsx::JsxPragmas::default(),
+            ambient_modules: Vec::new(),
+            ns_target: None,
+            enum_members: std::collections::HashMap::new(),
         }
     }
 
@@ -1925,8 +2175,14 @@ impl Compiler {
     fn module_hoist(&mut self, stmts: &[Statement]) -> R {
         for s in stmts {
             if let Statement::ImportDeclaration(d) = s {
+                if self.import_decl_elided(d) {
+                    continue;
+                }
                 if let Some(specs) = &d.specifiers {
                     for spec in specs {
+                        if self.import_spec_elided(spec) {
+                            continue;
+                        }
                         let local = import_local_name(spec);
                         if self.current_scope_cell(local).is_none() {
                             // const-like binding; cell value supplied by the linker.
@@ -1945,6 +2201,9 @@ impl Compiler {
         for s in stmts {
             if let Statement::ExportDefaultDeclaration(d) = s {
                 if let ExportDefaultDeclarationKind::FunctionDeclaration(f) = &d.declaration {
+                    if f.body.is_none() {
+                        continue; // TypeScript overload signature
+                    }
                     let star = self.declare_kind("*default*", false, true);
                     let local =
                         f.id.as_ref()
@@ -1988,10 +2247,23 @@ impl Compiler {
     /// [`ImportEntry`] per specifier. Emits no code (linking binds the cells).
     fn compile_import_decl(&mut self, d: &ImportDeclaration) -> R {
         use crate::module::{ImportEntry, ImportName};
+        if self.import_decl_elided(d) {
+            return Ok(());
+        }
+        if !self.is_module {
+            return Err(format!(
+                "SyntaxError: cannot import \"{}\": a script bundle has no module graph \
+                 (only ambient host modules can be imported here)",
+                d.source.value.as_str()
+            ));
+        }
         let request = d.source.value.as_str().to_string();
         self.add_requested(&request);
         if let Some(specs) = &d.specifiers {
             for spec in specs {
+                if self.import_spec_elided(spec) {
+                    continue;
+                }
                 let (local, name) = match spec {
                     ImportDeclarationSpecifier::ImportSpecifier(s) => (
                         s.local.name.as_str().to_string(),
@@ -2017,10 +2289,14 @@ impl Compiler {
     /// `export <decl>` / `export {…}` / `export {…} from request`.
     fn compile_export_named(&mut self, d: &ExportNamedDeclaration) -> R {
         use crate::module::{ExportEntry, ExportKind};
+        if d.export_kind.is_type() {
+            return Ok(());
+        }
         if let Some(decl) = &d.declaration {
             // `export const x = …` / `export function f(){}` / `export class C{}`:
             // compile the inner declaration normally, then record a local export
-            // per bound name.
+            // per bound name. (Type-only and ambient declarations — `export
+            // interface`, `export declare …` — were erased by `compile_stmt`.)
             self.compile_declaration(decl)?;
             for name in declaration_bound_names(decl) {
                 self.module_exports.push(ExportEntry {
@@ -2032,10 +2308,18 @@ impl Compiler {
         }
         // `export { a, b as c }` (no source) or `export { a } from 'm'` (re-export).
         let source = d.source.as_ref().map(|s| s.value.as_str().to_string());
+        // A list that held ONLY type exports (`export { T }`, `export { type
+        // T } from "m"`) vanishes entirely, request included.
+        if !d.specifiers.is_empty() && d.specifiers.iter().all(|s| self.export_spec_elided(s)) {
+            return Ok(());
+        }
         if let Some(req) = &source {
             self.add_requested(req);
         }
         for spec in &d.specifiers {
+            if self.export_spec_elided(spec) {
+                continue;
+            }
             let local = module_export_name(&spec.local);
             let exported = module_export_name(&spec.exported);
             let kind = match &source {
@@ -2117,6 +2401,9 @@ impl Compiler {
     /// `export * from request` / `export * as ns from request`.
     fn compile_export_all(&mut self, d: &ExportAllDeclaration) -> R {
         use crate::module::{ExportEntry, ExportKind};
+        if d.export_kind.is_type() {
+            return Ok(());
+        }
         let request = d.source.value.as_str().to_string();
         self.add_requested(&request);
         let kind = ExportKind::Star {
@@ -2153,6 +2440,9 @@ impl Compiler {
                     self.emit(Op::Pop);
                 }
             }
+            Declaration::TSEnumDeclaration(e) => self.compile_ts_enum(e)?,
+            Declaration::TSModuleDeclaration(m) => self.compile_ts_namespace(m)?,
+            Declaration::TSImportEqualsDeclaration(i) => self.compile_ts_import_equals(i)?,
             _ => {}
         }
         Ok(())
@@ -2431,6 +2721,9 @@ impl Compiler {
         let mut lex = Vec::new();
         let mut vars = Vec::new();
         for s in stmts {
+            if ts::ambient_stmt(s) {
+                continue;
+            }
             match s {
                 Statement::VariableDeclaration(d)
                     if matches!(
@@ -2448,7 +2741,7 @@ impl Compiler {
                     }
                 }
                 Statement::FunctionDeclaration(f) => {
-                    if let Some(id) = &f.id {
+                    if let (Some(id), true) = (&f.id, f.body.is_some()) {
                         vars.push(id.name.as_str().to_string());
                     }
                 }
@@ -2482,6 +2775,10 @@ impl Compiler {
     /// declare-at-statement path.)
     fn hoist_lexical(&mut self, stmts: &[Statement]) {
         for s in stmts {
+            if ts::ambient_stmt(s) {
+                continue;
+            }
+            self.hoist_ts_decl(s, stmts);
             match s {
                 Statement::VariableDeclaration(d)
                     if matches!(
@@ -2602,7 +2899,7 @@ impl Compiler {
         }
         let mut seen: Vec<String> = Vec::new();
         for s in stmts {
-            if let Statement::FunctionDeclaration(f) = s {
+            if let Some(f) = ts::script_function_decl(s) {
                 if let Some(id) = &f.id {
                     let name = id.name.as_str().to_string();
                     if !seen.contains(&name) {
@@ -2622,7 +2919,7 @@ impl Compiler {
         // dynamically, so mutual recursion still works once both are stored.
         if self.cur_ref().eval_sloppy {
             for s in stmts {
-                if let Statement::FunctionDeclaration(f) = s {
+                if let Some(f) = ts::script_function_decl(s) {
                     if let Some(id) = &f.id {
                         let name = id.name.as_str().to_string();
                         if !self.eval_var_names.contains(&name) {
@@ -2640,7 +2937,12 @@ impl Compiler {
         // a single definition pass suffices. A function declaration inside a
         // BLOCK is only var-scope-hoisted in sloppy code (Annex B); strict
         // block functions stay block-lexical (the two-pass path below).
-        if self.in_global_scope() && (self.cur_ref().scopes.len() == 1 || !self.cur_ref().strict) {
+        // (A TypeScript namespace body is its own scope even in a sloppy
+        // script: its functions stay local to it — the lexical path below.)
+        if self.in_global_scope()
+            && self.ns_target.is_none()
+            && (self.cur_ref().scopes.len() == 1 || !self.cur_ref().strict)
+        {
             let deletable = self.cur_ref().is_eval_body;
             // The CanDeclareGlobalFunction checks are emitted earlier by
             // `predeclare_global_funcs` (before ANY binding is created), so a
@@ -2648,7 +2950,7 @@ impl Compiler {
             // exist. Here we only build and bind the closures (last
             // declaration of a duplicate name wins via DefineGlobalFunc).
             for s in stmts {
-                if let Statement::FunctionDeclaration(f) = s {
+                if let Some(f) = ts::script_function_decl(s) {
                     if let Some(id) = &f.id {
                         self.compile_function(f, Some(id.name.as_str()))?;
                         // CreateGlobalFunctionBinding: (re)define the property
@@ -2745,6 +3047,17 @@ impl Compiler {
     }
 
     fn hoist_vars(&mut self, stmt: &Statement) {
+        if ts::ambient_stmt(stmt) {
+            return;
+        }
+        // `var`s inside a TypeScript namespace body hoist to the enclosing
+        // function (the namespace body is compiled as a block, not an IIFE).
+        if let Some(body) = ts::namespace_block(stmt) {
+            for s in body {
+                self.hoist_vars(s);
+            }
+            return;
+        }
         match stmt {
             Statement::VariableDeclaration(d) => {
                 if matches!(d.kind, VariableDeclarationKind::Var) {
@@ -2881,6 +3194,9 @@ impl Compiler {
         // statement anchors at its start (call/`new` sites re-anchor more
         // precisely below), so a throw reports the executing statement.
         use oxc::span::GetSpan;
+        if self.ts_erased_stmt(stmt) {
+            return Ok(());
+        }
         self.set_pos(stmt.span().start);
         match stmt {
             Statement::ExpressionStatement(e) => {
@@ -3016,10 +3332,32 @@ impl Compiler {
             }
             Statement::DebuggerStatement(_) => {}
             Statement::ImportDeclaration(d) => self.compile_import_decl(d)?,
+            Statement::ExportNamedDeclaration(d) if self.ns_target.is_some() => {
+                self.compile_ns_export(d)?
+            }
             Statement::ExportNamedDeclaration(d) => self.compile_export_named(d)?,
+            Statement::ExportDefaultDeclaration(_) | Statement::ExportAllDeclaration(_)
+                if !self.is_module =>
+            {
+                return Err("SyntaxError: `export default` / `export *` need a module; \
+                     a script bundle supports only `export <declaration>`"
+                    .into());
+            }
             Statement::ExportDefaultDeclaration(d) => self.compile_export_default(d)?,
             Statement::ExportAllDeclaration(d) => self.compile_export_all(d)?,
-            // TypeScript-only statements: types are stripped before us.
+            // TypeScript value-producing declarations, lowered natively.
+            Statement::TSEnumDeclaration(e) => self.compile_ts_enum(e)?,
+            Statement::TSModuleDeclaration(m) => self.compile_ts_namespace(m)?,
+            Statement::TSImportEqualsDeclaration(i) => self.compile_ts_import_equals(i)?,
+            Statement::TSExportAssignment(_) => {
+                return Err(
+                    "`export = value` is CommonJS-only; use `export default value` \
+                     (chidori loads modules as ES modules)"
+                        .into(),
+                );
+            }
+            // Pure type declarations (`interface`, `type`, `declare …`) have
+            // no runtime effect.
             _ => {}
         }
         Ok(())
@@ -4547,6 +4885,8 @@ impl Compiler {
             Expression::TSNonNullExpression(e) => self.compile_expr(&e.expression)?,
             Expression::TSTypeAssertion(e) => self.compile_expr(&e.expression)?,
             Expression::TSInstantiationExpression(e) => self.compile_expr(&e.expression)?,
+            Expression::JSXElement(e) => self.compile_jsx_element(e)?,
+            Expression::JSXFragment(f) => self.compile_jsx_fragment(f)?,
             Expression::Super(_) => {
                 return Err("super is not supported in this position".into());
             }
@@ -5268,7 +5608,13 @@ impl Compiler {
                     self.emit(Op::LoadCell(t_old));
                 }
             }
-            _ => return Err("invalid update target".into()),
+            // `x!++` / `(x as T)--`: a TypeScript-wrapped target.
+            other => {
+                let inner = other
+                    .get_expression()
+                    .ok_or_else(|| "invalid update target".to_string())?;
+                self.compile_ts_wrapped_update(inner, inc, u.prefix)?;
+            }
         }
         Ok(())
     }
@@ -6040,7 +6386,13 @@ impl Compiler {
                 self.emit(Op::Dup);
                 self.assign_target(&a.left)?;
             }
-            _ => return Err("unsupported assignment target".into()),
+            // `x! = v` / `(o.p as T) += v`: a TypeScript-wrapped target.
+            other => {
+                let inner = other
+                    .get_expression()
+                    .ok_or_else(|| "unsupported assignment target".to_string())?;
+                self.compile_ts_wrapped_assignment(inner, a)?;
+            }
         }
         Ok(())
     }
@@ -6559,7 +6911,13 @@ impl Compiler {
                 }
                 self.emit(Op::Pop);
             }
-            _ => return Err("unsupported destructuring target".into()),
+            // `[a!, (b as T)] = v`: a TypeScript-wrapped target.
+            other => {
+                let inner = other
+                    .get_expression()
+                    .ok_or_else(|| "unsupported destructuring target".to_string())?;
+                self.assign_ts_wrapped_target(inner)?;
+            }
         }
         Ok(())
     }
@@ -6979,6 +7337,11 @@ impl Compiler {
         } else {
             self.pending_home_super = false;
         }
+        // TypeScript parameter properties (`constructor(private x: T)`):
+        // each is assigned onto `this` once `this` is bound.
+        if kind.is_class_ctor() {
+            fc.param_props = ts::parameter_properties(params);
+        }
         self.fns.push(fc);
         self.enter_scope(true);
         // A nested non-arrow function owns its own `arguments`/`new.target`:
@@ -7159,6 +7522,16 @@ impl Compiler {
             if let Some(fields) = ctor_fields {
                 self.emit_instance_private_stamps();
                 self.emit_field_definitions(fields)?;
+            }
+            if kind == FuncKind::ClassCtor {
+                let props = self.cur_ref().param_props.clone();
+                for name in &props {
+                    self.load_binding("%this");
+                    self.load_binding(name);
+                    let k = self.str_const(name);
+                    self.emit(Op::SetProp(k));
+                    self.emit(Op::Pop);
+                }
             }
         }
 
@@ -7413,9 +7786,12 @@ impl Compiler {
         let mut ctor_method: Option<&MethodDefinition> = None;
         for el in &class.body.body {
             match el {
+                ClassElement::PropertyDefinition(p) if ts::erased_field(p) => {}
                 ClassElement::PropertyDefinition(p) if !p.r#static => instance_fields.push(p),
+                // (A body-less constructor is a TypeScript overload signature.)
                 ClassElement::MethodDefinition(m)
-                    if matches!(m.kind, MethodDefinitionKind::Constructor) =>
+                    if matches!(m.kind, MethodDefinitionKind::Constructor)
+                        && m.value.body.is_some() =>
                 {
                     ctor_method = Some(m);
                 }
@@ -7525,7 +7901,7 @@ impl Compiler {
             std::collections::HashMap::new();
         for el in &class.body.body {
             if let ClassElement::MethodDefinition(m) = el {
-                if matches!(m.kind, MethodDefinitionKind::Constructor) {
+                if matches!(m.kind, MethodDefinitionKind::Constructor) || m.value.body.is_none() {
                     continue;
                 }
                 if let PropertyKey::PrivateIdentifier(pid) = &m.key {
@@ -7561,6 +7937,10 @@ impl Compiler {
         let mut ifield_idx = 0usize;
         for el in &class.body.body {
             match el {
+                // TypeScript-only members: overload/abstract signatures and
+                // `declare`/abstract fields define nothing.
+                ClassElement::MethodDefinition(m) if m.value.body.is_none() => {}
+                ClassElement::PropertyDefinition(p) if ts::erased_field(p) => {}
                 ClassElement::MethodDefinition(m)
                     if !matches!(m.kind, MethodDefinitionKind::Constructor) =>
                 {
@@ -7959,6 +8339,23 @@ impl Compiler {
             self.emit(Op::Call(0)); // [this, undefined]
             self.emit(Op::Pop); // [this]
         }
+        // TypeScript parameter properties of the enclosing derived
+        // constructor (looking out through arrows, which share its `this`).
+        let props: Vec<String> = self
+            .fns
+            .iter()
+            .rev()
+            .find(|f| !f.kind.is_arrow())
+            .filter(|f| f.kind == FuncKind::DerivedCtor)
+            .map(|f| f.param_props.clone())
+            .unwrap_or_default();
+        for name in &props {
+            self.emit(Op::Dup); // [this, this]
+            self.load_binding(name); // [this, this, v]
+            let k = self.str_const(name);
+            self.emit(Op::SetProp(k)); // [this, v]
+            self.emit(Op::Pop); // [this]
+        }
     }
 
     /// Wire `ctor.prototype.__proto__ = Super.prototype` and
@@ -8216,10 +8613,12 @@ fn module_export_name(n: &ModuleExportName) -> String {
 /// The function declaration carried by a statement, looking through an
 /// `export function f(){}` wrapper (used by `hoist_funcs` in module mode).
 fn stmt_function_decl<'a>(s: &'a Statement) -> Option<&'a Function<'a>> {
+    // A body-less function is a TypeScript overload signature or ambient
+    // `declare function`: it declares nothing at runtime.
     match s {
-        Statement::FunctionDeclaration(f) => Some(f),
+        Statement::FunctionDeclaration(f) if f.body.is_some() => Some(f),
         Statement::ExportNamedDeclaration(e) => match e.declaration.as_ref() {
-            Some(Declaration::FunctionDeclaration(f)) => Some(f),
+            Some(Declaration::FunctionDeclaration(f)) if f.body.is_some() => Some(f),
             _ => None,
         },
         _ => None,
@@ -8245,6 +8644,13 @@ fn declaration_bound_names(decl: &Declaration) -> Vec<String> {
                 out.push(id.name.as_str().to_string());
             }
         }
+        Declaration::TSEnumDeclaration(e) => out.push(e.id.name.as_str().to_string()),
+        Declaration::TSModuleDeclaration(m) => {
+            if let TSModuleDeclarationName::Identifier(id) = &m.id {
+                out.push(id.name.as_str().to_string());
+            }
+        }
+        Declaration::TSImportEqualsDeclaration(i) => out.push(i.id.name.as_str().to_string()),
         _ => {}
     }
     out
@@ -8254,6 +8660,15 @@ fn declaration_bound_names(decl: &Declaration) -> Vec<String> {
 /// statement (including `export var` and nested blocks/loops) — mirrors the
 /// `hoist_vars` traversal, used to initialize module `var` cells to `undefined`.
 fn collect_module_var_names(stmt: &Statement, out: &mut Vec<String>) {
+    if ts::ambient_stmt(stmt) {
+        return;
+    }
+    if let Some(body) = ts::namespace_block(stmt) {
+        for s in body {
+            collect_module_var_names(s, out);
+        }
+        return;
+    }
     let var_decl = |d: &VariableDeclaration, out: &mut Vec<String>| {
         if matches!(d.kind, VariableDeclarationKind::Var) {
             for decl in &d.declarations {

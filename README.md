@@ -81,7 +81,9 @@ TypeScript.
 
 ### What makes it different
 
-- **Agents are plain TypeScript — not a graph or a DSL.** Native async control
+- **Agents are plain TypeScript — not a graph or a DSL.** The engine executes
+  TypeScript directly (its compiler lowers the TypeScript AST to bytecode; no
+  transpile step, so stack traces point at the lines you wrote). Native async control
   flow, `if`/`for`/`try`, type-safe inputs, real imports, and full editor
   tooling. If you can write a function, you can write an agent.
 - **Durability is the default, not a wrapper.** You don't annotate steps or

@@ -239,7 +239,8 @@ interface AgentHandle {
 
 /** The slice of the wasm module's surface the hot-swap machinery touches. */
 interface WasmModule {
-  stripTypes(source: string, filename: string): string;
+  /** Pragma + prelude + the source verbatim (TypeScript runs directly). */
+  agentBundle(prelude: string, source: string, filename: string): string;
   WasmRuntime: {
     fromBlob(bytes: Uint8Array): {
       runUntilBlocked(): string;
@@ -404,7 +405,7 @@ export function PlaygroundClient() {
     const loaded = loadedRef.current;
     if (!loaded) throw new Error('engine not loaded yet');
     const wasm = loaded.wasm as WasmModule;
-    const bundle = loaded.sdk.PRELUDE + wasm.stripTypes(next, 'agent.ts');
+    const bundle = wasm.agentBundle(loaded.sdk.PRELUDE, next, 'agent.ts');
     const agent = agentRef.current;
     if (!agent) return; // no history yet — nothing to replay against
     const blob = JSON.parse(new TextDecoder().decode(agent.blob())) as { bundle: string };
@@ -798,7 +799,7 @@ export function PlaygroundClient() {
       try {
         const wasm = loaded.wasm as WasmModule;
         const blob = JSON.parse(prevBlobText) as { bundle: string };
-        blob.bundle = loaded.sdk.PRELUDE + wasm.stripTypes(next, 'agent.ts');
+        blob.bundle = wasm.agentBundle(loaded.sdk.PRELUDE, next, 'agent.ts');
         nextBlobText = JSON.stringify(blob);
       } catch (err) {
         setStatusLine(`Hot-swap failed: ${String(err)}`);
@@ -875,7 +876,7 @@ export function PlaygroundClient() {
       try {
         if (!agentRef.current) {
           // Nothing recorded yet: compile-check now, run it on first message.
-          (loaded.wasm as WasmModule).stripTypes(next, 'agent.ts');
+          (loaded.wasm as WasmModule).agentBundle(loaded.sdk.PRELUDE, next, 'agent.ts');
           applySource(next);
           const restores = pendingRestoreRef.current;
           pendingRestoreRef.current = null;

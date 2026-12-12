@@ -25,7 +25,7 @@ use crate::runtime::snapshot::{
     TimerPolicy, TypeScriptImportPolicy,
 };
 use crate::runtime::typescript::bindings::HostBindingBackend;
-use crate::runtime::typescript::transpile::{transpile_module, TranspileOptions};
+use crate::runtime::typescript::imports::{configure_engine, prepare_module};
 
 pub use chidori_js::replay::ReplayRuntime;
 
@@ -155,12 +155,9 @@ const ERROR_NAMES: &[&str] = &[
 /// new, nothing parses its head line as a bare message, and `TypeError` vs
 /// `RangeError` is diagnostic signal the CLI report should show.
 ///
-/// Frames stay in their raw (transpiled-bundle) coordinates here; remapping to
-/// original TypeScript is a display concern applied ONCE at the human-facing
-/// boundary (`main::report_cli_error`, via [`remap_stack_frames`]). Doing it
-/// here instead would remap twice for nested execution — a tool/sub-agent
-/// error is framed by its own engine and then re-framed by the agent that
-/// awaited it — corrupting the already-remapped positions.
+/// Frames are positions in the original TypeScript: the engine executes the
+/// `.ts` source directly, so there is no transpiled coordinate space and
+/// nothing to remap at any display boundary.
 ///
 /// Idempotent: a nested error re-enters the awaiting engine as
 /// `Error: JavaScript exception: <inner>`, so an input already carrying this
@@ -302,64 +299,6 @@ pub(crate) fn parse_stack_frame(line: &str) -> Option<StackFrame<'_>> {
             col,
         }),
     }
-}
-
-// Used by the `chidori` binary (main::report_cli_error) and tests; the lib
-// target compiles the module tree without main.rs, so it sees these as dead.
-#[allow(dead_code)]
-/// Rewrite the `    at name (file:line:col)` frames of an uncaught-exception
-/// message from transpiled coordinates into positions in the original
-/// TypeScript, via each module's codegen source map (see
-/// `transpile::remap_to_original`). Frames whose file can't be read (confined
-/// to the project root — see [`read_project_source`]) or remapped — `node:`
-/// shims, vendored modules, synthetic or agent-spoofed sources — pass through
-/// unchanged. Applied ONCE at the display boundary (the frames arrive here in
-/// uniform transpiled coordinates); error path only, so each distinct file
-/// re-runs the transpile pipeline once with map generation on.
-pub(crate) fn remap_stack_frames(err: &str) -> String {
-    remap_stack_frames_via(err, read_project_source)
-}
-
-/// As [`remap_stack_frames`], but confining frame source reads to an explicit
-/// project root — the server's variant, applied where a run error becomes a
-/// session's stored/returned `error` (the CLI resolves its root from the
-/// thread-local set at command startup; the server handlers run on tokio
-/// threads that never set it, so the agent's workspace root is passed in).
-pub(crate) fn remap_stack_frames_within(root: &Path, err: &str) -> String {
-    remap_stack_frames_via(err, |file| read_project_source_within(root, file))
-}
-
-fn remap_stack_frames_via(err: &str, read: impl Fn(&str) -> Option<String>) -> String {
-    use std::collections::HashMap;
-    let mut sources: HashMap<&str, Option<String>> = HashMap::new();
-    let mut out = String::with_capacity(err.len());
-    for (i, line) in err.split('\n').enumerate() {
-        if i > 0 {
-            out.push('\n');
-        }
-        let remapped = parse_stack_frame(line).and_then(|frame| {
-            let file = frame.file?;
-            let source = sources
-                .entry(file)
-                .or_insert_with(|| read(file))
-                .as_deref()?;
-            let pos = crate::runtime::typescript::transpile::remap_to_original(
-                Path::new(file),
-                source,
-                frame.line,
-                frame.col,
-            )?;
-            Some(format!(
-                "    at {} ({file}:{}:{})",
-                frame.name, pos.line, pos.column
-            ))
-        });
-        match remapped {
-            Some(frame) => out.push_str(&frame),
-            None => out.push_str(line),
-        }
-    }
-    out
 }
 
 /// Run a nested TypeScript **tool** file natively on the rust engine (G4).
@@ -718,7 +657,7 @@ fn panic_payload_message(panic: &(dyn std::any::Any + Send)) -> String {
     }
 }
 
-/// Transpile `source`, run it as a module on a fresh `chidori-js` engine, and
+/// Run `source` (TypeScript, executed directly) as a module on a fresh `chidori-js` engine, and
 /// invoke its entrypoint with `input`. The entrypoint is whatever the module
 /// passed to `run(handler)`, or `fallback_export` (e.g. `agent` for agents). The
 /// VM's `chidori.*` effects are forwarded to `backend.dispatch`, the durable
@@ -786,14 +725,16 @@ fn run_module_inner(
     host: Rc<dyn RunHost>,
     allow_image_restore: bool,
 ) -> Result<Value> {
-    // `Node` accepts relative `./foo` imports *and* allowlisted `node:` builtins
-    // (the special-cased `chidori` SDK import is stripped by transpilation). This
-    // is the durable default so `node:fs`/`crypto`/`timers` reach the
+    // Admission: the entry must parse and its imports must be allowed. `Node`
+    // accepts relative `./foo` imports *and* allowlisted `node:` builtins (the
+    // `chidori:agent` SDK import is ambient — see `configure_engine`). This is
+    // the durable default so `node:fs`/`crypto`/`timers` reach the
     // captured-effect natives installed below.
-    let opts = TranspileOptions {
-        import_policy: TypeScriptImportPolicy::Node,
-    };
-    let js = transpile_module(path, source, &opts)?;
+    //
+    // There is no transpile step: the engine executes the TypeScript `source`
+    // directly, so `js` below IS the author's source text.
+    prepare_module(path, source, TypeScriptImportPolicy::Node)?;
+    let js = source;
 
     // Mainline pause imaging (§5.2), off unless `CHIDORI_MAINLINE_IMAGE` says
     // otherwise. `_claim` keeps it to the outermost module of the run; the
@@ -809,7 +750,8 @@ fn run_module_inner(
     };
 
     let mut engine = chidori_js::Engine::new();
-    if let Some(sink) = host.trace_sink(&js) {
+    configure_engine(&mut engine);
+    if let Some(sink) = host.trace_sink(js) {
         engine.vm.trace_sink = Some(sink);
     }
     // Captured-effect natives (`node:` crypto/fs) + the determinism prelude
@@ -919,7 +861,7 @@ fn run_module_inner(
     let entry_key = path.to_string_lossy().to_string();
     // Resolve each `(specifier, importer)` to a sibling `.ts`/`.js` file (or, for
     // `node:` specifiers, the synthetic builtin shim) and hand the linker its
-    // transpiled ES module source. `node:` shims and vendored packages are pure
+    // source, untouched (the engine compiles TypeScript directly). `node:` shims and vendored packages are pure
     // string lookups resolved here (identically in-process and in the worker);
     // only the disk-reading sibling resolution is routed through `host.call` so
     // the isolate worker — which has no filesystem — brokers it to the parent.
@@ -932,7 +874,7 @@ fn run_module_inner(
     let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| match &image_ctx {
         None => ModuleOutcome::Done(engine.run_entrypoint_graph(
             &entry_key,
-            &js,
+            js,
             input,
             &slot,
             fallback_export,
@@ -942,7 +884,7 @@ fn run_module_inner(
             &mut engine,
             ctx,
             &entry_key,
-            &js,
+            js,
             input,
             &slot,
             fallback_export,
@@ -953,7 +895,7 @@ fn run_module_inner(
     // The image has to be taken while the engine is still alive, and only at
     // the quiescent point a suspension leaves behind.
     if let (Ok(ModuleOutcome::Paused(_)), Some(ctx)) = (&outcome, &image_ctx) {
-        crate::runtime::mainline_image::capture(ctx, &engine, &entry_key, &js);
+        crate::runtime::mainline_image::capture(ctx, &engine, &entry_key, js);
     }
     // Metering read-back: report the exact opcode count and peak heap to the
     // host (which persists it as the run's `metrics.json`) before the VM is
@@ -1091,7 +1033,7 @@ pub(crate) fn host_module_loader(
         if let Some(name) = specifier.strip_prefix("node:") {
             // Serve the shim by name under a stable synthetic key. The shim's own
             // `node:` imports (e.g. `node:buffer`) recurse through this same
-            // branch; its body is plain JS, so it needs no transpilation.
+            // branch; its body is plain JS.
             let src = crate::runtime::typescript::builtins::shim_source(name).ok_or_else(|| {
                 format!(
                     "unsupported node: builtin '{specifier}' (imported from {importer_key}); \
@@ -1125,7 +1067,7 @@ pub(crate) fn host_module_loader(
 
 /// Walk and compile (WITHOUT linking or evaluating) the module graph rooted at
 /// `path`, brokering module loads through `host` exactly as a run would — so
-/// this thread's transpile/script/module-compile caches are hot before a run
+/// this thread's script/module-compile caches are hot before a run
 /// arrives. Used by the isolate worker's prewarm phase (`FromParent::Prewarm`).
 ///
 /// Soundness needs no fingerprinting: every cache is keyed by the FULL source
@@ -1153,10 +1095,8 @@ pub(crate) fn prewarm_module_graph(
     ] {
         let _ = chidori_js::compiler::compile_script_cached(script);
     }
-    let opts = TranspileOptions {
-        import_policy: TypeScriptImportPolicy::Node,
-    };
-    let js = transpile_module(path, source, &opts).map_err(|e| e.to_string())?;
+    prepare_module(path, source, TypeScriptImportPolicy::Node).map_err(|e| e.to_string())?;
+    let js = source;
     let entry_key = path.to_string_lossy().to_string();
     let keys = Rc::new(std::cell::RefCell::new(std::collections::HashSet::from([
         entry_key.clone(),
@@ -1171,7 +1111,8 @@ pub(crate) fn prewarm_module_graph(
         resolved
     };
     let mut engine = chidori_js::Engine::new();
-    let result = engine.prepare_image_units(&entry_key, &js, &mut load);
+    configure_engine(&mut engine);
+    let result = engine.prepare_image_units(&entry_key, js, &mut load);
     // Break the realm's Rc cycles like every other engine teardown — the
     // prewarm engine never ran agent code, but its realm still cycles.
     engine.vm.dispose();
@@ -1861,7 +1802,7 @@ mod frame_tests {
     fn nested_framing_is_idempotent_not_double_prefixed() {
         // A tool/sub-agent error re-enters the awaiting engine wrapped as
         // `Error: JavaScript exception: <inner>` — collapse to one prefix,
-        // frames preserved in their raw coordinates (remap is display-time).
+        // frames preserved as-is.
         let nested = "Error: JavaScript exception: RangeError: division by zero\n\
                       \x20   at run (tools/divide.ts:7:23)\n\
                       \x20   at <anonymous> (agent.ts:2:5)";
@@ -2357,7 +2298,8 @@ mod tests {
         let path = dir.join("agent.ts");
         // The interface block only exists in the original TypeScript — the
         // frames must still point at the original lines (validate's throw on
-        // 7, lookup's call on 11), proving the source-map remap ran.
+        // 7, lookup's call on 11) with NO remapping: the engine executes the
+        // TypeScript directly, so its frames are original positions.
         let src = "import { chidori, run } from \"chidori:agent\";\n\
                    interface Row {\n\
                    \x20 id: string;\n\
@@ -2385,9 +2327,7 @@ mod tests {
             "frame-carrying errors keep the class name: {err}"
         );
         let path_str = path.to_string_lossy();
-        // The engine boundary carries raw (transpiled-bundle) frames with
-        // real file labels; remapping to original TypeScript is applied once
-        // at display. Both frames name the agent file with SOME position.
+        // Both frames name the agent file.
         assert!(
             err.contains(&format!("at validate ({path_str}:")),
             "innermost frame is labeled with its module: {err}"
@@ -2397,11 +2337,10 @@ mod tests {
             "caller frame is labeled too: {err}"
         );
 
-        // Display-time remap lands both frames on their original lines — the
-        // throw statement (7) for the innermost frame and the call site (11)
-        // for its caller, past the interface block that only exists in the
-        // original TypeScript.
-        let remapped = remap_stack_frames(&err);
+        // Both frames sit on their original lines straight out of the engine
+        // — the throw statement (7) for the innermost frame and the call site
+        // (11) for its caller, past the interface block.
+        let remapped = &err;
         assert!(
             remapped.contains(&format!("at validate ({path_str}:7:")),
             "innermost frame remaps to the original throw line: {remapped}"
@@ -2464,11 +2403,11 @@ mod tests {
             "the denial names the gated target: {err}"
         );
 
-        // Frames arrive in transpiled coordinates; remap at the display
-        // boundary exactly as the CLI does, then the handler frame must land
-        // on the gated call (line 4), not the `run(` line (line 3).
+        // Frames are original-TypeScript positions, straight from the engine:
+        // the handler frame must land on the gated call (line 4), not the
+        // `run(` line (line 3).
         super::set_display_project_root(dir.clone());
-        let remapped = remap_stack_frames(&err);
+        let remapped = &err;
         let path_str = path.to_string_lossy();
         assert!(
             remapped.contains(&format!("at <anonymous> ({path_str}:4:")),
@@ -2534,7 +2473,7 @@ mod tests {
         );
 
         super::set_display_project_root(dir.clone());
-        let remapped = remap_stack_frames(&err);
+        let remapped = &err;
         let path_str = path.to_string_lossy();
         assert!(
             remapped.contains(&format!("at <anonymous> ({path_str}:5:")),
@@ -3570,7 +3509,7 @@ mod tests {
     #[test]
     fn run_agent_resolves_relative_module_imports() {
         // A multi-file agent: the entry imports a helper from a sibling `.ts`
-        // module. The rust engine resolves + transpiles + links the graph.
+        // module. The rust engine resolves + compiles + links the graph.
         let ctx = RuntimeContext::new();
         let dir = std::env::temp_dir().join(format!("chidori-rust-mods-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(dir.join("lib")).unwrap();
@@ -3811,7 +3750,7 @@ mod tests {
     }
 
     /// Run a pure-compute agent (no host effects) through the full engine path
-    /// (transpile + module graph + `node:` shims) and return its completed value.
+    /// (direct TypeScript compile + module graph + `node:` shims) and return its completed value.
     fn run_compute_agent(name: &str, source: &str) -> serde_json::Value {
         let ctx = RuntimeContext::new();
         let dir =

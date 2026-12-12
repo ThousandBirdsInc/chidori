@@ -791,15 +791,11 @@ pub(super) async fn get_holdings(
 }
 
 /// Render an agent-run error for a session's stored/returned `error` field.
-/// Uncaught-exception stack frames arrive from the engine in transpiled
-/// coordinates; remap them to positions in the original TypeScript against
-/// the served agent's workspace root — the same display-boundary remap the
-/// CLI applies in `main::report_cli_error` (which resolves its root from a
-/// thread-local these tokio handlers never set). Frames that can't be read
-/// or remapped pass through unchanged, as does any error without frames.
-pub(super) fn agent_error_string(agent_path: &FsPath, e: &anyhow::Error) -> String {
-    let root = crate::runtime::typescript::transpile::find_workspace_root(agent_path);
-    crate::runtime::rust_engine::remap_stack_frames_within(&root, &e.to_string())
+/// The engine executes TypeScript directly, so an uncaught exception's stack
+/// frames already carry positions in the original `.ts` source — there is
+/// nothing to remap, here or at any other display boundary.
+pub(super) fn agent_error_string(_agent_path: &FsPath, e: &anyhow::Error) -> String {
+    e.to_string()
 }
 
 /// Map a finished engine run onto a stored session: status, output, call log,

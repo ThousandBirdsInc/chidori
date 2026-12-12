@@ -33,8 +33,12 @@ export const EFFECTS = [
  * effect globals the runtime installs. Payload shapes mirror the native host
  * (`prompt` → `{text, opts}`, `input` → `{prompt, opts}`, `tool` →
  * `{name, kwargs}`, `log` → `{message, fields}`).
+ *
+ * Installed as a global (not a lexical `const`) so an agent may also write
+ * `import { chidori } from "chidori:agent"` — that import is ambient and
+ * resolves to this object.
  */
-export const PRELUDE = `const chidori = globalThis.chidori = {
+export const PRELUDE = `globalThis.chidori = {
   prompt: (text, opts) => prompt({ text: String(text), opts: opts ?? null }),
   input: (message, opts) => input({ prompt: String(message), opts: opts ?? null }),
   tool: (name, kwargs) => tool({ name: String(name), kwargs: kwargs ?? null }),
@@ -240,14 +244,15 @@ export class BrowserAgent {
   }
 
   /**
-   * Start a fresh recording of `source` (TypeScript or JavaScript — TS is
-   * stripped by the wasm module's oxc transpiler).
+   * Start a fresh recording of `source` (TypeScript or JavaScript — the
+   * engine executes TypeScript directly; nothing is transpiled, and the
+   * saved bundle carries the source exactly as written).
    * @param {*} wasm - the initialized chidori_wasm module
    * @param {{ source: string, filename?: string } & HostOptions} options
    */
   static start(wasm, { source, filename = 'agent.ts', ...host }) {
-    const js = wasm.stripTypes(source, filename);
-    const runtime = new wasm.WasmRuntime(PRELUDE + js, EFFECTS);
+    const bundle = wasm.agentBundle(PRELUDE, source, filename);
+    const runtime = new wasm.WasmRuntime(bundle, EFFECTS);
     return new BrowserAgent(wasm, runtime, host);
   }
 

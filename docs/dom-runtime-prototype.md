@@ -38,10 +38,10 @@ What's wired for building on top of (vs. the engine-only prototype):
   `normalize`, `innerHTML` parser.
 - **P1 — versioned wire format: DONE.** `PROTOCOL_VERSION`, `RenderBatch`,
   `SessionJournal.version`.
-- **P1 — JSX authoring: DONE.** `chidori_js::jsx::transpile_jsx` lowers JSX/TSX to
-  classic `React.createElement` (+ strips TS), and the runtime transpile emits
-  classic JSX for `.tsx` agents. Kept out of the conformance-critical default
-  compile path.
+- **P1 — JSX authoring: DONE.** The engine's compiler lowers JSX/TSX directly to
+  classic `React.createElement` calls (no transpile step; see
+  `crates/chidori-js/src/compiler/jsx.rs`). `.tsx`/`.jsx` agents use it too;
+  plain `.js`/`.ts` sources never parse JSX.
 - **P1 — npm package resolution: DONE.** `import React from 'react'` and
   `import { renderToStaticMarkup } from 'react-dom/server'` resolve through a
   built-in vendored-package registry

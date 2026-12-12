@@ -21,7 +21,7 @@
 
 use wasm_bindgen::prelude::*;
 
-pub mod transpile;
+pub mod bundle;
 
 pub mod driver {
     //! The wasm-agnostic driver core: everything here is testable on the
@@ -159,12 +159,14 @@ pub fn eval_script(src: &str) -> Result<String, JsValue> {
     chidori_js::eval_to_string(src).map_err(to_js)
 }
 
-/// Strip TypeScript syntax from an agent source, returning plain JavaScript.
-/// `filename` picks the dialect (`agent.tsx` enables JSX); pass `agent.ts`
-/// when in doubt. Mirrors the native runtime's transpile defaults.
-#[wasm_bindgen(js_name = stripTypes)]
-pub fn strip_types(source: &str, filename: &str) -> Result<String, JsValue> {
-    transpile::strip_types(source, filename).map_err(to_js)
+/// Build the durable bundle for an agent source: a language pragma, the
+/// host `prelude`, and the source itself — unmodified. TypeScript (and JSX)
+/// is executed directly by the engine; nothing is transpiled. `filename`
+/// picks the dialect (`agent.tsx` enables JSX); pass `agent.ts` when in
+/// doubt. Throws on a syntax error.
+#[wasm_bindgen(js_name = agentBundle)]
+pub fn agent_bundle(prelude: &str, source: &str, filename: &str) -> Result<String, JsValue> {
+    bundle::agent_bundle(prelude, source, filename).map_err(to_js)
 }
 
 /// The durable runtime, driven from JavaScript. See the crate docs for the
@@ -299,6 +301,32 @@ mod tests {
         assert_eq!(live, 2);
         assert_eq!(d.console_lines(), vec!["sum: 42".to_string()]);
         assert!(!d.journal_bytes().is_empty());
+    }
+
+    #[test]
+    fn typescript_bundle_records_and_replays_without_a_transpile_step() {
+        // The author's TypeScript goes into the bundle verbatim (types,
+        // an enum, an ambient SDK import); the runtime compiles it directly.
+        let ts = r#"
+import type { Chidori } from "chidori:agent";
+interface Pair { a: number; b: number }
+enum Label { Sum = "sum" }
+export async function main(): Promise<void> {
+  const pair: Pair = { a: await fetchValue({ key: "a" }), b: await fetchValue({ key: "b" }) };
+  console.log(`${Label.Sum}: ${(pair.a + pair.b) as number}`);
+}
+main();
+"#;
+        let bundle = crate::bundle::agent_bundle("", ts, "agent.ts").unwrap();
+        assert!(bundle.contains("interface Pair"), "source is carried as-is");
+        let mut d = Driver::record(&bundle, effects());
+        assert_eq!(pump(&mut d, &mut vec![10, 32]), 2);
+        assert_eq!(d.console_lines(), vec!["sum: 42".to_string()]);
+
+        let mut d2 = Driver::from_blob(&d.to_blob()).unwrap();
+        assert_eq!(pump(&mut d2, &mut Vec::new()), 0);
+        assert_eq!(d2.console_lines(), vec!["sum: 42".to_string()]);
+        assert_eq!(d2.divergence(), None);
     }
 
     #[test]

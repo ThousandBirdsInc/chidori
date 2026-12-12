@@ -28,7 +28,7 @@ A high-level map of the runtime.
 └──────────────────────────────────────────────────────┘
 ```
 
-- **TypeScript runtime** transpiles `.ts` agents and exposes a deterministic `chidori` host API.
+- **TypeScript runtime** executes `.ts` agents directly (the engine compiles the TypeScript AST to bytecode; there is no transpile step) and exposes a deterministic `chidori` host API.
 - **Host functions** are the only way agents touch the outside world.
 - **Call-log / replay engine** records every host call and replays the journal for deterministic, zero-LLM-call resume.
 - **LLM providers** speak both API shapes — Anthropic Messages and OpenAI chat-completions — against the vendor endpoints or any compatible one (LiteLLM, DeepSeek, MiniMax, gateways…), with OpenRouter as the `chidori model-login` fallback; all via `reqwest`.
@@ -51,7 +51,7 @@ chidori/
 │   │   │   ├── server.rs       # HTTP server (serve + session API)
 │   │   │   ├── runtime/
 │   │   │   │   ├── engine.rs       # agent dispatch + runtime persistence
-│   │   │   │   ├── typescript/     # TypeScript runtime, bindings, tools, transpile
+│   │   │   │   ├── typescript/     # TypeScript runtime, bindings, tools, import admission
 │   │   │   │   ├── host_core.rs    # language-neutral durable host behavior
 │   │   │   │   ├── context.rs      # Runtime context (call log + replay)
 │   │   │   │   ├── call_log.rs     # Checkpoint data structures

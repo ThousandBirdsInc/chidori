@@ -82,7 +82,7 @@ export interface Branch {
   turns: number;
   /**
    * The agent source this timeline was running when stashed (its blob's
-   * bundle is the *transpiled* form, so the readable source rides along for
+   * bundle also carries the host prelude, so the bare source rides along for
    * display; absent on branches stashed before self-modification existed).
    */
   source?: string;
