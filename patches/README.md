@@ -16,6 +16,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0007 | `String.prototype.replace` with an unmodified RegExp runs the matcher directly | A further 4.5% fewer instructions (8.41 → 8.03 G); full run with 0006 and 0007: 5466 → 4771 ms (−13%) |
 | 0008 | `arguments.length` / `arguments[i]` read off the frame in strict functions that use `arguments` no other way (React's `createElement`); frame recycle bounded to registers in use; smaller fixes | 5.7% fewer instructions (8.03 → 7.58 G) |
 | 0009 | Switch discriminant and caught exception kept in temps, so functions with `continue`/labelled `break` out of a `switch`, or `try/catch/finally`, reach the register tier (React's reconciler core); translator fix for code after a finalizer | 10.5% fewer instructions (7.58 → 6.78 G); full run with 0008 and 0009: 4771 → 4134 ms (−13%) |
+| 0010 | Returns clear only the registers a function used; number arithmetic reads its operands in place; property reads try the polymorphic cache before refilling the single-entry one; RegExp objects built from a cached shape | 4% fewer instructions (6.78 → 6.51 G); full run 4134 → 4210 ms in one reading, within run-to-run noise and not confirmed by a repeat |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

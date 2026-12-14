@@ -1,0 +1,486 @@
+From fcefb4995fc0940999a27ca8bd0aed8e9dca05ed Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 05:00:04 +0000
+Subject: [PATCH] engine: cheaper returns and property reads that settle on the
+ polymorphic cache
+
+Returning from a call cleared every register through an out-of-line
+drop: registers holding numbers, booleans or object handles are now
+just overwritten, and an empty cell list is not drained. Operands an op
+moves out of a register are released the same way, and arithmetic on
+two Numbers reads them in place.
+
+A property read that is answered by the polymorphic entries (a method
+on the prototype of an object with own fields, a second shape, a
+getter) consulted them only after a full own-property lookup had
+failed; they are now consulted first. Comparing two short property
+names is decided inline, and RegExp objects are created from one
+cached shape.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs   | 140 ++++++++++++++++++++++++--------
+ crates/chidori-js/src/gc.rs     |   1 +
+ crates/chidori-js/src/realm.rs  |   4 +
+ crates/chidori-js/src/regexp.rs |  82 +++++++------------
+ crates/chidori-js/src/value.rs  |  48 +++++++++++
+ 5 files changed, 191 insertions(+), 84 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index f9a0b32..60b30c1 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3488,18 +3488,26 @@ impl Vm {
+             .iter()
+             .skip(used)
+             .all(|v| matches!(v, Value::Undefined)));
+-        for slot in frame.locals.iter_mut().take(used) {
++        let live = used.min(frame.locals.len());
++        for slot in &mut frame.locals[..live] {
++            // `put` releases a string/symbol/bigint and merely overwrites
++            // anything else (objects are traced, not counted), so the common
++            // leftovers — numbers, booleans, object handles — cost a tag
++            // test and a store instead of a drop-glue call.
+             if !matches!(slot, Value::Undefined) {
+-                *slot = Value::Undefined;
++                Value::put(slot, Value::Undefined);
+             }
+         }
+-        for cell in frame.cells.drain(..) {
+-            // A localized binding's slot is the shared placeholder (see
+-            // `init_frame`): never poolable (its count is never 1), so skip
+-            // the pool probe — this was one out-of-line call per cell per
+-            // return, on every call of a function with localized bindings.
+-            if !Rc::ptr_eq(&cell, &self.dummy_cell) {
+-                self.recycle_cell(cell);
++        if !frame.cells.is_empty() {
++            for cell in frame.cells.drain(..) {
++                // A localized binding's slot is the shared placeholder (see
++                // `init_frame`): never poolable (its count is never 1), so
++                // skip the pool probe — this was one out-of-line call per
++                // cell per return, on every call of a function with
++                // localized bindings.
++                if !Rc::ptr_eq(&cell, &self.dummy_cell) {
++                    self.recycle_cell(cell);
++                }
+             }
+         }
+         // Clears guarded by "already clear": each unconditional `= Undefined`
+@@ -4473,6 +4481,9 @@ impl Vm {
+                 return Ok(Value::Number(st.len_utf16() as f64));
+             }
+         }
++        // Set once the polymorphic entries were consulted (and missed) for
++        // this receiver, so the tail below does not walk them again.
++        let mut poly_missed = false;
+         if let Value::Object(o) = obj {
+             if let Some(ic) = ic {
+                 let b = o.borrow();
+@@ -4560,6 +4571,24 @@ impl Vm {
+                             }
+                         }
+                     }
++                    // The polymorphic entries come BEFORE any refill attempt:
++                    // a site that settled on them (a method read off the
++                    // prototype of an object that has own fields, a second
++                    // shape, a getter) would otherwise pay a full — and
++                    // failing — own-property lookup on every visit before
++                    // reaching the entry that answers it.
++                    let poly = match ic.ext.borrow().as_deref() {
++                        Some(ext) => crate::ic::chain_lookup(o, ext),
++                        None => crate::ic::ChainHit::Miss,
++                    };
++                    match poly {
++                        crate::ic::ChainHit::Value(v) => return Ok(v),
++                        crate::ic::ChainHit::Getter(g) => {
++                            drop(b);
++                            return self.call(g, obj.clone(), &[]);
++                        }
++                        crate::ic::ChainHit::Miss => poly_missed = true,
++                    }
+                     // Refill: own data property first (ordinary only),
+                     // then a one-level proto data property when no own
+                     // props can shadow.
+@@ -4607,9 +4636,13 @@ impl Vm {
+         // getters, absent keys, and non-plain-object receivers.
+         if let Some(ic) = ic {
+             if let Some(start) = self.lookup_start(obj) {
+-                let hit = match ic.ext.borrow().as_deref() {
+-                    Some(ext) => crate::ic::chain_lookup(&start, ext),
+-                    None => crate::ic::ChainHit::Miss,
++                let hit = if poly_missed {
++                    crate::ic::ChainHit::Miss
++                } else {
++                    match ic.ext.borrow().as_deref() {
++                        Some(ext) => crate::ic::chain_lookup(&start, ext),
++                        None => crate::ic::ChainHit::Miss,
++                    }
+                 };
+                 return match hit {
+                     crate::ic::ChainHit::Value(v) => Ok(v),
+@@ -4655,7 +4688,7 @@ impl Vm {
+                                 writable: true,
+                             } = &mut prop.kind
+                             {
+-                                *slot = value.clone();
++                                Value::put(slot, value.clone());
+                                 return Ok(value);
+                             }
+                         }
+@@ -4669,7 +4702,7 @@ impl Vm {
+                                     writable: true,
+                                 } = &mut prop.kind
+                                 {
+-                                    *slot = value.clone();
++                                    Value::put(slot, value.clone());
+                                     return Ok(value);
+                                 }
+                             }
+@@ -4694,7 +4727,7 @@ impl Vm {
+                             writable: true,
+                         } = &mut prop.kind
+                         {
+-                            *slot = value.clone();
++                            Value::put(slot, value.clone());
+                             match new_shape {
+                                 Some(s) if mono_taken => Self::set_own_fill(ic, s, idx as u32),
+                                 s => {
+@@ -5751,11 +5784,11 @@ impl Vm {
+                 ($i:expr, $slot:ident) => {{
+                     let i = $i as usize;
+                     if i & crate::reg::TAKE as usize != 0 {
+-                        $slot = std::mem::replace(
++                        $slot = crate::value::Taken::new(std::mem::replace(
+                             &mut frame.locals[i & !(crate::reg::TAKE as usize)],
+                             Value::Undefined,
+-                        );
+-                        &$slot
++                        ));
++                        &*$slot
+                     } else {
+                         &frame.locals[i]
+                     }
+@@ -5768,18 +5801,18 @@ impl Vm {
+                 ($a:expr, $b:expr, $ta:ident, $tb:ident) => {{
+                     let (ia, ib) = ($a as usize, $b as usize);
+                     $ta = if ia & crate::reg::TAKE as usize != 0 {
+-                        Some(std::mem::replace(
++                        Some(crate::value::Taken::new(std::mem::replace(
+                             &mut frame.locals[ia & !(crate::reg::TAKE as usize)],
+                             Value::Undefined,
+-                        ))
++                        )))
+                     } else {
+                         None
+                     };
+                     $tb = if ib & crate::reg::TAKE as usize != 0 {
+-                        Some(std::mem::replace(
++                        Some(crate::value::Taken::new(std::mem::replace(
+                             &mut frame.locals[ib & !(crate::reg::TAKE as usize)],
+                             Value::Undefined,
+-                        ))
++                        )))
+                     } else {
+                         None
+                     };
+@@ -5887,7 +5920,7 @@ impl Vm {
+                     if matches!(slot, Value::Uninitialized) {
+                         tdz_throw!();
+                     }
+-                    *slot = v;
++                    Value::put(slot, v);
+                 }
+                 ROp::InitLocalTdz { local } => wr!(*local, Value::Uninitialized),
+                 ROp::IncLocal { local, dec } => {
+@@ -5939,11 +5972,26 @@ impl Vm {
+                 ROp::Arith { kind, dst, a, b } => {
+                     // Number × Number inline (the generic `arith` call is the
+                     // BigInt/coercion path).
+-                    let (a, b) = (rd!(*a), rd!(*b));
+-                    let r = if let (Value::Number(x), Value::Number(y)) = (&a, &b) {
+-                        Value::Number(number_arith_raw(*x, *y, *kind))
+-                    } else {
+-                        tryv!(self.arith(a, b, *kind))
++                    // Peeked in place: two Numbers need neither a copy out of
++                    // the registers nor a release afterwards. (A consumed
++                    // temp then keeps its dead Number instead of being
++                    // reset — nothing reads a dead register.)
++                    const KEEP: usize = !(crate::reg::TAKE as usize);
++                    let fast = match (
++                        &frame.locals[*a as usize & KEEP],
++                        &frame.locals[*b as usize & KEEP],
++                    ) {
++                        (Value::Number(x), Value::Number(y)) => {
++                            Some(number_arith_raw(*x, *y, *kind))
++                        }
++                        _ => None,
++                    };
++                    let r = match fast {
++                        Some(n) => Value::Number(n),
++                        None => {
++                            let (a, b) = (rd!(*a), rd!(*b));
++                            tryv!(self.arith(a, b, *kind))
++                        }
+                     };
+                     wr!(*dst, r);
+                 }
+@@ -5956,12 +6004,17 @@ impl Vm {
+                     // A Number constant is read straight off the const table
+                     // (no `Value` materialization) when the operand is a
+                     // Number — the `i % 7`, `i & 1023`, `x * 3` idioms.
+-                    let a = rd!(*a);
+-                    let r = match (&a, &consts[*konst as usize]) {
++                    const KEEP: usize = !(crate::reg::TAKE as usize);
++                    let fast = match (&frame.locals[*a as usize & KEEP], &consts[*konst as usize]) {
+                         (Value::Number(x), Const::Number(k)) => {
+-                            Value::Number(number_arith_raw(*x, *k, *kind))
++                            Some(number_arith_raw(*x, *k, *kind))
+                         }
+-                        _ => {
++                        _ => None,
++                    };
++                    let r = match fast {
++                        Some(n) => Value::Number(n),
++                        None => {
++                            let a = rd!(*a);
+                             let b = const_of(consts, *konst);
+                             tryv!(self.arith(a, b, *kind))
+                         }
+@@ -5991,6 +6044,27 @@ impl Vm {
+                     let r = tryv!(self.arith(a, b, *kind));
+                     wr!(*dst, r);
+                 }
++                // `!x` and `typeof x` only look at the operand.
++                ROp::Unary {
++                    kind: RUnary::Not,
++                    dst,
++                    src,
++                } => {
++                    let taken;
++                    let v: &Value = rref!(*src, taken);
++                    let r = Value::Bool(!self.to_boolean(v));
++                    wr!(*dst, r);
++                }
++                ROp::Unary {
++                    kind: RUnary::Typeof,
++                    dst,
++                    src,
++                } => {
++                    let taken;
++                    let v: &Value = rref!(*src, taken);
++                    let r = Value::String(crate::names::typeof_result(v.type_of()));
++                    wr!(*dst, r);
++                }
+                 ROp::Unary { kind, dst, src } => {
+                     let a = rd!(*src);
+                     let r = match kind {
+@@ -6494,7 +6568,7 @@ impl Vm {
+         }
+         macro_rules! wr {
+             ($i:expr, $v:expr) => {
+-                frame.locals[$i as usize] = $v
++                Value::put(&mut frame.locals[$i as usize], $v)
+             };
+         }
+         match op {
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index cc5d6ae..c5354bd 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -900,6 +900,7 @@ impl Trace for Realm {
+             array_values,
+             regexp_pristine,
+             regexp_pristine_shape: _,
++            regexp_shape: _,
+             string_char_code_at,
+             builtin_iter_next,
+             object_proto,
+diff --git a/crates/chidori-js/src/realm.rs b/crates/chidori-js/src/realm.rs
+index e5ee850..b19fb5a 100644
+--- a/crates/chidori-js/src/realm.rs
++++ b/crates/chidori-js/src/realm.rs
+@@ -58,6 +58,9 @@ pub struct Realm {
+     /// the slot of each: while the prototype still has this shape the check
+     /// reads eleven slots instead of probing eleven keys.
+     pub regexp_pristine_shape: Option<(Rc<crate::shape::Shape>, Vec<u32>)>,
++    /// The shape every RegExp object is created with (its four internal
++    /// slots), resolved on first use.
++    pub regexp_shape: Option<Rc<crate::shape::Shape>>,
+     /// The canonical `String.prototype.charCodeAt`, pinned at install for
+     /// the kernel `CharCodeAt` entry guard (and bail-shape reconstruction).
+     pub string_char_code_at: Option<JsObject>,
+@@ -327,6 +330,7 @@ impl Realm {
+             array_values: None,
+             regexp_pristine: Vec::new(),
+             regexp_pristine_shape: None,
++            regexp_shape: None,
+             builtin_iter_next: Vec::new(),
+             object_proto: bare(),
+             function_proto: bare(),
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index 2a7438b..a62d539 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -2510,60 +2510,40 @@ impl Vm {
+             return Err(self.throw_syntax(&msg));
+         }
+         let source = if pattern.is_empty() { "(?:)" } else { pattern };
+-        let o = self.alloc(ObjectData::new(
+-            Some(self.realm.regexp_proto),
+-            Internal::Ordinary,
+-        ));
+-        {
+-            let mut b = o.borrow_mut();
++        // Every RegExp has the same four own slots in the same order, so the
++        // shape is resolved once per realm and each object is one slot-vec
++        // allocation — no per-key transition lookups.
++        let shape = match &self.realm.regexp_shape {
++            Some(s) => s.clone(),
++            None => {
++                let mut leaf = self.realm.shape_root.clone();
++                for k in [REGEXP_MARK, "[[Source]]", "[[Flags]]", "lastIndex"] {
++                    leaf = leaf.transition(PropertyKey::str(k));
++                }
++                self.realm.regexp_shape = Some(leaf.clone());
++                leaf
++            }
++        };
++        let hidden = |value: Value, writable: bool| Property {
++            kind: PropertyKind::Data { value, writable },
++            enumerable: false,
++            configurable: false,
++        };
++        let slots = vec![
+             // Hidden brand marker.
+-            b.own_insert(
+-                PropertyKey::str(REGEXP_MARK),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::Bool(true),
+-                        writable: false,
+-                    },
+-                    enumerable: false,
+-                    configurable: false,
+-                },
+-            );
++            hidden(Value::Bool(true), false),
+             // Internal source/flags strings used by exec to re-parse per call.
+-            b.own_insert(
+-                PropertyKey::str("[[Source]]"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::str(source),
+-                        writable: false,
+-                    },
+-                    enumerable: false,
+-                    configurable: false,
+-                },
+-            );
+-            b.own_insert(
+-                PropertyKey::str("[[Flags]]"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::str(flags),
+-                        writable: false,
+-                    },
+-                    enumerable: false,
+-                    configurable: false,
+-                },
+-            );
++            hidden(Value::str(source), false),
++            hidden(Value::str(flags), false),
+             // The writable lastIndex data property.
+-            b.own_insert(
+-                PropertyKey::str("lastIndex"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::Number(0.0),
+-                        writable: true,
+-                    },
+-                    enumerable: false,
+-                    configurable: false,
+-                },
+-            );
+-        }
++            hidden(Value::Number(0.0), true),
++        ];
++        let o = self.alloc(ObjectData::new_shaped_with(
++            Some(self.realm.regexp_proto),
++            shape,
++            slots,
++            false,
++        ));
+         Ok(Value::Object(o))
+     }
+ }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index d782280..36e1edf 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -612,7 +612,23 @@ impl JsString {
+ }
+ 
+ impl PartialEq for JsString {
++    /// The inline-vs-inline case — short property names, which is nearly
++    /// every key compare of a shape walk — is decided here, in the caller;
++    /// everything else goes out of line.
++    #[inline(always)]
+     fn eq(&self, other: &Self) -> bool {
++        match (&self.0, &other.0) {
++            (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
++                a == b && ab == bb
++            }
++            _ => self.eq_general(other),
++        }
++    }
++}
++
++impl JsString {
++    #[inline(never)]
++    fn eq_general(&self, other: &Self) -> bool {
+         // Pointer-equality fast path: strings are shared by `Rc`, and the hot
+         // comparisons (property-map probes against bytecode-constant keys)
+         // usually compare a clone of the very same allocation. Content equality
+@@ -791,6 +807,38 @@ pub enum Value {
+     Hole = 9,
+ }
+ 
++/// A value an interpreter op moved out of a register and will let go of
++/// when the op ends. Dropping it releases a string/symbol/bigint and does
++/// nothing for anything else — the same rule as [`Value::put`] — so the
++/// usual case (a number, a boolean, an object handle) costs a tag test
++/// rather than an out-of-line drop call.
++pub struct Taken(std::mem::ManuallyDrop<Value>);
++
++impl Taken {
++    #[inline(always)]
++    pub fn new(v: Value) -> Taken {
++        Taken(std::mem::ManuallyDrop::new(v))
++    }
++}
++
++impl std::ops::Deref for Taken {
++    type Target = Value;
++    #[inline(always)]
++    fn deref(&self) -> &Value {
++        &self.0
++    }
++}
++
++impl Drop for Taken {
++    #[inline(always)]
++    fn drop(&mut self) {
++        if self.0.is_counted() {
++            let v = std::mem::replace(&mut self.0, std::mem::ManuallyDrop::new(Value::Undefined));
++            drop(std::mem::ManuallyDrop::into_inner(v));
++        }
++    }
++}
++
+ impl Clone for Value {
+     /// Objects, numbers and the other immediates are plain copies, tested
+     /// for inline; only the reference-counted variants take the call.
+-- 
+2.43.0
+
