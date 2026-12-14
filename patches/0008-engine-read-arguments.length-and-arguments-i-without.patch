@@ -1,0 +1,685 @@
+From a7b905b4fe555cd49264c1178518ccae5f6eeb0c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 04:39:57 +0000
+Subject: [PATCH 8/9] engine: read arguments.length and arguments[i] without
+ the arguments object
+
+A strict function whose only uses of 'arguments' are '.length' and
+'[i]' reads no longer builds the object on every call: the reads come
+off the frame's argument list (new ArgsLength/ArgsGet ops in both
+tiers). Any other resolution of the binding - passing it on, writing
+through it, an arrow capturing it - rewrites the prologue and the read
+sites in place to the ordinary object form when the function is
+finished, so behaviour is unchanged. Such functions also regain the
+cells-to-locals pass that 'arguments' used to switch off.
+
+Also: frame recycling walks only the registers the function uses and
+the register file is grow-only on entry; index-key parsing works on
+bytes; the RegExp replace guard reads pinned slots when
+RegExp.prototype still has its install-time shape, and requires each
+member to keep its data/accessor kind.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ .../chidori-js/src/builtins/regexp_builtin.rs |  74 ++++++++++---
+ crates/chidori-js/src/bytecode.rs             |  10 ++
+ crates/chidori-js/src/compiler.rs             | 103 +++++++++++++++++-
+ crates/chidori-js/src/exec.rs                 |  58 +++++++++-
+ crates/chidori-js/src/gc.rs                   |   1 +
+ crates/chidori-js/src/realm.rs                |   5 +
+ crates/chidori-js/src/reg.rs                  |  25 ++++-
+ crates/chidori-js/src/value.rs                |  26 ++++-
+ crates/chidori-js/tests/arguments_direct.rs   | 103 ++++++++++++++++++
+ 9 files changed, 376 insertions(+), 29 deletions(-)
+ create mode 100644 crates/chidori-js/tests/arguments_direct.rs
+
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index c7b13e5..db8e14b 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -22,6 +22,7 @@ use crate::regexp::{
+ };
+ use crate::value::*;
+ use crate::vm::Vm;
++use std::rc::Rc;
+ 
+ pub fn install(vm: &mut Vm) {
+     let proto = vm.realm.regexp_proto;
+@@ -170,36 +171,59 @@ pub const PRISTINE_KEYS: [&str; 10] = [
+ 
+ /// The function a prototype property resolves to without running code: a
+ /// data property's value, or an accessor's getter.
+-fn pristine_target(proto: &JsObject, key: &PropertyKey) -> Option<JsObject> {
++fn pristine_target(proto: &JsObject, key: &PropertyKey, pin_index: usize) -> Option<JsObject> {
+     let b = proto.borrow();
+-    match &b.own_get(key)?.kind {
+-        PropertyKind::Data {
+-            value: Value::Object(f),
+-            ..
+-        } => Some(*f),
+-        PropertyKind::Accessor {
+-            get: Some(Value::Object(f)),
+-            ..
+-        } => Some(*f),
+-        _ => None,
+-    }
++    prop_target(b.own_get(key)?, pin_index)
+ }
+ 
+ fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
+     let mut fns = Vec::with_capacity(PRISTINE_KEYS.len() + 1);
+-    for name in PRISTINE_KEYS {
+-        match pristine_target(proto, &PropertyKey::str(name)) {
++    for (i, name) in PRISTINE_KEYS.iter().enumerate() {
++        match pristine_target(proto, &PropertyKey::str(name), i) {
+             Some(f) => fns.push(f),
+             None => return,
+         }
+     }
+-    match pristine_target(proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone())) {
++    let replace_key = PropertyKey::Sym(vm.realm.symbol_replace.clone());
++    match pristine_target(proto, &replace_key, PRISTINE_KEYS.len()) {
+         Some(f) => fns.push(f),
+         None => return,
+     }
++    // Slot of each pinned member, for the shape-verified form of the check.
++    let pinned_shape = {
++        let b = proto.borrow();
++        b.own_shape().and_then(|shape| {
++            let mut slots = Vec::with_capacity(fns.len());
++            for name in PRISTINE_KEYS {
++                slots.push(shape.lookup(&PropertyKey::str(name))?);
++            }
++            slots.push(shape.lookup(&PropertyKey::Sym(vm.realm.symbol_replace.clone()))?);
++            Some((shape.clone(), slots))
++        })
++    };
++    vm.realm.regexp_pristine_shape = pinned_shape;
+     vm.realm.regexp_pristine = fns;
+ }
+ 
++/// The function a pinned member must hold, without running code: `exec` and
++/// `@@replace` (first and last in pin order) are data properties, the rest
++/// are accessors and it is their getter. A member that changed kind does not
++/// count, even if it holds the same function.
++fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
++    let accessor = pin_index != 0 && pin_index != PRISTINE_KEYS.len();
++    match &prop.kind {
++        PropertyKind::Data {
++            value: Value::Object(f),
++            ..
++        } if !accessor => Some(*f),
++        PropertyKind::Accessor {
++            get: Some(Value::Object(f)),
++            ..
++        } if accessor => Some(*f),
++        _ => None,
++    }
++}
++
+ /// Whether `rx` is a RegExp a replace can run without consulting any user
+ /// code: its prototype is the realm's `RegExp.prototype`, that prototype
+ /// still holds every pinned built-in, and the object itself carries nothing
+@@ -227,12 +251,26 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
+     if pinned.len() != PRISTINE_KEYS.len() + 1 {
+         return None;
+     }
+-    for (name, want) in PRISTINE_KEYS.iter().zip(pinned) {
+-        if !pristine_target(&proto, &PropertyKey::str(name))?.same(want) {
++    // Same shape as at install: every pinned key still sits at its slot, so
++    // only the values (and their data/accessor kind) need comparing.
++    if let Some((shape, slots)) = &vm.realm.regexp_pristine_shape {
++        let b = proto.borrow();
++        if b.own_shape().is_some_and(|s| Rc::ptr_eq(s, shape)) {
++            for (i, (slot, want)) in slots.iter().zip(pinned).enumerate() {
++                if !prop_target(b.own_prop_at(*slot as usize)?, i)?.same(want) {
++                    return None;
++                }
++            }
++            return Some(last_index);
++        }
++    }
++    for (i, (name, want)) in PRISTINE_KEYS.iter().zip(pinned).enumerate() {
++        if !pristine_target(&proto, &PropertyKey::str(name), i)?.same(want) {
+             return None;
+         }
+     }
+-    let replace = pristine_target(&proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone()))?;
++    let replace_key = PropertyKey::Sym(vm.realm.symbol_replace.clone());
++    let replace = pristine_target(&proto, &replace_key, PRISTINE_KEYS.len())?;
+     if !replace.same(&pinned[PRISTINE_KEYS.len()]) {
+         return None;
+     }
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 80bfe0e..3ab37f9 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -1284,6 +1284,16 @@ pub enum Op {
+     Nop,
+     /// Create the `arguments` object from current frame.
+     LoadArguments,
++    /// `[] -> [n]`: `arguments.length` read straight off the frame's argument
++    /// list. Emitted only where the compiler proved the function's
++    /// `arguments` object is never otherwise observed (so it is never
++    /// built); see `Compiler::args_direct`.
++    ArgsLength,
++    /// `[key] -> [value]`: `arguments[key]` read straight off the frame's
++    /// argument list — same proof as [`Op::ArgsLength`]. A key that is not
++    /// an in-range index takes the ordinary lookup on a freshly built
++    /// (unmapped) arguments object.
++    ArgsGet,
+     /// A typed loop kernel sits at this loop header (see [`Kernel`] and
+     /// `kernel.rs`). The payload indexes [`FuncProto::kernels`]. Placed by the
+     /// kernelization pass REPLACING the original header op (which is preserved
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 6197bc5..6cecee9 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -955,6 +955,19 @@ struct FnCtx {
+     param_props: Vec<String>,
+     mapped_param_cells: Vec<Option<u32>>,
+     uses_arguments: bool,
++    /// The implicit `arguments` cell of a function that may get by without
++    /// its arguments object (strict, no direct eval): the prologue holds two
++    /// `Nop`s at `args_prologue` instead of the object's creation, and
++    /// `arguments.length` / `arguments[i]` reads are emitted as direct
++    /// argument-list ops recorded in `args_sites`. Any OTHER resolution of
++    /// the binding sets `args_touched`, and `finish` then rewrites the
++    /// prologue and every site, in place, to the ordinary object form.
++    args_cell: Option<u32>,
++    args_prologue: usize,
++    /// `(position of the object-load placeholder, position of the read op,
++    /// the "length" const for a `.length` read or `u32::MAX` for `[i]`)`.
++    args_sites: Vec<(usize, usize, u32)>,
++    args_touched: std::cell::Cell<bool>,
+     /// Cell index of the implicit `this` binding (for non-arrow functions).
+     this_cell: Option<u32>,
+     #[allow(dead_code)] // Reserved for new.target support; written but not yet read.
+@@ -1061,6 +1074,10 @@ impl FnCtx {
+             param_props: Vec::new(),
+             mapped_param_cells: Vec::new(),
+             uses_arguments: false,
++            args_cell: None,
++            args_prologue: 0,
++            args_sites: Vec::new(),
++            args_touched: std::cell::Cell::new(false),
+             this_cell: None,
+             new_target_cell: None,
+             arguments_cell: None,
+@@ -1615,6 +1632,17 @@ impl Compiler {
+     }
+ 
+     fn find_cell(&self, fi: usize, name: &str) -> Option<u32> {
++        let cell = self.peek_cell(fi, name)?;
++        // A general reference to the implicit `arguments` binding: the
++        // object has to exist after all (see `FnCtx::args_cell`).
++        if self.fns[fi].args_cell == Some(cell) {
++            self.fns[fi].args_touched.set(true);
++        }
++        Some(cell)
++    }
++
++    /// `find_cell` without the "arguments object is needed" side effect.
++    fn peek_cell(&self, fi: usize, name: &str) -> Option<u32> {
+         for scope in self.fns[fi].scopes.iter().rev() {
+             for b in scope.bindings.iter().rev() {
+                 if b.name == name {
+@@ -1625,6 +1653,26 @@ impl Compiler {
+         None
+     }
+ 
++    /// Whether `obj` is a plain reference to the current function's own
++    /// implicit `arguments` binding that can be read without the object:
++    /// the function is an elision candidate (`args_cell`), the name is not
++    /// shadowed, and no `with` object could intercept it.
++    fn args_direct(&self, obj: &Expression) -> bool {
++        let Expression::Identifier(id) = obj else {
++            return false;
++        };
++        if id.name != "arguments" || self.in_field_initializer {
++            return false;
++        }
++        let top = self.fns.len() - 1;
++        let Some(ac) = self.fns[top].args_cell else {
++            return false;
++        };
++        !self.fns[top].args_touched.get()
++            && self.peek_cell(top, "arguments") == Some(ac)
++            && !self.in_with("arguments")
++    }
++
+     fn resolve_upvalue(&mut self, fi: usize, name: &str) -> Option<u32> {
+         if fi == 0 {
+             return None;
+@@ -2449,6 +2497,24 @@ impl Compiler {
+     }
+ 
+     fn finish(&self, mut fc: FnCtx) -> FuncProto {
++        // The arguments object turned out to be needed: put its creation
++        // back and turn every direct read into the ordinary property read
++        // (each rewrite is op-for-op, so no position or jump moves).
++        if let Some(ac) = fc.args_cell {
++            if fc.args_touched.get() {
++                fc.uses_arguments = true;
++                fc.code[fc.args_prologue] = Op::LoadArguments;
++                fc.code[fc.args_prologue + 1] = Op::InitCell(ac);
++                for &(at_obj, at_op, k) in &fc.args_sites {
++                    fc.code[at_obj] = Op::LoadCell(ac);
++                    fc.code[at_op] = if k == u32::MAX {
++                        Op::GetPropDynamic
++                    } else {
++                        Op::GetProp(k)
++                    };
++                }
++            }
++        }
+         // The per-op position table rides along with `code` through the
+         // passes below: localization and kernelization rewrite ops in place
+         // (lengths and indices unchanged), fusion shortens the code and
+@@ -4781,6 +4847,24 @@ impl Compiler {
+                 let k = self.str_const(&key);
+                 self.emit(Op::PrivateHasOwn(k));
+             }
++            Expression::StaticMemberExpression(m)
++                if !m.optional && m.property.name == "length" && self.args_direct(&m.object) =>
++            {
++                // `arguments.length` off the frame; the `Nop` keeps the slot
++                // the object load takes if the elision is undone.
++                let at_obj = self.emit(Op::Nop);
++                let k = self.str_const("length");
++                let at_op = self.emit(Op::ArgsLength);
++                self.cur().args_sites.push((at_obj, at_op, k));
++            }
++            Expression::ComputedMemberExpression(m)
++                if !m.optional && self.args_direct(&m.object) =>
++            {
++                let at_obj = self.emit(Op::Nop);
++                self.compile_expr(&m.expression)?;
++                let at_op = self.emit(Op::ArgsGet);
++                self.cur().args_sites.push((at_obj, at_op, u32::MAX));
++            }
+             Expression::StaticMemberExpression(m) => {
+                 if matches!(m.object, Expression::Super(_)) {
+                     // `super.x`: this-binding (TDZ-checked), GetSuperBase, then
+@@ -7387,10 +7471,23 @@ impl Compiler {
+             // doesn't, so a function containing eval always materializes it.
+             let end = body.map(|b| b.span.end).unwrap_or(params.span.end);
+             if self.region_has_arguments(params.span.start, end) || self.cur_ref().contains_eval {
+-                self.cur().uses_arguments = true;
+                 let ac = self.declare("arguments", false);
+-                self.emit(Op::LoadArguments);
+-                self.emit(Op::InitCell(ac));
++                if self.cur_ref().strict && !self.cur_ref().contains_eval {
++                    // Elision candidate: a strict function's arguments
++                    // object is unmapped, so `arguments.length` and
++                    // `arguments[i]` are plain reads of the argument list.
++                    // The object is created only if the body turns out to
++                    // reference `arguments` any other way (`finish`).
++                    let at = self.emit(Op::Nop);
++                    self.emit(Op::Nop);
++                    let fc = self.cur();
++                    fc.args_cell = Some(ac);
++                    fc.args_prologue = at;
++                } else {
++                    self.cur().uses_arguments = true;
++                    self.emit(Op::LoadArguments);
++                    self.emit(Op::InitCell(ac));
++                }
+             }
+         }
+         // Functions containing direct eval get an eval-vars object (sloppy
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index d108135..f9a0b32 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3285,6 +3285,29 @@ impl Vm {
+     /// accessor otherwise. A mapped frame's indices ALIAS the parameter
+     /// cells (reads/writes flow both ways) via the `Internal::Arguments` map.
+     fn make_arguments_object(&mut self, frame: &Frame) -> Value {
++        self.make_arguments_object_impl(frame)
++    }
++
++    /// `Op::ArgsGet` / `ROp::ArgsGet` body: `arguments[key]` for a function
++    /// whose arguments object is never built. An in-range integer key reads
++    /// the argument list; anything else (a name, an out-of-range index — a
++    /// lookup that continues to `Object.prototype`) goes through a freshly
++    /// built arguments object, which is unmapped here because only strict
++    /// functions take this path.
++    pub(crate) fn args_get(&mut self, frame: &Frame, key: &Value) -> Result<Value, Value> {
++        if let Value::Number(n) = key {
++            let i = *n as usize;
++            if i as f64 == *n {
++                if let Some(v) = frame.args.get(i) {
++                    return Ok(v.clone());
++                }
++            }
++        }
++        let obj = self.make_arguments_object_impl(frame);
++        self.elem_get(&obj, key)
++    }
++
++    fn make_arguments_object_impl(&mut self, frame: &Frame) -> Value {
+         let map: Vec<Option<Rc<RefCell<Value>>>> = {
+             let p = &frame.func.proto;
+             if p.mapped_param_cells.is_empty() {
+@@ -3444,7 +3467,6 @@ impl Vm {
+             }
+             return;
+         }
+-        frame.func = self.dummy_bf.clone();
+         frame.stack.clear();
+         // The register file is cleared IN PLACE and keeps its length: a slot
+         // that already holds `undefined` (most of them at return) costs a
+@@ -3452,7 +3474,21 @@ impl Vm {
+         // a function with the same register count skips the refill
+         // entirely (`init_frame` resizes only on a length change). Nothing
+         // else differs from `clear()`: no value outlives the return.
+-        for slot in frame.locals.iter_mut() {
++        // Only the registers this function addresses can be live: a pooled
++        // frame's surplus (kept from a larger function, see `init_frame`) is
++        // `undefined` already and is not walked.
++        let used = {
++            let p = &frame.func.proto;
++            let regs = p.reg.as_ref().map_or(0, |r| r.num_regs as usize);
++            regs.max(p.num_locals as usize)
++        };
++        frame.func = self.dummy_bf.clone();
++        debug_assert!(frame
++            .locals
++            .iter()
++            .skip(used)
++            .all(|v| matches!(v, Value::Undefined)));
++        for slot in frame.locals.iter_mut().take(used) {
+             if !matches!(slot, Value::Undefined) {
+                 *slot = Value::Undefined;
+             }
+@@ -5621,7 +5657,11 @@ impl Vm {
+         let proto = frame.func.proto.clone();
+         // Registers 0..num_locals are the localized bindings (already sized
+         // by `init_frame`); the rest are the canonical operand slots.
+-        frame.locals.resize(reg.num_regs as usize, Value::Undefined);
++        // Grow-only, like `init_frame`: a pooled frame that last served a
++        // larger function keeps its longer (all-`undefined`) register file.
++        if frame.locals.len() < reg.num_regs as usize {
++            frame.locals.resize(reg.num_regs as usize, Value::Undefined);
++        }
+         // Budget + cooperative cancellation mirror the stack loop's
+         // `counting` protocol (one predicted branch when neither is
+         // installed). Each register op charges its EXACT stack-op units
+@@ -6466,6 +6506,12 @@ impl Vm {
+                 let v = self.make_arguments_object(frame);
+                 wr!(*dst, v);
+             }
++            ROp::ArgsLength { dst } => wr!(*dst, Value::Number(frame.args.len() as f64)),
++            ROp::ArgsGet { dst, key } => {
++                let key = rd!(*key);
++                let v = self.args_get(frame, &key)?;
++                wr!(*dst, v);
++            }
+             ROp::BindThisSloppy { reg: r } => {
+                 let t = std::mem::replace(&mut frame.locals[*r as usize], Value::Undefined);
+                 let bound = self.bind_this_sloppy(t)?;
+@@ -7640,6 +7686,12 @@ impl Vm {
+                 let o = self.make_arguments_object(frame);
+                 push!(o);
+             }
++            Op::ArgsLength => push!(Value::Number(frame.args.len() as f64)),
++            Op::ArgsGet => {
++                let key = pop!();
++                let v = self.args_get(frame, &key)?;
++                push!(v);
++            }
+ 
+             Op::LoadGlobalTypeof(i) => {
+                 let name = self.const_name(frame, *i);
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index d669cf4..cc5d6ae 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -899,6 +899,7 @@ impl Trace for Realm {
+             array_pop,
+             array_values,
+             regexp_pristine,
++            regexp_pristine_shape: _,
+             string_char_code_at,
+             builtin_iter_next,
+             object_proto,
+diff --git a/crates/chidori-js/src/realm.rs b/crates/chidori-js/src/realm.rs
+index 42a2185..e5ee850 100644
+--- a/crates/chidori-js/src/realm.rs
++++ b/crates/chidori-js/src/realm.rs
+@@ -54,6 +54,10 @@ pub struct Realm {
+     /// an unmodified RegExp runs the matcher directly; empty means "never
+     /// take the direct path".
+     pub regexp_pristine: Vec<JsObject>,
++    /// `RegExp.prototype`'s shape when the functions above were pinned, and
++    /// the slot of each: while the prototype still has this shape the check
++    /// reads eleven slots instead of probing eleven keys.
++    pub regexp_pristine_shape: Option<(Rc<crate::shape::Shape>, Vec<u32>)>,
+     /// The canonical `String.prototype.charCodeAt`, pinned at install for
+     /// the kernel `CharCodeAt` entry guard (and bail-shape reconstruction).
+     pub string_char_code_at: Option<JsObject>,
+@@ -322,6 +326,7 @@ impl Realm {
+             array_pop: None,
+             array_values: None,
+             regexp_pristine: Vec::new(),
++            regexp_pristine_shape: None,
+             builtin_iter_next: Vec::new(),
+             object_proto: bare(),
+             function_proto: bare(),
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 1a3b8d9..b555936 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -233,6 +233,15 @@ pub enum ROp {
+     Arguments {
+         dst: u16,
+     },
++    /// `Op::ArgsLength`: the argument count, without an arguments object.
++    ArgsLength {
++        dst: u16,
++    },
++    /// `Op::ArgsGet`: `arguments[key]`, without an arguments object.
++    ArgsGet {
++        dst: u16,
++        key: u16,
++    },
+     /// OrdinaryCallBindThis (sloppy): rebind `regs[reg]` in place.
+     BindThisSloppy {
+         reg: u16,
+@@ -681,9 +690,10 @@ fn effect(op: &Op) -> Option<(u32, u32)> {
+         Nop => (0, 0),
+         LoadConst(_) | LoadUndefined | LoadHole | LoadNull | LoadTrue | LoadFalse | LoadThis
+         | LoadNewTarget | LoadArg(_) | LoadRestArgs(_) | LoadLocal(_) | LoadCell(_)
+-        | LoadUpvalue(_) | LoadGlobal(_) | LoadGlobalTypeof(_) | LoadArguments
++        | LoadUpvalue(_) | LoadGlobal(_) | LoadGlobalTypeof(_) | LoadArguments | ArgsLength
+         | ArrayPushElision => (0, 1),
+         RequireObjectCoercible | RequireIterResult => (0, 0),
++        ArgsGet => (1, 1),
+         BindThisSloppy => (1, 1),
+         StoreLocal(_)
+         | StoreLocalChecked(_)
+@@ -1403,6 +1413,8 @@ fn rop_set_dst(op: &mut ROp, new_dst: u16) -> bool {
+         | ROp::Arg { dst, .. }
+         | ROp::RestArgs { dst, .. }
+         | ROp::Arguments { dst }
++        | ROp::ArgsLength { dst }
++        | ROp::ArgsGet { dst, .. }
+         | ROp::LoadCell { dst, .. }
+         | ROp::AddCellK { dst, .. }
+         | ROp::ArithCellK { dst, .. }
+@@ -1727,6 +1739,17 @@ impl Emitter<'_> {
+                 self.push_def(ROp::Arguments { dst });
+                 self.push_temp();
+             }
++            ArgsLength => {
++                let dst = self.dst();
++                self.push_def(ROp::ArgsLength { dst });
++                self.push_temp();
++            }
++            ArgsGet => {
++                let key = self.pop_reg_take();
++                let dst = self.dst();
++                self.push_def(ROp::ArgsGet { dst, key });
++                self.push_temp();
++            }
+             RequireObjectCoercible => {
+                 let pos = self.entries.len() - 1;
+                 let src = self.reg_of(pos);
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index cdd94d6..d782280 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1056,10 +1056,7 @@ impl PropertyKey {
+         // the raw byte view before materializing the validated `&str` (the
+         // prototype walks in `protos_allow_*_index_create` probe every own
+         // key of `Array.prototype`-class objects through here).
+-        if !s.wtf8_bytes().first().is_some_and(u8::is_ascii_digit) {
+-            return None;
+-        }
+-        canonical_index(s.as_str())
++        canonical_index_bytes(s.wtf8_bytes())
+     }
+ }
+ 
+@@ -1092,6 +1089,27 @@ pub const MAX_STRING_LEN: usize = 1 << 28; // 268M code units
+ 
+ /// Canonical numeric index per spec `CanonicalNumericIndexString` restricted to
+ /// array indices (used for ordering and array fast-paths).
++/// [`canonical_index`] over raw key bytes: a canonical index is all ASCII
++/// digits, so it is decided without validating the key as UTF-8.
++pub fn canonical_index_bytes(b: &[u8]) -> Option<u32> {
++    match b {
++        [] => None,
++        [b'0'] => Some(0),
++        [b'0', ..] => None,
++        _ if b.len() > 10 => None,
++        _ => {
++            let mut n: u64 = 0;
++            for &c in b {
++                if !c.is_ascii_digit() {
++                    return None;
++                }
++                n = n * 10 + u64::from(c - b'0');
++            }
++            (n < u64::from(u32::MAX)).then_some(n as u32)
++        }
++    }
++}
++
+ pub fn canonical_index(s: &str) -> Option<u32> {
+     if s == "0" {
+         return Some(0);
+diff --git a/crates/chidori-js/tests/arguments_direct.rs b/crates/chidori-js/tests/arguments_direct.rs
+new file mode 100644
+index 0000000..f53c18d
+--- /dev/null
++++ b/crates/chidori-js/tests/arguments_direct.rs
+@@ -0,0 +1,103 @@
++//! A strict function that only reads `arguments.length` and `arguments[i]`
++//! never builds its arguments object: the reads come straight off the
++//! frame's argument list. These pins hold those reads to the object's
++//! behaviour, and check that any other use of `arguments` (passing it on,
++//! writing through it, capturing it in an arrow) still gets a real object.
++
++use chidori_js::Engine;
++
++fn eval_console(src: &str) -> String {
++    let mut e = Engine::new();
++    match e.eval(src) {
++        Ok(_) => e.console().join("\n"),
++        Err(err) => format!("ERR: {err}"),
++    }
++}
++
++#[test]
++fn direct_reads_match_the_arguments_object() {
++    let out = eval_console(
++        r#"
++        "use strict";
++        function collect(a, b, c) {
++          var l = arguments.length - 2, out;
++          if (l === 1) out = c;
++          else if (l > 1) { out = Array(l); for (var k = 0; k < l; k++) out[k] = arguments[k + 2]; }
++          return [l, out, arguments[9], arguments["length"], arguments[-1], arguments[1.5]];
++        }
++        console.log(JSON.stringify(collect(1, 2)));
++        console.log(JSON.stringify(collect(1, 2, 3)));
++        console.log(JSON.stringify(collect(1, 2, 3, 4, 5)));
++        function* gen() { yield arguments.length; yield arguments[1]; }
++        console.log([...gen(5, 6)].join());
++        function defaults(a = arguments.length, b = arguments[0]) { return a + "," + b; }
++        console.log(defaults(undefined, undefined, 3));
++        function reassigned(a) { a = 7; return arguments[0] + "," + a; }
++        console.log(reassigned(1));
++        "#,
++    );
++    assert_eq!(
++        out,
++        [
++            "[0,null,null,2,null,null]",
++            "[1,3,null,3,null,null]",
++            "[3,[3,4,5],null,5,null,null]",
++            "2,6",
++            "3,undefined",
++            "1,7",
++        ]
++        .join("\n")
++    );
++}
++
++#[test]
++fn lookups_past_the_arguments_reach_the_prototype() {
++    let out = eval_console(
++        r#"
++        "use strict";
++        Object.prototype[7] = "proto7";
++        function f() { return arguments[7] + "/" + arguments.length + "/" + arguments.toString(); }
++        function g() { return arguments[7] + "/" + arguments["toString"].name; }
++        console.log(f(1), g(1));
++        "#,
++    );
++    assert_eq!(out, "proto7/1/[object Arguments] proto7/toString");
++}
++
++#[test]
++fn any_other_use_builds_the_object() {
++    let out = eval_console(
++        r#"
++        "use strict";
++        function passed(a) { var n = arguments.length; return n + ":" + Array.prototype.slice.call(arguments).join(); }
++        console.log(passed(1, 2, 3));
++        function written(a) { var x = arguments[0]; arguments[0] = 9; return x + "," + arguments[0] + "," + a; }
++        console.log(written(1));
++        function shortened() { var n = arguments.length; arguments.length = 1; return n + "," + arguments.length; }
++        console.log(shortened(1, 2, 3));
++        function captured(a) { var n = arguments.length; return (() => arguments[1])() + n; }
++        console.log(captured(1, 10));
++        function destructured() { [arguments[0]] = [5]; return arguments[0]; }
++        console.log(destructured(1));
++        function called() { return arguments[0](); }
++        console.log(called(function () { return this.length; }, 2, 3));
++        function strict(a) { a = 7; return arguments[0] + "," + arguments.length; }
++        console.log(strict(1));
++        "#,
++    );
++    assert_eq!(
++        out,
++        ["3:1,2,3", "1,9,1", "3,1", "12", "5", "3", "1,1"].join("\n")
++    );
++}
++
++#[test]
++fn sloppy_functions_keep_the_mapped_object() {
++    let out = eval_console(
++        r#"
++        function mapped(a) { a = 7; return arguments[0] + "," + arguments.length; }
++        console.log(mapped(1));
++        "#,
++    );
++    assert_eq!(out, "7,1");
++}
+-- 
+2.43.0
+

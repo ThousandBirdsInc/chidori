@@ -14,6 +14,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0005 | Property caches: add-entries keyed by prototype chain, string-method lookups cached, 32 entries per site, direct `str.length` | Full run 5761 → 5466 ms (−5%) |
 | 0006 | Register loop: uncounted values copied inline, register writes skip the drop of uncounted values, cached shapes compared by id | 3% fewer instructions on mount + 10 edits (callgrind 8.69 → 8.41 G) |
 | 0007 | `String.prototype.replace` with an unmodified RegExp runs the matcher directly | A further 4.5% fewer instructions (8.41 → 8.03 G); full run with 0006 and 0007: 5466 → 4771 ms (−13%) |
+| 0008 | `arguments.length` / `arguments[i]` read off the frame in strict functions that use `arguments` no other way (React's `createElement`); frame recycle bounded to registers in use; smaller fixes | 5.7% fewer instructions (8.03 → 7.58 G) |
+| 0009 | Switch discriminant and caught exception kept in temps, so functions with `continue`/labelled `break` out of a `switch`, or `try/catch/finally`, reach the register tier (React's reconciler core); translator fix for code after a finalizer | 10.5% fewer instructions (7.58 → 6.78 G); full run with 0008 and 0009: 4771 → 4134 ms (−13%) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
@@ -32,7 +34,7 @@ the Test262 gate (no regressions) and renders the same output as Bun.
 | Rule 3 step 3: traced heap (safe Rust) | Done (0004). Handles are references to recycled heap slots rather than indexes, so no VM is needed to read one |
 | Rule 3 step 4: one-word values | Not done |
 
-The goal is not met: the full run is 4.8 s against Bun's 0.21–0.39 s and
+The goal is not met: the full run is 4.1 s against Bun's 0.21–0.39 s and
 0.88–0.97 s for Bun with its JIT off. The profile is flat — no single
 function is above 5% of instructions apart from the interpreter loop — so
 the remaining factor is the cost of each operation, which rule 3 step 4

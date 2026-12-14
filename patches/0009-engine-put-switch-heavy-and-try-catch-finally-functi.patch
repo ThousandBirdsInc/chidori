@@ -1,0 +1,239 @@
+From 40615334bc44ddc646716b5422a8618593f4df72 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 04:39:57 +0000
+Subject: [PATCH 9/9] engine: put switch-heavy and try/catch/finally functions
+ on the register tier
+
+The switch discriminant and the caught exception used to sit on the
+operand stack across jumps: a 'continue' or labelled 'break' leaving a
+switch, and the handler a catch body installs for its finalizer, gave a
+join two operand depths, which the register translation rejects. Both
+values now live in temps, so those functions translate - on the console
+benchmark that is React's reconciler core (eleven functions, up to 2552
+ops each), which had been running on the stack tier.
+
+Fixes a translator bug the newly translated shape exposed: code after a
+finalizer was treated as unreachable when the try body always throws,
+because catch entries were not counted as normal control flow.
+
+The kernel differential corpus now runs on a 16 MB thread: unoptimized
+interpreter frames are about 50 KB per call, which left its 40-deep
+cases at the edge of the default test stack.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/compiler.rs  | 24 ++++++++++++++++------
+ crates/chidori-js/src/reg.rs       | 33 +++++++++++++++++-------------
+ crates/chidori-js/tests/kernels.rs | 27 ++++++++++++++++--------
+ crates/chidori-js/tests/reg.rs     | 24 ++++++++++++++++++++++
+ 4 files changed, 80 insertions(+), 28 deletions(-)
+
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 6cecee9..d20551f 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -4427,6 +4427,14 @@ impl Compiler {
+             // Throw in the try body lands here (exception on stack).
+             let catch_ip = self.here();
+             self.patch_jump(push, catch_ip);
++            // The exception is parked in a temp BEFORE the handler below is
++            // installed, so that handler — and the finalizer it routes to —
++            // sees the same operand depth as the try body's did.
++            let exc = h.param.as_ref().map(|_| self.temp());
++            match exc {
++                Some(t) => self.emit(Op::InitCell(t)),
++                None => self.emit(Op::Pop),
++            };
+             // A finally-only handler so an abrupt completion in the catch body
+             // also runs the finalizer.
+             let ip = self.emit(Op::PushTryHandler {
+@@ -4439,10 +4447,9 @@ impl Compiler {
+             // compile_try_catch_only).
+             self.zero_completion();
+             self.enter_scope(false);
+-            if let Some(param) = &h.param {
++            if let (Some(param), Some(t)) = (&h.param, exc) {
++                self.emit(Op::LoadCell(t));
+                 self.bind_pattern(&param.pattern, false)?;
+-            } else {
+-                self.emit(Op::Pop);
+             }
+             // Block env nested inside the parameter env — see
+             // compile_try_catch_only.
+@@ -4501,7 +4508,13 @@ impl Compiler {
+     }
+ 
+     fn compile_switch(&mut self, s: &SwitchStatement) -> R {
+-        self.compile_expr(&s.discriminant)?; // discriminant on stack
++        // The discriminant lives in a temp, not on the operand stack: a
++        // `continue` or labelled `break` that leaves the switch then needs no
++        // cleanup, and every join in the function keeps one operand depth
++        // (which the register translation requires).
++        self.compile_expr(&s.discriminant)?;
++        let disc = self.temp();
++        self.emit(Op::InitCell(disc));
+         self.enter_scope(false);
+         // BlockDeclarationInstantiation covers the WHOLE CaseBlock before any
+         // case selector evaluates: a selector expression already sees the
+@@ -4514,7 +4527,7 @@ impl Compiler {
+         let mut default_index: Option<usize> = None;
+         for (idx, case) in s.cases.iter().enumerate() {
+             if let Some(test) = &case.test {
+-                self.emit(Op::Dup);
++                self.emit(Op::LoadCell(disc));
+                 self.compile_expr(test)?;
+                 self.emit(Op::StrictEq);
+                 let jt = self.emit(Op::JumpIfTrue(0));
+@@ -4544,7 +4557,6 @@ impl Compiler {
+             None => self.patch_jump(to_default, end),
+         }
+         self.pop_loop(end, end);
+-        self.emit(Op::Pop); // pop discriminant
+         self.exit_scope();
+         Ok(())
+     }
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index b555936..43d1a94 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1049,14 +1049,16 @@ pub fn regify(
+     // Depths are deterministic per label (mismatch = malformed input: bail);
+     // TDZ sets grow monotonically under union, so this converges.
+     //
+-    // TWO passes. Pass A draws only the NORMAL control-flow edges, recording
+-    // which ips are normally reachable: an `EndFinally` in an unwind-only
++    // TWO passes. Pass A draws only the NORMAL control-flow edges (plus
++    // catch entries, whose code completes normally), recording which ips
++    // are normally reachable: an `EndFinally` in an unwind-only
+     // finally pad (a for-of close pad — no normal edge ever enters it) can
+     // never fall through (the unwind that entered the pad always parked a
+     // completion first), so its dead fall-through edge must not constrain
+-    // the join after the pad. Pass B re-runs the flow with the handler
+-    // edges (catch at `depth + 1` — the exception register — and finally at
+-    // the push-time depth, both with the conservative TDZ set), treating a
++    // the join after the pad. Pass B re-runs the flow with the finally
++    // edges too (catch at `depth + 1` — the exception register — and
++    // finally at the push-time depth, both with the conservative TDZ set),
++    // treating a
+     // normally-unreachable `EndFinally` as terminal.
+     let dataflow = |handler_edges: bool,
+                     endfin_linear: &dyn Fn(u32) -> bool|
+@@ -1136,14 +1138,17 @@ pub fn regify(
+                     }
+                     Some(())
+                 };
+-                if handler_edges {
+-                    if let Op::PushTryHandler { catch, finally } = op {
+-                        if *catch != u32::MAX {
+-                            edge(*catch, depth + 1, &all_tdz)?;
+-                        }
+-                        if *finally != u32::MAX {
+-                            edge(*finally, depth, &all_tdz)?;
+-                        }
++                if let Op::PushTryHandler { catch, finally } = op {
++                    // A catch clause is entered by a throw but LEAVES like
++                    // any other code, so what follows it — the finalizer of
++                    // a `try/catch/finally` whose try body always throws,
++                    // and the code after that — is normally reachable: its
++                    // edge is drawn in both passes.
++                    if *catch != u32::MAX {
++                        edge(*catch, depth + 1, &all_tdz)?;
++                    }
++                    if handler_edges && *finally != u32::MAX {
++                        edge(*finally, depth, &all_tdz)?;
+                     }
+                 }
+                 if matches!(op, Op::EndFinally) && !endfin_linear(ip) {
+@@ -1171,7 +1176,7 @@ pub fn regify(
+         }
+         Some((label_states, visited))
+     };
+-    // Pass A: normal edges only; every EndFinally provisionally falls through.
++    // Pass A: no finally edges; every EndFinally provisionally falls through.
+     let (_, normal_visited) = dataflow(false, &|_| true)?;
+     // Pass B: handler edges; an EndFinally falls through iff its pad is ever
+     // entered on the normal path.
+diff --git a/crates/chidori-js/tests/kernels.rs b/crates/chidori-js/tests/kernels.rs
+index d1761ef..e01cdd4 100644
+--- a/crates/chidori-js/tests/kernels.rs
++++ b/crates/chidori-js/tests/kernels.rs
+@@ -614,14 +614,25 @@ const CORPUS: &[&str] = &[
+ 
+ #[test]
+ fn kernel_differential_corpus() {
+-    for (n, src) in CORPUS.iter().enumerate() {
+-        let with = run(src, true);
+-        let without = run(src, false);
+-        assert_eq!(
+-            with, without,
+-            "kernels changed observable behavior for corpus[{n}]:\n{src}"
+-        );
+-    }
++    // On its own thread with a roomy stack: the kernels-OFF runs hold real
++    // interpreter frames, and an unoptimized build's frames are fat enough
++    // (~50 KB per JS call) that the corpus's ~40-deep recursions sit right
++    // at the default 2 MB test-thread stack.
++    std::thread::Builder::new()
++        .stack_size(16 * 1024 * 1024)
++        .spawn(|| {
++            for (n, src) in CORPUS.iter().enumerate() {
++                let with = run(src, true);
++                let without = run(src, false);
++                assert_eq!(
++                    with, without,
++                    "kernels changed observable behavior for corpus[{n}]:\n{src}"
++                );
++            }
++        })
++        .expect("spawn corpus thread")
++        .join()
++        .expect("corpus thread");
+ }
+ 
+ /// The production compile of the canonical counting loop actually installs a
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index 9542e54..a1582a1 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -312,6 +312,24 @@ const CORPUS: &[&str] = &[
+     "let gs = 0; const gso = { get v() { return ++gs; }, set v(x) { gs = x; } }; gso.v; gso.v; gso.v = 10; console.log(gso.v);",
+     // Number formatting edge cases through ToString sites.
+     "console.log(`${-0} ${1e21} ${0.1 + 0.2} ${2 ** 53}`);",
++    // ---- switch: the discriminant is a temp, so jumps may leave freely ----
++    "function sc(x) { let log = ''; for (let i = 0; i < 4; i++) { switch (x + i) { case 1: log += 'a'; continue; case 2: log += 'b'; break; case 3: log += 'c'; default: log += 'd'; } log += '.'; } return log; } console.log(sc(0), sc(1), sc(5));",
++    "function sl(x) { let a = ''; outer: { switch (x) { case 1: a += 'one'; break outer; case 2: a += 'two'; default: a += 'dflt'; } a += '+tail'; } return a; } console.log(sl(1), sl(2), sl(3));",
++    "function nest(x, y) { let r = ''; l: for (let i = 0; i < 3; i++) { switch (x) { case 0: switch (y + i) { case 1: r += 'p'; continue l; case 2: r += 'q'; break l; } r += 'r'; break; default: r += 's'; } r += '|'; } return r; } console.log(nest(0, 0), nest(0, 5), nest(1, 0));",
++    "function sw(v) { switch (typeof v) { case 'number': return v + 1; case 'string': return v + '!'; } return null; } console.log(sw(1), sw('a'), sw(true));",
++    "function side() { let n = 0; const d = () => ++n; switch (d()) { case d(): return 'no' + n; case 1: return 'yes' + n; } return 'none' + n; } console.log(side());",
++    "function* sg(x) { switch (x) { case 1: yield 'a'; case 2: yield 'b'; break; default: yield 'c'; } yield 'end'; } console.log([...sg(1)].join(), [...sg(2)].join(), [...sg(9)].join());",
++    "function st(x) { let log = ''; for (let i = 0; i < 3; i++) { try { switch (x + i) { case 1: continue; case 2: throw new Error('two'); } log += 'n'; } catch (e) { log += 'c'; } finally { log += 'f'; } } return log; } console.log(st(0), st(1));",
++    "function ts(x) { let log = ''; for (let i = 0; i < 3; i++) { switch (x) { case 1: try { if (i === 1) continue; log += 't'; } finally { log += 'f'; } break; default: log += 'd'; } log += '.'; } return log; } console.log(ts(1), ts(2));",
++    // ---- try/catch/finally: the exception is parked before the catch body's handler ----
++    "function t1(f) { let log = ''; try { f(); log += 'ok'; } catch (e) { log += 'c:' + e; } finally { log += ' f'; } return log; } console.log(t1(() => 1), t1(() => { throw 'x'; }));",
++    "function t2() { try { throw 1; } catch { return 'caught'; } finally { console.log('fin'); } } console.log(t2());",
++    "function t3() { try { throw { a: 1, b: [2, 3] }; } catch ({ a, b: [, c] }) { return a + c; } finally { console.log('fin3'); } } console.log(t3());",
++    "function t4() { try { try { throw 'in'; } catch (e) { throw e + '+re'; } finally { console.log('inner fin'); } } catch (e2) { return e2; } finally { console.log('outer fin'); } } console.log(t4());",
++    "function t5() { let log = ''; for (let i = 0; i < 4; i++) { try { if (i === 1) throw i; log += 't' + i; } catch (e) { log += 'c' + e; if (e === 1) continue; } finally { log += 'f'; if (i === 2) break; } log += '.'; } return log; } console.log(t5());",
++    "function t6() { try { return 'try'; } catch (e) { return 'catch'; } finally { console.log('f6'); } } function t7() { try { throw 0; } catch (e) { return 'catch'; } finally { return 'finally'; } } console.log(t6(), t7());",
++    "function t8() { let e = 'outer'; try { throw 'inner'; } catch (e) { e += '!'; console.log(e); } finally { console.log(e); } return e; } console.log(t8());",
++    "function t9(f) { try { f(); } catch (err) { try { throw err + 1; } catch (err2) { return err2; } finally { console.log('nested'); } } finally { console.log('done'); } return 'none'; } console.log(t9(() => { throw 1; }), t9(() => 0));",
+ ];
+ 
+ #[test]
+@@ -574,6 +592,12 @@ fn structural_translation_pins() {
+         ("try/catch", "tc", "function tc() { try { return this.x; } catch (e) { return 2; } } tc();"),
+         ("try/finally", "tf", "function tf(f) { try { return f(); } finally { console.log('x'); } } tf(() => 1);"),
+         ("for-of", "fo", "function fo(a) { let s = 0; for (const v of a) s += v; return s; } fo([1]);"),
++        // Shapes that used to leave a value on the operand stack across a
++        // jump (the switch discriminant, the caught exception) and so
++        // failed the translator's one-depth-per-join check.
++        ("switch+continue", "sc", "function sc(x) { for (let i = 0; i < 3; i++) { switch (x) { case 1: continue; case 2: return 5; } x++; } return x; } sc(0);"),
++        ("switch+labelled break", "sl", "function sl(x) { let a; e: { switch (x) { case 1: a = 1; break e; default: a = 2; } a += 10; } return a; } sl(1);"),
++        ("try/catch/finally", "tcf", "function tcf(f) { try { f(); } catch (e) { f(e); } finally { f(1); } return 3; } tcf(() => 1);"),
+         ("destructuring", "ad", "function ad(a) { const [x, , y = 9] = a; return x + y; } ad([1, 2]);"),
+     ] {
+         let proto = compile_script(src).expect("compiles");
+-- 
+2.43.0
+
