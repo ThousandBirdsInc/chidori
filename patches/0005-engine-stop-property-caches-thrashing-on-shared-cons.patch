@@ -1,0 +1,227 @@
+From d976e3260065010772a345eaea02c9b3fe67cd38 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 03:10:55 +0000
+Subject: [PATCH] engine: stop property caches thrashing on shared constructors
+ and wide sites
+
+Profiling the console benchmark showed three ways a property site fell
+back to the full lookup on every access:
+
+- A constructor body run for several classes (`Node.call(this, ...)` from
+  `Element` and `Document`) adds each property from the same starting
+  shape but under a different prototype chain. The add cache kept one
+  entry per starting shape, so the classes evicted each other until the
+  site used up its refill budget and stopped caching. Entries are now
+  distinguished by their prototype chain as well.
+- A method read on a primitive (`str.indexOf`) starts at the wrapper
+  prototype, a built-in dictionary, and was refused as if it were a
+  dictionary-mode receiver. It is now cached like any other chain.
+- Sites that see many shapes (`props.children`, `props.hasOwnProperty`)
+  overflowed four entries. A site now keeps up to 32, and the receiver is
+  borrowed once per lookup instead of once per entry.
+
+`str.length` is answered directly instead of through the generic lookup.
+
+Console benchmark: 5761 -> 5466 ms (same build settings, median of 5).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |   4 +-
+ crates/chidori-js/src/exec.rs     |   7 +++
+ crates/chidori-js/src/ic.rs       | 101 ++++++++++++++++++++----------
+ 3 files changed, 77 insertions(+), 35 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 67ec059..02c276e 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -372,9 +372,9 @@ impl std::fmt::Debug for IcExt {
+ }
+ 
+ /// Entries kept per polymorphic cache; the oldest is replaced.
+-pub const IC_WAYS: usize = 4;
++pub const IC_WAYS: usize = 32;
+ /// Refill budget of a site's polymorphic caches (see [`IcExt::fills`]).
+-pub const IC_MAX_FILLS: u16 = 200;
++pub const IC_MAX_FILLS: u16 = 4000;
+ /// Longest prototype chain a cache entry records.
+ pub const IC_MAX_DEPTH: usize = 8;
+ 
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 15541f9..10e6b7e 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4430,6 +4430,13 @@ impl Vm {
+         //    behavior (`length`, indices). Deeper chains, accessors,
+         //    proxies, and every other exotic fall to the unchanged
+         //    slow path.
++        // `str.length`: answered from the string itself (the key has exotic
++        // behavior, so the caches below never hold it).
++        if let Value::String(st) = obj {
++            if name.as_str() == "length" {
++                return Ok(Value::Number(st.len_utf16() as f64));
++            }
++        }
+         if let Value::Object(o) = obj {
+             if let Some(ic) = ic {
+                 let b = o.borrow();
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index b62bd42..398fa68 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -106,26 +106,30 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+ /// Consult the read entries for a lookup starting at `start`.
+ #[inline]
+ pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
++    if ext.chain.is_empty() {
++        return ChainHit::Miss;
++    }
++    // The receiver is borrowed once; most entries are rejected by the
++    // pointer compare on their first level.
++    let sb = start.borrow();
++    let epoch = dict_epoch();
+     'entries: for e in &ext.chain {
+-        if e.has_dict && e.epoch != dict_epoch() {
++        if !level_ok(&e.levels[0], start, &sb) {
++            continue;
++        }
++        if e.has_dict && e.epoch != epoch {
+             continue;
+         }
+         let last = e.levels.len() - 1;
+-        let mut cur = {
+-            let b = start.borrow();
+-            if !level_ok(&e.levels[0], start, &b) {
+-                continue;
+-            }
+-            if last == 0 {
+-                match read_slot(&b, e.slot) {
+-                    ChainHit::Miss => continue,
+-                    hit => return hit,
+-                }
+-            }
+-            match &b.proto {
+-                Some(p) => *p,
+-                None => continue,
++        if last == 0 {
++            match read_slot(&sb, e.slot) {
++                ChainHit::Miss => continue,
++                hit => return hit,
+             }
++        }
++        let mut cur = match &sb.proto {
++            Some(p) => *p,
++            None => continue,
+         };
+         for (i, level) in e.levels.iter().enumerate().skip(1) {
+             let next = {
+@@ -176,7 +180,33 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
+     let Some(shape) = b.own_shape() else {
+         return false;
+     };
+-    let Some(e) = ext.sets.iter().find(|e| Rc::ptr_eq(&e.from, shape)) else {
++    // Entries that share `from` differ in the prototype chain they were
++    // recorded against (one constructor body run for several classes).
++    let mut found: Option<&SetIc> = None;
++    for e in &ext.sets {
++        if !Rc::ptr_eq(&e.from, shape) {
++            continue;
++        }
++        match &e.kind {
++            SetIcKind::Own(_) => {
++                found = Some(e);
++                break;
++            }
++            SetIcKind::Add {
++                protos,
++                epoch,
++                has_dict,
++                ..
++            } => {
++                if (!*has_dict || *epoch == dict_epoch()) && protos_match(b.proto.as_ref(), protos)
++                {
++                    found = Some(e);
++                    break;
++                }
++            }
++        }
++    }
++    let Some(e) = found else {
+         return false;
+     };
+     match &e.kind {
+@@ -193,20 +223,16 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
+             }
+             false
+         }
+-        SetIcKind::Add {
+-            to,
+-            protos,
+-            epoch,
+-            has_dict,
+-        } => {
+-            b.extensible
+-                && (!*has_dict || *epoch == dict_epoch())
+-                && protos_match(b.proto.as_ref(), protos)
+-                && b.own_append_cached(&e.from, to, value.clone()).is_ok()
++        SetIcKind::Add { to, .. } => {
++            b.extensible && b.own_append_cached(&e.from, to, value.clone()).is_ok()
+         }
+     }
+ }
+ 
++fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
++    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
++}
++
+ /// Run `f` on the site's extension if it may still take new entries.
+ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
+     let mut slot = ic.ext.borrow_mut();
+@@ -236,7 +262,7 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
+         if let Some(old) = ext
+             .chain
+             .iter_mut()
+-            .find(|o| same_level(&o.levels[0], &entry.levels[0]))
++            .find(|o| same_levels(&o.levels, &entry.levels))
+         {
+             *old = entry;
+         } else if ext.chain.len() < IC_WAYS {
+@@ -251,11 +277,15 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
+ 
+ fn push_set(ic: &IcEntry, entry: SetIc) {
+     with_fillable(ic, |ext| {
+-        if let Some(old) = ext
+-            .sets
+-            .iter_mut()
+-            .find(|o| Rc::ptr_eq(&o.from, &entry.from))
+-        {
++        if let Some(old) = ext.sets.iter_mut().find(|o| {
++            Rc::ptr_eq(&o.from, &entry.from)
++                && match (&o.kind, &entry.kind) {
++                    (SetIcKind::Add { protos: a, .. }, SetIcKind::Add { protos: b, .. }) => {
++                        same_levels(a, b)
++                    }
++                    _ => true,
++                }
++        }) {
+             *old = entry;
+         } else if ext.sets.len() < IC_WAYS {
+             ext.sets.push(entry);
+@@ -328,7 +358,12 @@ impl Vm {
+                 // (it was demoted by a delete or by index keys): watching it
+                 // would move the epoch on every insert and evict every
+                 // entry that leans on a dictionary prototype.
+-                if levels.is_empty() && b.own_shape().is_none() {
++                // A primitive's lookup starts at its wrapper prototype, which
++                // is a built-in dictionary like any other chain level.
++                if levels.is_empty()
++                    && b.own_shape().is_none()
++                    && matches!(receiver, Value::Object(_))
++                {
+                     drop(b);
+                     return self.get_prop(receiver, &key);
+                 }
+-- 
+2.43.0
+

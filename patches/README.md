@@ -11,6 +11,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0002 | Cycle collector hashes addresses with one multiply instead of SipHash | Not isolated in wall time; removes 12–20% of instructions on allocation-heavy loops (callgrind) |
 | 0003 | Every object shaped; shared closure layouts; polymorphic caches for prototype chains, getters, absent keys, non-plain receivers and property adds | Full run 6356 → about 6100–6240 ms (−3%); closure loop 2880 → 1906 ms; linked-node build 941 → 661 ms; constructor + method 796 → 547 ms; `Object.assign` / `Object.keys` about 7% slower |
 | 0004 | Tracing garbage collector replaces reference counting: copyable object handles, mark-sweep at function entry, loop back-edges and between microtasks; safe Rust throughout | Full run about 6100–6240 → 5767 ms (−6%); peak memory 310 → 260 MB; 13 collections during the run |
+| 0005 | Property caches: add-entries keyed by prototype chain, string-method lookups cached, 32 entries per site, direct `str.length` | Full run 5761 → 5466 ms (−5%) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
