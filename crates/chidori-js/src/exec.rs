@@ -9,6 +9,13 @@ use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN
 use crate::value::*;
 use crate::vm::*;
 
+/// What [`Vm::call_direct_reg`] did with a call: ran it to completion, or
+/// prepared the callee's frame for the register loop to run in place.
+enum DirectCall {
+    Done(Result<Value, Value>),
+    Enter(Box<Frame>),
+}
+
 /// Peek a call op's callee: `Some(bf)` when it is a PLAIN bytecode function —
 /// synchronous, not a generator, not a class constructor — i.e. the class the
 /// interpreter can run via [`Vm::call_direct`] without any of the generic
@@ -3983,7 +3990,7 @@ impl Vm {
                             Some(crate::reg::ROp::Await { .. })
                         ))
             );
-            self.run_reg_frame(frame, &proto, reg)
+            self.run_reg_frame(frame)
         } else {
             self.run_stack_frame(frame)
         };
@@ -5712,877 +5719,939 @@ impl Vm {
     /// charges the op budget and polls for interruption before every op,
     /// and one with neither check compiled in, chosen once per activation.
     #[inline]
-    fn run_reg_frame(
-        &mut self,
-        frame: Box<Frame>,
-        proto: &Rc<crate::bytecode::FuncProto>,
-        reg: &crate::reg::RegProto,
-    ) -> Flow {
+    fn run_reg_frame(&mut self, frame: Box<Frame>) -> Flow {
         if self.op_budget.is_some() || self.interrupt.is_some() {
-            self.run_reg_frame_impl::<true>(frame, proto, reg)
+            self.run_reg_frame_impl::<true>(frame)
         } else {
-            self.run_reg_frame_impl::<false>(frame, proto, reg)
+            self.run_reg_frame_impl::<false>(frame)
         }
     }
 
-    fn run_reg_frame_impl<const COUNTING: bool>(
-        &mut self,
-        mut frame: Box<Frame>,
-        proto: &Rc<crate::bytecode::FuncProto>,
-        reg: &crate::reg::RegProto,
-    ) -> Flow {
+    /// One activation of this loop runs a whole chain of register-tier
+    /// calls: a call to a plain function that has a register program does
+    /// not recurse through Rust. The caller is parked on `gc_parked` (where
+    /// the collector traces it) with its resume point in `ip`, the callee
+    /// becomes the current frame, and its return value or uncaught throw is
+    /// handed back through the same resume prologue an `await` uses.
+    /// `depth` counts the callers this activation has parked.
+    fn run_reg_frame_impl<const COUNTING: bool>(&mut self, mut frame: Box<Frame>) -> Flow {
         use crate::reg::{ROp, RUnary};
-        macro_rules! done {
-            ($flow:expr) => {{
-                let outcome = $flow;
-                self.recycle_frame(frame);
-                return outcome;
-            }};
-        }
-        // Registers 0..num_locals are the localized bindings (already sized
-        // by `init_frame`); the rest are the canonical operand slots.
-        // Grow-only, like `init_frame`: a pooled frame that last served a
-        // larger function keeps its longer (all-`undefined`) register file.
-        if frame.locals.len() < REG_WINDOW {
-            frame.locals.resize(REG_WINDOW, Value::Undefined);
-        }
-        // The register file as a fixed-size window: every register index is
-        // masked to the window (`RM`), so the compiler can prove each access
-        // in bounds and emits no check. `regify` refuses a function whose
-        // register count exceeds the window, so the mask never changes an
-        // index. The window borrows only `frame.locals`; anything that takes
-        // the whole frame ends the borrow and `win!` re-derives it.
-        const RM: usize = REG_WINDOW - 1;
-        macro_rules! win {
-            () => {
-                <&mut [Value; REG_WINDOW]>::try_from(&mut frame.locals[..REG_WINDOW])
-                    .expect("register window")
-            };
-        }
-        // A direct call that bound the parameters itself enters past the
-        // argument loads (`RegProto::direct_args`); a frame resumed after an
-        // `await` enters at the op after its `ROp::Await`; every other entry
-        // is 0.
-        let mut pc: usize = frame.ip;
-        // Resuming a suspended frame (mirror of the stack loop's prologue):
-        // the awaited result arrives on the otherwise unused operand stack
-        // (`resume_frame`) and belongs in the await's destination register;
-        // a rejection arrives as `pending_throw` and is raised at the await.
-        // Only `await` suspends a register frame, so `pending_return` (a
-        // generator's `.return()`) never reaches one.
-        debug_assert!(frame.pending_return.is_none());
-        if let Some(e) = frame.pending_throw.take() {
-            let at = reg.pos.get(pc.saturating_sub(1)).copied();
-            match self.reg_do_completion(
-                &mut frame,
-                proto.num_locals as usize,
-                Completion::Throw(e),
-                at,
-            ) {
-                Ok(RegCtl::Jump(t)) => pc = t,
-                Ok(RegCtl::Return(v)) => {
-                    if let Some(p) = &self.module_capture_proto {
-                        if Rc::ptr_eq(proto, p) {
-                            self.module_capture = Some(frame.cells.clone());
-                        }
-                    }
-                    done!(Flow::Return(v));
-                }
-                Err(e) => {
-                    self.throw_pos = frame.unwind_pos.take().or(at);
-                    done!(Flow::Throw(e))
-                }
-            }
-        } else if let Some(v) = frame.stack.pop() {
-            match reg.code.get(pc.wrapping_sub(1)) {
-                Some(ROp::Await { dst, .. }) => {
-                    Value::put(&mut frame.locals[*dst as usize & RM], v);
-                }
-                _ => unreachable!("a register frame is resumed only at an await"),
-            }
-        }
-        let mut regs = win!();
-        // Budget + cooperative cancellation mirror the stack loop's
-        // `counting` protocol (one predicted branch when neither is
-        // installed). Each register op charges its EXACT stack-op units
-        // (`RegProto::costs`): the charge is hard-checked BEFORE the op —
-        // the budget-exceeded throw fires exactly where the stack loop's
-        // per-op check would have, and no op the stack tier would not have
-        // reached can run. Pure stack ops charge at the NEXT anchor on
-        // their path (see `RegProto::costs` for why that is exact).
-        let costs = &reg.costs[..];
+        let mut depth: usize = 0;
         let mut poll: u32 = 0;
-        let code = &reg.code[..];
-        // The const table as a local slice: `Const`/`ArithK`/`AddK` read it
-        // on every iteration of glue loops, and going through
-        // `frame.func.proto.consts` was three dependent loads plus a call.
-        let consts = &proto.consts[..];
-        let num_locals = proto.num_locals as usize;
-        // Branch to `target`; a backward branch (a loop back-edge) is a
-        // safepoint. Everything live is in the frame at a branch op.
-        macro_rules! jump {
-            ($t:expr) => {{
-                let t = $t as usize;
-                if t < pc && self.gc_due.get() && self.gc_block == 0 {
-                    self.gc_safepoint(&frame);
-                    regs = win!();
-                }
-                pc = t;
-            }};
-        }
-        loop {
-            if COUNTING {
-                if let Some(budget) = self.op_budget.as_mut() {
-                    let cost = u64::from(costs[pc]);
-                    if *budget < cost {
-                        *budget = 0;
-                        // Uncatchable so execution is guaranteed to terminate.
-                        self.throw_pos = reg.pos.get(pc).copied();
-                        done!(Flow::Throw(self.throw_range("execution budget exceeded")));
+        'frame: loop {
+            let proto_rc: Rc<crate::bytecode::FuncProto> = Rc::clone(frame.func.proto.get());
+            let proto = &proto_rc;
+            let Some(reg) = proto.reg.as_ref() else {
+                unreachable!("the register loop runs only frames with a register program")
+            };
+            // Leave the current frame with `$flow`. The outermost frame returns
+            // to Rust; an inner one hands its outcome to the caller parked
+            // beneath it, doing exactly what the recursive call path does on the
+            // way out (unwind record, trace exit, depth and collector counters).
+            macro_rules! done {
+                ($flow:expr) => {{
+                    let outcome = $flow;
+                    if depth == 0 {
+                        self.recycle_frame(frame);
+                        return outcome;
                     }
-                    *budget -= cost;
-                }
-                if self.interrupt.is_some() {
-                    poll = poll.wrapping_add(1);
-                    if poll & 0xFF == 0 {
-                        if let Some(flag) = &self.interrupt {
-                            if flag.load(std::sync::atomic::Ordering::Relaxed) {
-                                self.op_budget = Some(0);
-                                self.throw_pos = reg.pos.get(pc).copied();
-                                done!(Flow::Throw(self.throw_range("execution interrupted")));
-                            }
+                    let token = frame.trace_token;
+                    let caller = self.gc_parked.pop().expect("parked caller frame");
+                    let callee = std::mem::replace(&mut frame, caller);
+                    self.recycle_frame(callee);
+                    self.gc_running_frames -= 1;
+                    depth -= 1;
+                    match outcome {
+                        Flow::Return(v) => {
+                            self.trace_exit(token, false);
+                            frame.stack.push(v);
                         }
-                    }
-                }
-            }
-            let op = &code[pc];
-            pc += 1;
-            // Take-aware operand read: the translator tags a source index
-            // with `reg::TAKE` when the op consumes a dying stack temp —
-            // the value MOVES out (no `Rc` round-trip) and the dead slot
-            // holds `Undefined` until its next definition. Untagged reads
-            // clone as before (locals and shared alias slots).
-            macro_rules! rd {
-                ($i:expr) => {{
-                    let i = $i as usize;
-                    if i & crate::reg::TAKE as usize != 0 {
-                        std::mem::replace(&mut regs[i & RM], Value::Undefined)
-                    } else {
-                        regs[i & RM].clone()
-                    }
-                }};
-            }
-            macro_rules! wr {
-                ($i:expr, $v:expr) => {{
-                    let v = $v;
-                    Value::put(&mut regs[$i as usize & RM], v)
-                }};
-            }
-            // Borrow-or-take operand read for ops whose helper takes the
-            // operand by REFERENCE: a live register is borrowed in place (no
-            // `Rc` bump/release pair), a dying temp (`TAKE`) moves out into
-            // `$slot` so its release stays this op's. `$slot` is a `let`
-            // binding declared by the caller (`let taken;`).
-            macro_rules! rref {
-                ($i:expr, $slot:ident) => {{
-                    let i = $i as usize;
-                    if i & crate::reg::TAKE as usize != 0 {
-                        $slot = crate::value::Taken::new(std::mem::replace(
-                            &mut regs[i & RM],
-                            Value::Undefined,
-                        ));
-                        &*$slot
-                    } else {
-                        &regs[i & RM]
-                    }
-                }};
-            }
-            // Two-operand form of `rref!`: both TAKE moves happen before
-            // either borrow (the borrow checker will not let a second move
-            // follow a live borrow of the register file).
-            macro_rules! rref2 {
-                ($a:expr, $b:expr, $ta:ident, $tb:ident) => {{
-                    let (ia, ib) = ($a as usize, $b as usize);
-                    $ta = if ia & crate::reg::TAKE as usize != 0 {
-                        Some(crate::value::Taken::new(std::mem::replace(
-                            &mut regs[ia & RM],
-                            Value::Undefined,
-                        )))
-                    } else {
-                        None
-                    };
-                    $tb = if ib & crate::reg::TAKE as usize != 0 {
-                        Some(crate::value::Taken::new(std::mem::replace(
-                            &mut regs[ib & RM],
-                            Value::Undefined,
-                        )))
-                    } else {
-                        None
-                    };
-                    let ra: &Value = match &$ta {
-                        Some(v) => v,
-                        None => &regs[ia & RM],
-                    };
-                    let rb: &Value = match &$tb {
-                        Some(v) => v,
-                        None => &regs[ib & RM],
-                    };
-                    (ra, rb)
-                }};
-            }
-            // Frame exit with the module-linker snapshot (mirror of the
-            // stack loop's `Ctl::Return` arm).
-            macro_rules! ret {
-                ($v:expr) => {{
-                    let v = $v;
-                    if let Some(p) = &self.module_capture_proto {
-                        if Rc::ptr_eq(&proto, p) {
-                            self.module_capture = Some(frame.cells.clone());
+                        Flow::Throw(e) => {
+                            let pos = self.throw_pos.take();
+                            self.record_unwind_frame(&e, proto, pos);
+                            self.trace_exit(token, true);
+                            frame.pending_throw = Some(e);
                         }
+                        Flow::Suspend(_) => unreachable!("a plain function does not suspend"),
                     }
-                    done!(Flow::Return(v));
+                    self.call_depth -= 1;
+                    continue 'frame;
                 }};
             }
-            // Dispatch an abrupt (or return) completion through the frame's
-            // try-handlers — the register-mode `do_completion`.
-            macro_rules! complete {
-                ($comp:expr) => {{
-                    // The position rides as an argument (not a local) so the
-                    // macro's many expansions do not grow this hot frame —
-                    // 2000-deep JS recursion must exhaust the depth guard
-                    // before the native stack. `reg_do_completion` parks it
-                    // for original-site throw attribution.
-                    match self.reg_do_completion(
-                        &mut frame,
-                        num_locals,
-                        $comp,
-                        reg.pos.get(pc - 1).copied(),
-                    ) {
-                        Ok(RegCtl::Jump(t)) => {
-                            pc = t;
-                            regs = win!();
-                            continue;
-                        }
-                        Ok(RegCtl::Return(v)) => ret!(v),
-                        Err(e) => {
-                            // Unhandled throw: `pc` already advanced past the
-                            // op that raised (or propagated) it.
-                            self.throw_pos = frame
-                                .unwind_pos
-                                .take()
-                                .or_else(|| reg.pos.get(pc - 1).copied());
-                            done!(Flow::Throw(e))
-                        }
-                    }
-                }};
+            // Registers 0..num_locals are the localized bindings (already sized
+            // by `init_frame`); the rest are the canonical operand slots.
+            // Grow-only, like `init_frame`: a pooled frame that last served a
+            // larger function keeps its longer (all-`undefined`) register file.
+            if frame.locals.len() < REG_WINDOW {
+                frame.locals.resize(REG_WINDOW, Value::Undefined);
             }
-            macro_rules! tryv {
-                ($e:expr) => {
-                    match $e {
-                        Ok(v) => v,
-                        Err(e) => complete!(Completion::Throw(e)),
-                    }
-                };
-            }
-            // A TDZ read outside any handler is overwhelmingly common; the
-            // checked form routes the ReferenceError like any other throw.
-            macro_rules! tdz_throw {
+            // The register file as a fixed-size window: every register index is
+            // masked to the window (`RM`), so the compiler can prove each access
+            // in bounds and emits no check. `regify` refuses a function whose
+            // register count exceeds the window, so the mask never changes an
+            // index. The window borrows only `frame.locals`; anything that takes
+            // the whole frame ends the borrow and `win!` re-derives it.
+            const RM: usize = REG_WINDOW - 1;
+            macro_rules! win {
                 () => {
-                    complete!(Completion::Throw(
-                        self.throw_reference("Cannot access binding before initialization")
-                    ))
+                    <&mut [Value; REG_WINDOW]>::try_from(&mut frame.locals[..REG_WINDOW])
+                        .expect("register window")
                 };
             }
-            match op {
-                // Pure budget landing: its units are charged by the loop
-                // head via the cost table; the op itself runs nothing.
-                ROp::Charge => {}
-                ROp::Mov { dst, src } => wr!(*dst, rd!(*src)),
-                ROp::Await { src, .. } => {
-                    let v = rd!(*src);
-                    // The frame leaves whole, at its exact size (the pooled
-                    // window's unused tail is not part of a suspended frame,
-                    // so an image of it does not depend on the pool).
-                    frame.ip = pc;
-                    frame.locals.truncate(reg.num_regs as usize);
-                    return Flow::Suspend(Suspension {
-                        frame,
-                        kind: SuspendKind::Await(v),
-                    });
-                }
-                ROp::Const { dst, idx } => wr!(*dst, const_of(consts, *idx)),
-                ROp::Undef { dst } => wr!(*dst, Value::Undefined),
-                ROp::Null { dst } => wr!(*dst, Value::Null),
-                ROp::Bool { dst, v } => wr!(*dst, Value::Bool(*v)),
-                ROp::Hole { dst } => wr!(*dst, Value::Hole),
-                ROp::This { dst } => wr!(*dst, frame.this.clone()),
-                ROp::NewTarget { dst } => wr!(*dst, frame.new_target.clone()),
-                ROp::Arg { dst, idx } => wr!(
-                    *dst,
-                    frame
-                        .args
-                        .get(*idx as usize)
-                        .cloned()
-                        .unwrap_or(Value::Undefined)
-                ),
-                ROp::TdzCheck { src } => {
-                    if matches!(regs[*src as usize & RM], Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                }
-                ROp::StoreLocalChecked { local, src } => {
-                    let v = rd!(*src);
-                    let slot = &mut regs[*local as usize & RM];
-                    if matches!(slot, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    Value::put(slot, v);
-                }
-                ROp::InitLocalTdz { local } => wr!(*local, Value::Uninitialized),
-                ROp::IncLocal { local, dec } => {
-                    let v = rd!(*local);
-                    if matches!(v, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    // ToNumeric may run user code, but a localized binding is
-                    // reachable only from this frame, so read-coerce-write is
-                    // exactly the unfused sequence.
-                    let n = tryv!(self.to_numeric(&v));
-                    let r = tryv!(
-                        self.unary_arith(n, if *dec { UnaryKind::Dec } else { UnaryKind::Inc })
-                    );
-                    wr!(*local, r);
-                }
-                ROp::LoadCell { dst, cell } => {
-                    let v = frame.cells[*cell as usize].borrow().clone();
-                    if matches!(v, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    wr!(*dst, v);
-                }
-                ROp::StoreCell { cell, src } => {
-                    let v = rd!(*src);
-                    *frame.cells[*cell as usize].borrow_mut() = v;
-                }
-                ROp::LoadUpvalue { dst, idx } => {
-                    let v = frame.func.upvalues[*idx as usize].borrow().clone();
-                    if matches!(v, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    wr!(*dst, v);
-                }
-                ROp::LoadGlobal { dst, name, ic } => {
-                    let name = Self::const_name_proto(proto, *name);
-                    let v = tryv!(self.ic_load_global(name, reg.ic.get(*ic as usize)));
-                    wr!(*dst, v);
-                }
-                ROp::Add { dst, a, b } => {
-                    let r = tryv!(self.op_add(rd!(*a), rd!(*b)));
-                    wr!(*dst, r);
-                }
-                ROp::AddK { dst, a, konst } => {
-                    let b = Self::const_of(consts, *konst);
-                    let r = tryv!(self.op_add(rd!(*a), b));
-                    wr!(*dst, r);
-                }
-                ROp::Arith { kind, dst, a, b } => {
-                    // Number × Number inline (the generic `arith` call is the
-                    // BigInt/coercion path).
-                    // Peeked in place: two Numbers need neither a copy out of
-                    // the registers nor a release afterwards. (A consumed
-                    // temp then keeps its dead Number instead of being
-                    // reset — nothing reads a dead register.)
-                    let fast = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
-                        (Value::Number(x), Value::Number(y)) => {
-                            Some(number_arith_raw(*x, *y, *kind))
-                        }
-                        _ => None,
-                    };
-                    let r = match fast {
-                        Some(n) => Value::Number(n),
-                        None => {
-                            let (a, b) = (rd!(*a), rd!(*b));
-                            tryv!(self.arith(a, b, *kind))
-                        }
-                    };
-                    wr!(*dst, r);
-                }
-                ROp::ArithK {
-                    kind,
-                    dst,
-                    a,
-                    konst,
-                } => {
-                    // A Number constant is read straight off the const table
-                    // (no `Value` materialization) when the operand is a
-                    // Number — the `i % 7`, `i & 1023`, `x * 3` idioms.
-                    let fast = match (&regs[*a as usize & RM], &consts[*konst as usize]) {
-                        (Value::Number(x), Const::Number(k)) => {
-                            Some(number_arith_raw(*x, *k, *kind))
-                        }
-                        _ => None,
-                    };
-                    let r = match fast {
-                        Some(n) => Value::Number(n),
-                        None => {
-                            let a = rd!(*a);
-                            let b = const_of(consts, *konst);
-                            tryv!(self.arith(a, b, *kind))
-                        }
-                    };
-                    wr!(*dst, r);
-                }
-                ROp::AddCellK { dst, cell, konst } => {
-                    let a = frame.cells[*cell as usize].borrow().clone();
-                    if matches!(a, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    let b = Self::const_of(consts, *konst);
-                    let r = tryv!(self.op_add(a, b));
-                    wr!(*dst, r);
-                }
-                ROp::ArithCellK {
-                    kind,
-                    dst,
-                    cell,
-                    konst,
-                } => {
-                    let a = frame.cells[*cell as usize].borrow().clone();
-                    if matches!(a, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    let b = Self::const_of(consts, *konst);
-                    let r = tryv!(self.arith(a, b, *kind));
-                    wr!(*dst, r);
-                }
-                // `!x` and `typeof x` only look at the operand.
-                ROp::Unary {
-                    kind: RUnary::Not,
-                    dst,
-                    src,
-                } => {
-                    let taken;
-                    let v: &Value = rref!(*src, taken);
-                    let r = Value::Bool(!self.to_boolean(v));
-                    wr!(*dst, r);
-                }
-                ROp::Unary {
-                    kind: RUnary::Typeof,
-                    dst,
-                    src,
-                } => {
-                    let taken;
-                    let v: &Value = rref!(*src, taken);
-                    let r = Value::String(crate::names::typeof_result(v.type_of()));
-                    wr!(*dst, r);
-                }
-                ROp::Unary { kind, dst, src } => {
-                    let a = rd!(*src);
-                    let r = match kind {
-                        RUnary::Neg => tryv!(self.unary_arith(a, UnaryKind::Neg)),
-                        // ToNumber throws TypeError for BigInt (unary + is
-                        // invalid on it).
-                        RUnary::Pos => Value::Number(tryv!(self.to_number(&a))),
-                        // A Number is already numeric: ToNumeric is the
-                        // identity and `++`/`--` is one add — skip the
-                        // ToPrimitive/ToNumber round-trip for the common
-                        // counter case.
-                        RUnary::ToNumeric => match a {
-                            Value::Number(_) => a,
-                            _ => tryv!(self.to_numeric(&a)),
-                        },
-                        RUnary::Inc => match a {
-                            Value::Number(n) => Value::Number(n + 1.0),
-                            _ => tryv!(self.unary_arith(a, UnaryKind::Inc)),
-                        },
-                        RUnary::Dec => match a {
-                            Value::Number(n) => Value::Number(n - 1.0),
-                            _ => tryv!(self.unary_arith(a, UnaryKind::Dec)),
-                        },
-                        RUnary::BitNot => tryv!(self.unary_arith(a, UnaryKind::BitNot)),
-                        RUnary::Not => Value::Bool(!self.to_boolean(&a)),
-                        RUnary::Typeof => Value::String(crate::names::typeof_result(a.type_of())),
-                        RUnary::ToStr => Value::String(tryv!(self.to_js_string(&a))),
-                        RUnary::ToKey => match tryv!(self.to_property_key(&a)) {
-                            PropertyKey::Str(s) => Value::String(s),
-                            PropertyKey::Sym(s) => Value::Symbol(s),
-                        },
-                    };
-                    wr!(*dst, r);
-                }
-                // Compare/branch operands are borrowed from the register
-                // file, not cloned out of it (`rd!` is an `Rc` round-trip
-                // per operand per iteration on string/object values).
-                // `frame` is a local distinct from `self`, and nested user
-                // code (a `valueOf` inside `cmp_values`) runs in its own
-                // frames — it can reach this frame's CELLS, never its
-                // locals — so the borrows are sound.
-                ROp::Cmp { cmp, dst, a, b } => {
-                    let r = tryv!(self.cmp_values(
-                        *cmp,
-                        &regs[*a as usize & RM],
-                        &regs[*b as usize & RM]
-                    ));
-                    wr!(*dst, Value::Bool(r));
-                }
-                // ---- control flow ----
-                ROp::LoopKernel { kernel, base } => {
-                    // Kernels stay OFF under an op budget (per-op accounting
-                    // is observable) — fall through to the fallback twin,
-                    // exactly the stack tier's policy.
-                    if self.op_budget.is_none() {
-                        let step = self.run_kernel_op_reg(&mut frame, *kernel, *base);
-                        regs = win!();
-                        match tryv!(step) {
-                            KStep::Declined => {}
-                            KStep::Resume(sip) => {
-                                let at = reg
-                                    .kernel_resume
-                                    .binary_search_by_key(&sip, |e| e.0)
-                                    .expect("kernel exits resume only at mapped labels");
-                                pc = reg.kernel_resume[at].1 as usize;
-                            }
-                        }
-                    }
-                }
-                ROp::Jmp { target } => jump!(*target),
-                ROp::BrTrue { src, target } => {
-                    if self.to_boolean(&regs[*src as usize & RM]) {
-                        jump!(*target);
-                    }
-                }
-                ROp::BrFalse { src, target } => {
-                    if !self.to_boolean(&regs[*src as usize & RM]) {
-                        jump!(*target);
-                    }
-                }
-                ROp::BrFalsyKeep { src, target } => {
-                    if !self.to_boolean(&regs[*src as usize & RM]) {
-                        jump!(*target);
-                    }
-                }
-                ROp::BrTruthyKeep { src, target } => {
-                    if self.to_boolean(&regs[*src as usize & RM]) {
-                        jump!(*target);
-                    }
-                }
-                ROp::BrNotNullishKeep { src, target } => {
-                    if !regs[*src as usize & RM].is_nullish() {
-                        jump!(*target);
-                    }
-                }
-                ROp::BrNullishUndef { reg, target } => {
-                    if regs[*reg as usize & RM].is_nullish() {
-                        // An optional chain short-circuits to `undefined` even
-                        // when the base was `null`.
-                        regs[*reg as usize & RM] = Value::Undefined;
-                        jump!(*target);
-                    }
-                }
-                ROp::CmpBr {
-                    cmp,
-                    a,
-                    b,
-                    if_true,
-                    target,
-                } => {
-                    let r = tryv!(self.cmp_values(
-                        *cmp,
-                        &regs[*a as usize & RM],
-                        &regs[*b as usize & RM]
-                    ));
-                    if r == *if_true {
-                        jump!(*target);
-                    }
-                }
-                ROp::CmpBrK {
-                    cmp,
-                    a,
-                    konst,
-                    if_true,
-                    target,
-                } => {
-                    // Strict (in)equality against a string or Number
-                    // constant is decided against the const table directly
-                    // — no `Value` materialized (an `Rc` bump + release per
-                    // compare for a string constant, e.g. `k === "id"` on
-                    // every for-in step).
-                    let r = match (*cmp, &regs[*a as usize & RM], &consts[*konst as usize]) {
-                        (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
-                        (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
-                        (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
-                        (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
-                        (CmpOp::StrictEq, Value::String(_), Const::Number(_))
-                        | (CmpOp::StrictEq, Value::Number(_), Const::String(_)) => false,
-                        (CmpOp::StrictNe, Value::String(_), Const::Number(_))
-                        | (CmpOp::StrictNe, Value::Number(_), Const::String(_)) => true,
-                        _ => {
-                            let b = const_of(consts, *konst);
-                            tryv!(self.cmp_values(*cmp, &regs[*a as usize & RM], &b))
-                        }
-                    };
-                    if r == *if_true {
-                        jump!(*target);
-                    }
-                }
-                ROp::TypeofBr {
-                    src,
-                    tag,
-                    br_on_eq,
-                    target,
-                } => {
-                    // Total: `typeof` never throws, and the tag is one of
-                    // the eight statics `Value::type_of` returns, so this
-                    // is content equality of the unmaterialized compare.
-                    if (regs[*src as usize & RM].type_of() == *tag) == *br_on_eq {
-                        jump!(*target);
-                    }
-                }
-                ROp::CmpBrCellK {
-                    cmp,
-                    cell,
-                    konst,
-                    if_true,
-                    target,
-                } => {
-                    let a = frame.cells[*cell as usize].borrow().clone();
-                    if matches!(a, Value::Uninitialized) {
-                        tdz_throw!();
-                    }
-                    let b = Self::const_of(consts, *konst);
-                    if tryv!(self.cmp_values(*cmp, &a, &b)) == *if_true {
-                        jump!(*target);
-                    }
-                }
-                // ---- property access ----
-                ROp::GetProp { dst, obj, name, ic } => {
-                    // Receiver and name by REFERENCE: a live register is
-                    // read in place and the name straight off the const
-                    // table — no `Rc` bump/release pair for either per
-                    // access. A dying temp still moves out (its release
-                    // is the op's).
-                    let taken;
-                    let obj_ref: &Value = rref!(*obj, taken);
-                    let site = reg.ic.get(*ic as usize);
-                    let v = match site.and_then(|ic| ic_own_hit(obj_ref, ic)) {
-                        Some(v) => v,
-                        None => match &consts[*name as usize] {
-                            Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
-                            _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
-                        },
-                    };
-                    wr!(*dst, v);
-                }
-                ROp::SetProp {
-                    dst,
-                    obj,
-                    name,
-                    src,
-                    ic,
-                } => {
-                    let value = rd!(*src);
-                    let taken;
-                    let obj_ref: &Value = rref!(*obj, taken);
-                    let site = reg.ic.get(*ic as usize);
-                    let v = if site.is_some_and(|ic| ic_own_store(obj_ref, ic, &value)) {
-                        value
-                    } else {
-                        let strict = proto.is_strict;
-                        match &consts[*name as usize] {
-                            Const::String(n) => {
-                                tryv!(self.ic_set_prop(obj_ref, n, value, strict, site))
-                            }
-                            _ => tryv!(self.ic_set_prop(
-                                obj_ref,
-                                &JsString::new(""),
-                                value,
-                                strict,
-                                site
-                            )),
-                        }
-                    };
-                    wr!(*dst, v);
-                }
-                ROp::GetElem { dst, obj, key } => {
-                    let (taken_o, taken_k);
-                    let (obj_ref, key_ref) = rref2!(*obj, *key, taken_o, taken_k);
-                    let v = tryv!(self.elem_get(obj_ref, key_ref));
-                    wr!(*dst, v);
-                }
-                ROp::SetElem { dst, obj, key, src } => {
-                    let value = rd!(*src);
-                    let (taken_o, taken_k);
-                    let (obj_ref, key_ref) = rref2!(*obj, *key, taken_o, taken_k);
-                    let v = tryv!(self.elem_set(obj_ref, key_ref, value, proto.is_strict));
-                    wr!(*dst, v);
-                }
-                // ---- calls ----
-                ROp::Call {
-                    dst,
-                    func,
-                    this,
+            // A direct call that bound the parameters itself enters past the
+            // argument loads (`RegProto::direct_args`); a frame resumed after an
+            // `await` enters at the op after its `ROp::Await`; every other entry
+            // is 0.
+            let mut pc: usize = frame.ip;
+            // Resuming a suspended frame (mirror of the stack loop's prologue):
+            // the awaited result arrives on the otherwise unused operand stack
+            // (`resume_frame`) and belongs in the await's destination register;
+            // a rejection arrives as `pending_throw` and is raised at the await.
+            // Only `await` suspends a register frame, so `pending_return` (a
+            // generator's `.return()`) never reaches one.
+            debug_assert!(frame.pending_return.is_none());
+            if let Some(e) = frame.pending_throw.take() {
+                let at = reg.pos.get(pc.saturating_sub(1)).copied();
+                match self.reg_do_completion(
+                    &mut frame,
+                    proto.num_locals as usize,
+                    Completion::Throw(e),
                     at,
-                    argc,
-                    has_this,
-                } => {
-                    let func_v = rd!(*func);
-                    let this_v = if *has_this {
-                        rd!(*this)
-                    } else {
-                        Value::Undefined
-                    };
-                    let r = if let Some(bf) = peek_plain_bytecode(&func_v) {
-                        let r = self.call_direct_reg(&mut frame, *at, *argc, bf, func_v, this_v);
+                ) {
+                    Ok(RegCtl::Jump(t)) => pc = t,
+                    Ok(RegCtl::Return(v)) => {
+                        if let Some(p) = &self.module_capture_proto {
+                            if Rc::ptr_eq(proto, p) {
+                                self.module_capture = Some(frame.cells.clone());
+                            }
+                        }
+                        done!(Flow::Return(v));
+                    }
+                    Err(e) => {
+                        self.throw_pos = frame.unwind_pos.take().or(at);
+                        done!(Flow::Throw(e))
+                    }
+                }
+            } else if let Some(v) = frame.stack.pop() {
+                match reg.code.get(pc.wrapping_sub(1)) {
+                    Some(ROp::Await { dst, .. } | ROp::Call { dst, .. }) => {
+                        Value::put(&mut frame.locals[*dst as usize & RM], v);
+                    }
+                    _ => unreachable!("a register frame is resumed only at an await or a call"),
+                }
+            }
+            let mut regs = win!();
+            // Budget + cooperative cancellation mirror the stack loop's
+            // `counting` protocol (one predicted branch when neither is
+            // installed). Each register op charges its EXACT stack-op units
+            // (`RegProto::costs`): the charge is hard-checked BEFORE the op —
+            // the budget-exceeded throw fires exactly where the stack loop's
+            // per-op check would have, and no op the stack tier would not have
+            // reached can run. Pure stack ops charge at the NEXT anchor on
+            // their path (see `RegProto::costs` for why that is exact).
+            let costs = &reg.costs[..];
+            let code = &reg.code[..];
+            // The const table as a local slice: `Const`/`ArithK`/`AddK` read it
+            // on every iteration of glue loops, and going through
+            // `frame.func.proto.consts` was three dependent loads plus a call.
+            let consts = &proto.consts[..];
+            let num_locals = proto.num_locals as usize;
+            // Branch to `target`; a backward branch (a loop back-edge) is a
+            // safepoint. Everything live is in the frame at a branch op.
+            macro_rules! jump {
+                ($t:expr) => {{
+                    let t = $t as usize;
+                    if t < pc && self.gc_due.get() && self.gc_block == 0 {
+                        self.gc_safepoint(&frame);
                         regs = win!();
-                        r
-                    } else {
-                        // Arguments MOVE out of their (dead) canonical slots
-                        // into the pooled buffer — same ownership shape as the
-                        // stack path's drain.
-                        let mut args = self.take_value_vec();
-                        for i in *at..*at + *argc {
-                            args.push(std::mem::replace(
-                                &mut regs[i as usize & RM],
+                    }
+                    pc = t;
+                }};
+            }
+            loop {
+                if COUNTING {
+                    if let Some(budget) = self.op_budget.as_mut() {
+                        let cost = u64::from(costs[pc]);
+                        if *budget < cost {
+                            *budget = 0;
+                            // Uncatchable so execution is guaranteed to terminate.
+                            self.throw_pos = reg.pos.get(pc).copied();
+                            done!(Flow::Throw(self.throw_range("execution budget exceeded")));
+                        }
+                        *budget -= cost;
+                    }
+                    if self.interrupt.is_some() {
+                        poll = poll.wrapping_add(1);
+                        if poll & 0xFF == 0 {
+                            if let Some(flag) = &self.interrupt {
+                                if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                    self.op_budget = Some(0);
+                                    self.throw_pos = reg.pos.get(pc).copied();
+                                    done!(Flow::Throw(self.throw_range("execution interrupted")));
+                                }
+                            }
+                        }
+                    }
+                }
+                let op = &code[pc];
+                pc += 1;
+                // Take-aware operand read: the translator tags a source index
+                // with `reg::TAKE` when the op consumes a dying stack temp —
+                // the value MOVES out (no `Rc` round-trip) and the dead slot
+                // holds `Undefined` until its next definition. Untagged reads
+                // clone as before (locals and shared alias slots).
+                macro_rules! rd {
+                    ($i:expr) => {{
+                        let i = $i as usize;
+                        if i & crate::reg::TAKE as usize != 0 {
+                            std::mem::replace(&mut regs[i & RM], Value::Undefined)
+                        } else {
+                            regs[i & RM].clone()
+                        }
+                    }};
+                }
+                macro_rules! wr {
+                    ($i:expr, $v:expr) => {{
+                        let v = $v;
+                        Value::put(&mut regs[$i as usize & RM], v)
+                    }};
+                }
+                // Borrow-or-take operand read for ops whose helper takes the
+                // operand by REFERENCE: a live register is borrowed in place (no
+                // `Rc` bump/release pair), a dying temp (`TAKE`) moves out into
+                // `$slot` so its release stays this op's. `$slot` is a `let`
+                // binding declared by the caller (`let taken;`).
+                macro_rules! rref {
+                    ($i:expr, $slot:ident) => {{
+                        let i = $i as usize;
+                        if i & crate::reg::TAKE as usize != 0 {
+                            $slot = crate::value::Taken::new(std::mem::replace(
+                                &mut regs[i & RM],
                                 Value::Undefined,
                             ));
+                            &*$slot
+                        } else {
+                            &regs[i & RM]
                         }
-                        self.call_valuevec(func_v, this_v, args)
-                    };
-                    wr!(*dst, tryv!(r));
+                    }};
                 }
-                ROp::New {
-                    dst,
-                    ctor,
-                    at,
-                    argc,
-                } => {
-                    let ctor_v = rd!(*ctor);
-                    // A ZERO-arg window's `at` may sit one past the register
-                    // file (nothing was ever materialized there, so the
-                    // emitter never grew it): slicing would panic on the
-                    // out-of-range START even though the range is empty.
-                    let args = if *argc == 0 {
-                        &[]
-                    } else {
-                        &regs[*at as usize..(*at + *argc) as usize]
-                    };
-                    let v = tryv!(self.construct(&ctor_v, args, &ctor_v));
-                    wr!(*dst, v);
-                }
-                ROp::Ret { src } => {
-                    // `rd!` honors the translator's consume marker: `return x`
-                    // of a LOCAL clones (an enclosing `finally` can still read
-                    // `x`), while a dying temp moves out. The unconditional
-                    // replace this fixes cleared locals a `finally` observed.
-                    let v = rd!(*src);
-                    // Route through any enclosing `finally` blocks (mirror of
-                    // `Op::Return`); the no-handler fast path returns directly.
-                    if frame.handlers.is_empty() {
-                        ret!(v);
-                    }
-                    complete!(Completion::Return(v));
-                }
-                ROp::RetCompletion => {
-                    let v = frame.completion.clone();
-                    if frame.handlers.is_empty() {
-                        ret!(v);
-                    }
-                    complete!(Completion::Return(v));
-                }
-                ROp::Throw { src } => {
-                    // Same consume-marker discipline as `Ret`: `throw y` of a
-                    // local must leave `y` readable in the `catch`/`finally`.
-                    let v = rd!(*src);
-                    complete!(Completion::Throw(v));
-                }
-                // ---- exceptions / completions ----
-                ROp::PushTryHandler {
-                    catch,
-                    finally,
-                    depth,
-                } => {
-                    frame.handlers.push(TryHandler {
-                        catch_ip: if *catch == u32::MAX {
-                            None
+                // Two-operand form of `rref!`: both TAKE moves happen before
+                // either borrow (the borrow checker will not let a second move
+                // follow a live borrow of the register file).
+                macro_rules! rref2 {
+                    ($a:expr, $b:expr, $ta:ident, $tb:ident) => {{
+                        let (ia, ib) = ($a as usize, $b as usize);
+                        $ta = if ia & crate::reg::TAKE as usize != 0 {
+                            Some(crate::value::Taken::new(std::mem::replace(
+                                &mut regs[ia & RM],
+                                Value::Undefined,
+                            )))
                         } else {
-                            Some(*catch)
-                        },
-                        finally_ip: if *finally == u32::MAX {
                             None
+                        };
+                        $tb = if ib & crate::reg::TAKE as usize != 0 {
+                            Some(crate::value::Taken::new(std::mem::replace(
+                                &mut regs[ib & RM],
+                                Value::Undefined,
+                            )))
                         } else {
-                            Some(*finally)
-                        },
-                        // Register mode: the CANONICAL operand depth (the
-                        // register file holds `num_locals + depth` live slots).
-                        stack_depth: *depth as usize,
-                        with_depth: frame.with_scope.len(),
-                        priv_env: frame.priv_env.clone(),
-                        delegation: false,
-                        delegation_return_ip: None,
-                        finally_parks_depth: frame.finally_parks.len(),
-                    });
+                            None
+                        };
+                        let ra: &Value = match &$ta {
+                            Some(v) => v,
+                            None => &regs[ia & RM],
+                        };
+                        let rb: &Value = match &$tb {
+                            Some(v) => v,
+                            None => &regs[ib & RM],
+                        };
+                        (ra, rb)
+                    }};
                 }
-                ROp::PopTryHandler => {
-                    frame.handlers.pop();
+                // Frame exit with the module-linker snapshot (mirror of the
+                // stack loop's `Ctl::Return` arm).
+                macro_rules! ret {
+                    ($v:expr) => {{
+                        let v = $v;
+                        if let Some(p) = &self.module_capture_proto {
+                            if Rc::ptr_eq(&proto, p) {
+                                self.module_capture = Some(frame.cells.clone());
+                            }
+                        }
+                        done!(Flow::Return(v));
+                    }};
                 }
-                ROp::CompletionJump { target, boundary } => {
-                    complete!(Completion::Jump {
-                        target: *target,
-                        boundary: *boundary,
-                    });
+                // Dispatch an abrupt (or return) completion through the frame's
+                // try-handlers — the register-mode `do_completion`.
+                macro_rules! complete {
+                    ($comp:expr) => {{
+                        // The position rides as an argument (not a local) so the
+                        // macro's many expansions do not grow this hot frame —
+                        // 2000-deep JS recursion must exhaust the depth guard
+                        // before the native stack. `reg_do_completion` parks it
+                        // for original-site throw attribution.
+                        match self.reg_do_completion(
+                            &mut frame,
+                            num_locals,
+                            $comp,
+                            reg.pos.get(pc - 1).copied(),
+                        ) {
+                            Ok(RegCtl::Jump(t)) => {
+                                pc = t;
+                                regs = win!();
+                                continue;
+                            }
+                            Ok(RegCtl::Return(v)) => ret!(v),
+                            Err(e) => {
+                                // Unhandled throw: `pc` already advanced past the
+                                // op that raised (or propagated) it.
+                                self.throw_pos = frame
+                                    .unwind_pos
+                                    .take()
+                                    .or_else(|| reg.pos.get(pc - 1).copied());
+                                done!(Flow::Throw(e))
+                            }
+                        }
+                    }};
                 }
-                ROp::EnterFinally => {
-                    let parked = frame.pending_completion.take();
-                    frame.finally_parks.push(parked);
+                macro_rules! tryv {
+                    ($e:expr) => {
+                        match $e {
+                            Ok(v) => v,
+                            Err(e) => complete!(Completion::Throw(e)),
+                        }
+                    };
                 }
-                ROp::EndFinally => {
-                    // Resume this REGION's parked non-local completion; the
-                    // normal path (nothing parked) falls through.
-                    if let Some(c) = frame.finally_parks.pop().flatten() {
-                        complete!(c);
+                // A TDZ read outside any handler is overwhelmingly common; the
+                // checked form routes the ReferenceError like any other throw.
+                macro_rules! tdz_throw {
+                    () => {
+                        complete!(Completion::Throw(
+                            self.throw_reference("Cannot access binding before initialization")
+                        ))
+                    };
+                }
+                match op {
+                    // Pure budget landing: its units are charged by the loop
+                    // head via the cost table; the op itself runs nothing.
+                    ROp::Charge => {}
+                    ROp::Mov { dst, src } => wr!(*dst, rd!(*src)),
+                    ROp::Await { src, .. } => {
+                        let v = rd!(*src);
+                        if depth > 0 {
+                            // Only an async body awaits, and those are never
+                            // entered in-loop (`peek_plain_bytecode`).
+                            complete!(Completion::Throw(
+                                self.throw_type("internal: sync function suspended")
+                            ));
+                        }
+                        // The frame leaves whole, at its exact size (the pooled
+                        // window's unused tail is not part of a suspended frame,
+                        // so an image of it does not depend on the pool).
+                        frame.ip = pc;
+                        frame.locals.truncate(reg.num_regs as usize);
+                        return Flow::Suspend(Suspension {
+                            frame,
+                            kind: SuspendKind::Await(v),
+                        });
                     }
-                }
-                ROp::Closure { dst, idx } => {
-                    let f = tryv!(self.closure_from_const(&frame, *idx));
-                    regs = win!();
-                    wr!(*dst, f);
-                }
-                // The for-in trio and the object-literal template are glue-
-                // code HOT ops (every `for (k in rec)` iteration, every
-                // `{...}` literal in a helper): their bodies are one helper
-                // call each, so they add nothing to this frame's locals, and
-                // routing them through `rstep_cold` cost a second dispatch
-                // plus the cold function's prologue per op — ~5% of an
-                // object-glue workload's instructions.
-                ROp::ForInEnumerate { dst, src } => {
-                    let v = rd!(*src);
-                    let idx = tryv!(self.for_in_enumerate(&mut frame, &v));
-                    regs = win!();
-                    wr!(*dst, idx);
-                }
-                ROp::ForInNext { dst } => {
-                    let (k, more) = self.for_in_next(&mut frame);
-                    regs = win!();
-                    wr!(*dst, k);
-                    wr!(*dst + 1, more);
-                }
-                ROp::ForInPop => {
-                    if let Some((keys, ..)) = frame.enumerators.pop() {
-                        self.park_forin_vec(keys);
+                    ROp::Const { dst, idx } => wr!(*dst, const_of(consts, *idx)),
+                    ROp::Undef { dst } => wr!(*dst, Value::Undefined),
+                    ROp::Null { dst } => wr!(*dst, Value::Null),
+                    ROp::Bool { dst, v } => wr!(*dst, Value::Bool(*v)),
+                    ROp::Hole { dst } => wr!(*dst, Value::Hole),
+                    ROp::This { dst } => wr!(*dst, frame.this.clone()),
+                    ROp::NewTarget { dst } => wr!(*dst, frame.new_target.clone()),
+                    ROp::Arg { dst, idx } => wr!(
+                        *dst,
+                        frame
+                            .args
+                            .get(*idx as usize)
+                            .cloned()
+                            .unwrap_or(Value::Undefined)
+                    ),
+                    ROp::TdzCheck { src } => {
+                        if matches!(regs[*src as usize & RM], Value::Uninitialized) {
+                            tdz_throw!();
+                        }
                     }
-                    self.forin_hint.set(None);
-                }
-                ROp::NewObjectTpl { dst, at, n, tpl } => {
-                    let obj = self.new_object_from_tpl_at(&mut frame, *at, *n, *tpl);
-                    regs = win!();
-                    wr!(*dst, Value::Object(obj));
-                }
-                // Everything rarer runs through the cold arm, keeping this
-                // loop's native stack frame small (same split — and same
-                // reason — as `step`/`step_cold`).
-                cold => {
-                    tryv!(self.rstep_cold(&mut frame, reg, proto, cold));
-                    regs = win!();
+                    ROp::StoreLocalChecked { local, src } => {
+                        let v = rd!(*src);
+                        let slot = &mut regs[*local as usize & RM];
+                        if matches!(slot, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        Value::put(slot, v);
+                    }
+                    ROp::InitLocalTdz { local } => wr!(*local, Value::Uninitialized),
+                    ROp::IncLocal { local, dec } => {
+                        let v = rd!(*local);
+                        if matches!(v, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        // ToNumeric may run user code, but a localized binding is
+                        // reachable only from this frame, so read-coerce-write is
+                        // exactly the unfused sequence.
+                        let n = tryv!(self.to_numeric(&v));
+                        let r = tryv!(
+                            self.unary_arith(n, if *dec { UnaryKind::Dec } else { UnaryKind::Inc })
+                        );
+                        wr!(*local, r);
+                    }
+                    ROp::LoadCell { dst, cell } => {
+                        let v = frame.cells[*cell as usize].borrow().clone();
+                        if matches!(v, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        wr!(*dst, v);
+                    }
+                    ROp::StoreCell { cell, src } => {
+                        let v = rd!(*src);
+                        *frame.cells[*cell as usize].borrow_mut() = v;
+                    }
+                    ROp::LoadUpvalue { dst, idx } => {
+                        let v = frame.func.upvalues[*idx as usize].borrow().clone();
+                        if matches!(v, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        wr!(*dst, v);
+                    }
+                    ROp::LoadGlobal { dst, name, ic } => {
+                        let name = Self::const_name_proto(proto, *name);
+                        let v = tryv!(self.ic_load_global(name, reg.ic.get(*ic as usize)));
+                        wr!(*dst, v);
+                    }
+                    ROp::Add { dst, a, b } => {
+                        let r = tryv!(self.op_add(rd!(*a), rd!(*b)));
+                        wr!(*dst, r);
+                    }
+                    ROp::AddK { dst, a, konst } => {
+                        let b = Self::const_of(consts, *konst);
+                        let r = tryv!(self.op_add(rd!(*a), b));
+                        wr!(*dst, r);
+                    }
+                    ROp::Arith { kind, dst, a, b } => {
+                        // Number × Number inline (the generic `arith` call is the
+                        // BigInt/coercion path).
+                        // Peeked in place: two Numbers need neither a copy out of
+                        // the registers nor a release afterwards. (A consumed
+                        // temp then keeps its dead Number instead of being
+                        // reset — nothing reads a dead register.)
+                        let fast = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
+                            (Value::Number(x), Value::Number(y)) => {
+                                Some(number_arith_raw(*x, *y, *kind))
+                            }
+                            _ => None,
+                        };
+                        let r = match fast {
+                            Some(n) => Value::Number(n),
+                            None => {
+                                let (a, b) = (rd!(*a), rd!(*b));
+                                tryv!(self.arith(a, b, *kind))
+                            }
+                        };
+                        wr!(*dst, r);
+                    }
+                    ROp::ArithK {
+                        kind,
+                        dst,
+                        a,
+                        konst,
+                    } => {
+                        // A Number constant is read straight off the const table
+                        // (no `Value` materialization) when the operand is a
+                        // Number — the `i % 7`, `i & 1023`, `x * 3` idioms.
+                        let fast = match (&regs[*a as usize & RM], &consts[*konst as usize]) {
+                            (Value::Number(x), Const::Number(k)) => {
+                                Some(number_arith_raw(*x, *k, *kind))
+                            }
+                            _ => None,
+                        };
+                        let r = match fast {
+                            Some(n) => Value::Number(n),
+                            None => {
+                                let a = rd!(*a);
+                                let b = const_of(consts, *konst);
+                                tryv!(self.arith(a, b, *kind))
+                            }
+                        };
+                        wr!(*dst, r);
+                    }
+                    ROp::AddCellK { dst, cell, konst } => {
+                        let a = frame.cells[*cell as usize].borrow().clone();
+                        if matches!(a, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        let b = Self::const_of(consts, *konst);
+                        let r = tryv!(self.op_add(a, b));
+                        wr!(*dst, r);
+                    }
+                    ROp::ArithCellK {
+                        kind,
+                        dst,
+                        cell,
+                        konst,
+                    } => {
+                        let a = frame.cells[*cell as usize].borrow().clone();
+                        if matches!(a, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        let b = Self::const_of(consts, *konst);
+                        let r = tryv!(self.arith(a, b, *kind));
+                        wr!(*dst, r);
+                    }
+                    // `!x` and `typeof x` only look at the operand.
+                    ROp::Unary {
+                        kind: RUnary::Not,
+                        dst,
+                        src,
+                    } => {
+                        let taken;
+                        let v: &Value = rref!(*src, taken);
+                        let r = Value::Bool(!self.to_boolean(v));
+                        wr!(*dst, r);
+                    }
+                    ROp::Unary {
+                        kind: RUnary::Typeof,
+                        dst,
+                        src,
+                    } => {
+                        let taken;
+                        let v: &Value = rref!(*src, taken);
+                        let r = Value::String(crate::names::typeof_result(v.type_of()));
+                        wr!(*dst, r);
+                    }
+                    ROp::Unary { kind, dst, src } => {
+                        let a = rd!(*src);
+                        let r = match kind {
+                            RUnary::Neg => tryv!(self.unary_arith(a, UnaryKind::Neg)),
+                            // ToNumber throws TypeError for BigInt (unary + is
+                            // invalid on it).
+                            RUnary::Pos => Value::Number(tryv!(self.to_number(&a))),
+                            // A Number is already numeric: ToNumeric is the
+                            // identity and `++`/`--` is one add — skip the
+                            // ToPrimitive/ToNumber round-trip for the common
+                            // counter case.
+                            RUnary::ToNumeric => match a {
+                                Value::Number(_) => a,
+                                _ => tryv!(self.to_numeric(&a)),
+                            },
+                            RUnary::Inc => match a {
+                                Value::Number(n) => Value::Number(n + 1.0),
+                                _ => tryv!(self.unary_arith(a, UnaryKind::Inc)),
+                            },
+                            RUnary::Dec => match a {
+                                Value::Number(n) => Value::Number(n - 1.0),
+                                _ => tryv!(self.unary_arith(a, UnaryKind::Dec)),
+                            },
+                            RUnary::BitNot => tryv!(self.unary_arith(a, UnaryKind::BitNot)),
+                            RUnary::Not => Value::Bool(!self.to_boolean(&a)),
+                            RUnary::Typeof => {
+                                Value::String(crate::names::typeof_result(a.type_of()))
+                            }
+                            RUnary::ToStr => Value::String(tryv!(self.to_js_string(&a))),
+                            RUnary::ToKey => match tryv!(self.to_property_key(&a)) {
+                                PropertyKey::Str(s) => Value::String(s),
+                                PropertyKey::Sym(s) => Value::Symbol(s),
+                            },
+                        };
+                        wr!(*dst, r);
+                    }
+                    // Compare/branch operands are borrowed from the register
+                    // file, not cloned out of it (`rd!` is an `Rc` round-trip
+                    // per operand per iteration on string/object values).
+                    // `frame` is a local distinct from `self`, and nested user
+                    // code (a `valueOf` inside `cmp_values`) runs in its own
+                    // frames — it can reach this frame's CELLS, never its
+                    // locals — so the borrows are sound.
+                    ROp::Cmp { cmp, dst, a, b } => {
+                        let r = tryv!(self.cmp_values(
+                            *cmp,
+                            &regs[*a as usize & RM],
+                            &regs[*b as usize & RM]
+                        ));
+                        wr!(*dst, Value::Bool(r));
+                    }
+                    // ---- control flow ----
+                    ROp::LoopKernel { kernel, base } => {
+                        // Kernels stay OFF under an op budget (per-op accounting
+                        // is observable) — fall through to the fallback twin,
+                        // exactly the stack tier's policy.
+                        if self.op_budget.is_none() {
+                            let step = self.run_kernel_op_reg(&mut frame, *kernel, *base);
+                            regs = win!();
+                            match tryv!(step) {
+                                KStep::Declined => {}
+                                KStep::Resume(sip) => {
+                                    let at = reg
+                                        .kernel_resume
+                                        .binary_search_by_key(&sip, |e| e.0)
+                                        .expect("kernel exits resume only at mapped labels");
+                                    pc = reg.kernel_resume[at].1 as usize;
+                                }
+                            }
+                        }
+                    }
+                    ROp::Jmp { target } => jump!(*target),
+                    ROp::BrTrue { src, target } => {
+                        if self.to_boolean(&regs[*src as usize & RM]) {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::BrFalse { src, target } => {
+                        if !self.to_boolean(&regs[*src as usize & RM]) {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::BrFalsyKeep { src, target } => {
+                        if !self.to_boolean(&regs[*src as usize & RM]) {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::BrTruthyKeep { src, target } => {
+                        if self.to_boolean(&regs[*src as usize & RM]) {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::BrNotNullishKeep { src, target } => {
+                        if !regs[*src as usize & RM].is_nullish() {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::BrNullishUndef { reg, target } => {
+                        if regs[*reg as usize & RM].is_nullish() {
+                            // An optional chain short-circuits to `undefined` even
+                            // when the base was `null`.
+                            regs[*reg as usize & RM] = Value::Undefined;
+                            jump!(*target);
+                        }
+                    }
+                    ROp::CmpBr {
+                        cmp,
+                        a,
+                        b,
+                        if_true,
+                        target,
+                    } => {
+                        let r = tryv!(self.cmp_values(
+                            *cmp,
+                            &regs[*a as usize & RM],
+                            &regs[*b as usize & RM]
+                        ));
+                        if r == *if_true {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::CmpBrK {
+                        cmp,
+                        a,
+                        konst,
+                        if_true,
+                        target,
+                    } => {
+                        // Strict (in)equality against a string or Number
+                        // constant is decided against the const table directly
+                        // — no `Value` materialized (an `Rc` bump + release per
+                        // compare for a string constant, e.g. `k === "id"` on
+                        // every for-in step).
+                        let r = match (*cmp, &regs[*a as usize & RM], &consts[*konst as usize]) {
+                            (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
+                            (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
+                            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
+                            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
+                            (CmpOp::StrictEq, Value::String(_), Const::Number(_))
+                            | (CmpOp::StrictEq, Value::Number(_), Const::String(_)) => false,
+                            (CmpOp::StrictNe, Value::String(_), Const::Number(_))
+                            | (CmpOp::StrictNe, Value::Number(_), Const::String(_)) => true,
+                            _ => {
+                                let b = const_of(consts, *konst);
+                                tryv!(self.cmp_values(*cmp, &regs[*a as usize & RM], &b))
+                            }
+                        };
+                        if r == *if_true {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::TypeofBr {
+                        src,
+                        tag,
+                        br_on_eq,
+                        target,
+                    } => {
+                        // Total: `typeof` never throws, and the tag is one of
+                        // the eight statics `Value::type_of` returns, so this
+                        // is content equality of the unmaterialized compare.
+                        if (regs[*src as usize & RM].type_of() == *tag) == *br_on_eq {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::CmpBrCellK {
+                        cmp,
+                        cell,
+                        konst,
+                        if_true,
+                        target,
+                    } => {
+                        let a = frame.cells[*cell as usize].borrow().clone();
+                        if matches!(a, Value::Uninitialized) {
+                            tdz_throw!();
+                        }
+                        let b = Self::const_of(consts, *konst);
+                        if tryv!(self.cmp_values(*cmp, &a, &b)) == *if_true {
+                            jump!(*target);
+                        }
+                    }
+                    // ---- property access ----
+                    ROp::GetProp { dst, obj, name, ic } => {
+                        // Receiver and name by REFERENCE: a live register is
+                        // read in place and the name straight off the const
+                        // table — no `Rc` bump/release pair for either per
+                        // access. A dying temp still moves out (its release
+                        // is the op's).
+                        let taken;
+                        let obj_ref: &Value = rref!(*obj, taken);
+                        let site = reg.ic.get(*ic as usize);
+                        let v = match site.and_then(|ic| ic_own_hit(obj_ref, ic)) {
+                            Some(v) => v,
+                            None => match &consts[*name as usize] {
+                                Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
+                                _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
+                            },
+                        };
+                        wr!(*dst, v);
+                    }
+                    ROp::SetProp {
+                        dst,
+                        obj,
+                        name,
+                        src,
+                        ic,
+                    } => {
+                        let value = rd!(*src);
+                        let taken;
+                        let obj_ref: &Value = rref!(*obj, taken);
+                        let site = reg.ic.get(*ic as usize);
+                        let v = if site.is_some_and(|ic| ic_own_store(obj_ref, ic, &value)) {
+                            value
+                        } else {
+                            let strict = proto.is_strict;
+                            match &consts[*name as usize] {
+                                Const::String(n) => {
+                                    tryv!(self.ic_set_prop(obj_ref, n, value, strict, site))
+                                }
+                                _ => tryv!(self.ic_set_prop(
+                                    obj_ref,
+                                    &JsString::new(""),
+                                    value,
+                                    strict,
+                                    site
+                                )),
+                            }
+                        };
+                        wr!(*dst, v);
+                    }
+                    ROp::GetElem { dst, obj, key } => {
+                        let (taken_o, taken_k);
+                        let (obj_ref, key_ref) = rref2!(*obj, *key, taken_o, taken_k);
+                        let v = tryv!(self.elem_get(obj_ref, key_ref));
+                        wr!(*dst, v);
+                    }
+                    ROp::SetElem { dst, obj, key, src } => {
+                        let value = rd!(*src);
+                        let (taken_o, taken_k);
+                        let (obj_ref, key_ref) = rref2!(*obj, *key, taken_o, taken_k);
+                        let v = tryv!(self.elem_set(obj_ref, key_ref, value, proto.is_strict));
+                        wr!(*dst, v);
+                    }
+                    // ---- calls ----
+                    ROp::Call {
+                        dst,
+                        func,
+                        this,
+                        at,
+                        argc,
+                        has_this,
+                    } => {
+                        let func_v = rd!(*func);
+                        let this_v = if *has_this {
+                            rd!(*this)
+                        } else {
+                            Value::Undefined
+                        };
+                        let r = if let Some(bf) = peek_plain_bytecode(&func_v) {
+                            // Stay in this loop only when the callee would run
+                            // the same copy of it (the budget and interrupt are
+                            // fixed for a run, so this is nearly always true).
+                            let same_loop =
+                                (self.op_budget.is_some() || self.interrupt.is_some()) == COUNTING;
+                            match self.call_direct_reg(
+                                &mut frame, *at, *argc, bf, func_v, this_v, same_loop,
+                            ) {
+                                DirectCall::Done(r) => {
+                                    regs = win!();
+                                    r
+                                }
+                                DirectCall::Enter(callee) => {
+                                    frame.ip = pc;
+                                    let caller = std::mem::replace(&mut frame, callee);
+                                    self.gc_parked.push(caller);
+                                    self.gc_running_frames += 1;
+                                    depth += 1;
+                                    if self.gc_due.get() && self.gc_block == 0 {
+                                        self.gc_safepoint(&frame);
+                                    }
+                                    continue 'frame;
+                                }
+                            }
+                        } else {
+                            // Arguments MOVE out of their (dead) canonical slots
+                            // into the pooled buffer — same ownership shape as the
+                            // stack path's drain.
+                            let mut args = self.take_value_vec();
+                            for i in *at..*at + *argc {
+                                args.push(std::mem::replace(
+                                    &mut regs[i as usize & RM],
+                                    Value::Undefined,
+                                ));
+                            }
+                            self.call_valuevec(func_v, this_v, args)
+                        };
+                        wr!(*dst, tryv!(r));
+                    }
+                    ROp::New {
+                        dst,
+                        ctor,
+                        at,
+                        argc,
+                    } => {
+                        let ctor_v = rd!(*ctor);
+                        // A ZERO-arg window's `at` may sit one past the register
+                        // file (nothing was ever materialized there, so the
+                        // emitter never grew it): slicing would panic on the
+                        // out-of-range START even though the range is empty.
+                        let args = if *argc == 0 {
+                            &[]
+                        } else {
+                            &regs[*at as usize..(*at + *argc) as usize]
+                        };
+                        let v = tryv!(self.construct(&ctor_v, args, &ctor_v));
+                        wr!(*dst, v);
+                    }
+                    ROp::Ret { src } => {
+                        // `rd!` honors the translator's consume marker: `return x`
+                        // of a LOCAL clones (an enclosing `finally` can still read
+                        // `x`), while a dying temp moves out. The unconditional
+                        // replace this fixes cleared locals a `finally` observed.
+                        let v = rd!(*src);
+                        // Route through any enclosing `finally` blocks (mirror of
+                        // `Op::Return`); the no-handler fast path returns directly.
+                        if frame.handlers.is_empty() {
+                            ret!(v);
+                        }
+                        complete!(Completion::Return(v));
+                    }
+                    ROp::RetCompletion => {
+                        let v = frame.completion.clone();
+                        if frame.handlers.is_empty() {
+                            ret!(v);
+                        }
+                        complete!(Completion::Return(v));
+                    }
+                    ROp::Throw { src } => {
+                        // Same consume-marker discipline as `Ret`: `throw y` of a
+                        // local must leave `y` readable in the `catch`/`finally`.
+                        let v = rd!(*src);
+                        complete!(Completion::Throw(v));
+                    }
+                    // ---- exceptions / completions ----
+                    ROp::PushTryHandler {
+                        catch,
+                        finally,
+                        depth,
+                    } => {
+                        frame.handlers.push(TryHandler {
+                            catch_ip: if *catch == u32::MAX {
+                                None
+                            } else {
+                                Some(*catch)
+                            },
+                            finally_ip: if *finally == u32::MAX {
+                                None
+                            } else {
+                                Some(*finally)
+                            },
+                            // Register mode: the CANONICAL operand depth (the
+                            // register file holds `num_locals + depth` live slots).
+                            stack_depth: *depth as usize,
+                            with_depth: frame.with_scope.len(),
+                            priv_env: frame.priv_env.clone(),
+                            delegation: false,
+                            delegation_return_ip: None,
+                            finally_parks_depth: frame.finally_parks.len(),
+                        });
+                    }
+                    ROp::PopTryHandler => {
+                        frame.handlers.pop();
+                    }
+                    ROp::CompletionJump { target, boundary } => {
+                        complete!(Completion::Jump {
+                            target: *target,
+                            boundary: *boundary,
+                        });
+                    }
+                    ROp::EnterFinally => {
+                        let parked = frame.pending_completion.take();
+                        frame.finally_parks.push(parked);
+                    }
+                    ROp::EndFinally => {
+                        // Resume this REGION's parked non-local completion; the
+                        // normal path (nothing parked) falls through.
+                        if let Some(c) = frame.finally_parks.pop().flatten() {
+                            complete!(c);
+                        }
+                    }
+                    ROp::Closure { dst, idx } => {
+                        let f = tryv!(self.closure_from_const(&frame, *idx));
+                        regs = win!();
+                        wr!(*dst, f);
+                    }
+                    // The for-in trio and the object-literal template are glue-
+                    // code HOT ops (every `for (k in rec)` iteration, every
+                    // `{...}` literal in a helper): their bodies are one helper
+                    // call each, so they add nothing to this frame's locals, and
+                    // routing them through `rstep_cold` cost a second dispatch
+                    // plus the cold function's prologue per op — ~5% of an
+                    // object-glue workload's instructions.
+                    ROp::ForInEnumerate { dst, src } => {
+                        let v = rd!(*src);
+                        let idx = tryv!(self.for_in_enumerate(&mut frame, &v));
+                        regs = win!();
+                        wr!(*dst, idx);
+                    }
+                    ROp::ForInNext { dst } => {
+                        let (k, more) = self.for_in_next(&mut frame);
+                        regs = win!();
+                        wr!(*dst, k);
+                        wr!(*dst + 1, more);
+                    }
+                    ROp::ForInPop => {
+                        if let Some((keys, ..)) = frame.enumerators.pop() {
+                            self.park_forin_vec(keys);
+                        }
+                        self.forin_hint.set(None);
+                    }
+                    ROp::NewObjectTpl { dst, at, n, tpl } => {
+                        let obj = self.new_object_from_tpl_at(&mut frame, *at, *n, *tpl);
+                        regs = win!();
+                        wr!(*dst, Value::Object(obj));
+                    }
+                    // Everything rarer runs through the cold arm, keeping this
+                    // loop's native stack frame small (same split — and same
+                    // reason — as `step`/`step_cold`).
+                    cold => {
+                        tryv!(self.rstep_cold(&mut frame, reg, proto, cold));
+                        regs = win!();
+                    }
                 }
             }
         }
@@ -7011,11 +7080,12 @@ impl Vm {
         bf: Rc<BytecodeFunction>,
         func_v: Value,
         this: Value,
-    ) -> Result<Value, Value> {
+        in_loop: bool,
+    ) -> DirectCall {
         self.call_depth += 1;
         if self.call_depth > self.max_call_depth {
             self.call_depth -= 1;
-            return Err(self.throw_range("Maximum call stack size exceeded"));
+            return DirectCall::Done(Err(self.throw_range("Maximum call stack size exceeded")));
         }
         // Function kernel: run frameless straight off the caller's registers
         // (the arguments sit contiguously at `at..at+argc`). A ZERO-arg
@@ -7030,7 +7100,7 @@ impl Vm {
             };
             if let Some(r) = self.run_fn_kernel(&bf, args) {
                 self.call_depth -= 1;
-                return r;
+                return DirectCall::Done(r);
             }
         }
         let mut callee = self.take_frame(bf.proto.get().reg.is_some());
@@ -7099,6 +7169,11 @@ impl Vm {
         // `func_v` is deliberately not kept: the callee frame holds the
         // closure's code and environment itself, and the function OBJECT is
         // only needed again through `arguments.callee` (stored above).
+        if in_loop && callee.func.proto.reg.is_some() {
+            // The register loop runs it as its next frame and undoes the
+            // depth and trace entry when it leaves.
+            return DirectCall::Enter(callee);
+        }
         let r = match self.run_callee_parked(caller, callee) {
             Flow::Return(v) => {
                 self.trace_exit(token, false);
@@ -7111,7 +7186,7 @@ impl Vm {
             Flow::Suspend(_) => Err(self.throw_type("internal: sync function suspended")),
         };
         self.call_depth -= 1;
-        r
+        DirectCall::Done(r)
     }
 
     /// `const_name` against a proto (the register tier has no `&Frame`
