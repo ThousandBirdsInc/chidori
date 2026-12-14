@@ -110,6 +110,16 @@ pub struct RegProto {
     /// the canonical operand slots. `Frame.locals` is resized to this on
     /// register-mode entry.
     pub num_regs: u16,
+    /// Set when the function's arguments are read only by a leading run of
+    /// [`ROp::Arg`] ops, one per parameter in order: the destination
+    /// register of each. A direct call then moves the arguments straight
+    /// into those registers and enters after the run, instead of filling
+    /// the frame's argument buffer and copying each one out. `None` when
+    /// anything else can observe the arguments (`arguments`, a rest
+    /// parameter, a later or out-of-order read) or the run is a jump target.
+    /// The skipped ops carry budget units, so a call under an op budget
+    /// takes the ordinary entry and charges them as usual.
+    pub direct_args: Option<Box<[u16]>>,
     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
     /// indexed by the op's `ic` payload. Same key-verified discipline as
     /// [`crate::bytecode::FuncProto::ic`].
@@ -1385,10 +1395,12 @@ pub fn regify(
         .iter()
         .map(|&sip| (sip, rpc_at[sip as usize]))
         .collect();
+    let direct_args = direct_args(&mut e.code, &kernel_resume);
     Some(RegProto {
         code: e.code,
         costs: e.costs.into_boxed_slice(),
         num_regs: num_regs as u16,
+        direct_args,
         ic,
         pos: rpos.into_boxed_slice(),
         kernel_resume: kernel_resume.into_boxed_slice(),
@@ -1396,6 +1408,40 @@ pub fn regify(
 }
 
 /// Mutable access to an op's branch target for the final remap.
+/// See [`RegProto::direct_args`].
+fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u16]>> {
+    let mut dsts = Vec::new();
+    for (i, op) in code.iter().enumerate() {
+        match op {
+            ROp::Arg { dst, idx } if *idx as usize == i => dsts.push(*dst),
+            _ => break,
+        }
+    }
+    let k = dsts.len();
+    for op in &code[k..] {
+        match op {
+            ROp::Arg { .. }
+            | ROp::RestArgs { .. }
+            | ROp::Arguments { .. }
+            | ROp::ArgsLength { .. } => return None,
+            _ => {}
+        }
+    }
+    // Nothing may re-enter the run: its ops would read an empty buffer.
+    let mut min_target = u32::MAX;
+    for op in code.iter_mut() {
+        if let ROp::PushTryHandler { catch, finally, .. } = op {
+            min_target = min_target.min(*catch).min(*finally);
+        } else if let Some(t) = rop_target_mut(op) {
+            min_target = min_target.min(*t);
+        }
+    }
+    for (_, rpc) in kernel_resume {
+        min_target = min_target.min(*rpc);
+    }
+    (min_target as usize >= k).then(|| dsts.into_boxed_slice())
+}
+
 fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
     match op {
         ROp::Jmp { target }

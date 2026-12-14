@@ -3973,7 +3973,9 @@ impl Vm {
             // under a budget. The debug-assert documents the resumed-frame
             // invariant.
             debug_assert!(
-                frame.ip == 0 && frame.pending_throw.is_none() && frame.pending_return.is_none()
+                frame.ip <= reg.direct_args.as_ref().map_or(0, |d| d.len())
+                    && frame.pending_throw.is_none()
+                    && frame.pending_return.is_none()
             );
             self.run_reg_frame(frame, &proto, reg)
         } else {
@@ -5768,7 +5770,9 @@ impl Vm {
         // `frame.func.proto.consts` was three dependent loads plus a call.
         let consts = &proto.consts[..];
         let num_locals = proto.num_locals as usize;
-        let mut pc: usize = 0;
+        // A direct call that bound the parameters itself enters past the
+        // argument loads (`RegProto::direct_args`); every other entry is 0.
+        let mut pc: usize = frame.ip;
         // Branch to `target`; a backward branch (a loop back-edge) is a
         // safepoint. Everything live is in the frame at a branch op.
         macro_rules! jump {
@@ -6973,14 +6977,46 @@ impl Vm {
             }
         }
         let mut callee = self.take_frame(bf.proto.get().reg.is_some());
-        for i in at..at + argc {
-            callee.args.push(std::mem::replace(
-                &mut caller.locals[i as usize],
-                Value::Undefined,
-            ));
-        }
         let uses_arguments = bf.proto.uses_arguments;
         self.init_frame(&mut callee, bf, this, Value::Undefined);
+        let direct = {
+            let Frame { func, locals, .. } = &mut *callee;
+            match func
+                .proto
+                .get()
+                .reg
+                .as_ref()
+                .and_then(|r| r.direct_args.as_deref())
+            {
+                // The arguments move straight into the parameter registers
+                // (see `RegProto::direct_args`); a missing one stays
+                // `undefined`, a surplus one is released below.
+                Some(dsts) if !uses_arguments && self.op_budget.is_none() => {
+                    for (i, dst) in (at..at + argc).zip(dsts) {
+                        let v = std::mem::replace(&mut caller.locals[i as usize], Value::Undefined);
+                        Value::put(&mut locals[*dst as usize], v);
+                    }
+                    Some(dsts.len())
+                }
+                _ => None,
+            }
+        };
+        match direct {
+            Some(bound) => {
+                callee.ip = bound;
+                for i in (at + argc).min(at + bound as u16)..at + argc {
+                    Value::put(&mut caller.locals[i as usize], Value::Undefined);
+                }
+            }
+            None => {
+                for i in at..at + argc {
+                    callee.args.push(std::mem::replace(
+                        &mut caller.locals[i as usize],
+                        Value::Undefined,
+                    ));
+                }
+            }
+        }
         if uses_arguments {
             if let Value::Object(o) = func_v {
                 callee.func_obj = Some(o);
