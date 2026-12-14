@@ -3951,6 +3951,7 @@ impl Vm {
     /// every object handle it (and everything above it on the Rust stack,
     /// short of an enclosing block) holds is visible to the collector:
     /// parked frames, `gc_temp_roots`, or VM state.
+    #[inline(always)]
     pub(crate) fn run_frame_gc(&mut self, frame: Box<Frame>) -> Flow {
         self.gc_running_frames += 1;
         if self.gc_due.get() && self.gc_block == 0 {
@@ -3961,6 +3962,7 @@ impl Vm {
         flow
     }
 
+    #[inline(always)]
     fn run_frame_tiered(&mut self, frame: Box<Frame>) -> Flow {
         let proto = frame.func.proto.clone();
         let flow = if let Some(reg) = &proto.reg {
