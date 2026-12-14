@@ -1,0 +1,259 @@
+From 25cae3716648cb620eae67de87b349fd7a31cb7b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 23:02:45 +0000
+Subject: [PATCH] engine: register frames suspend at await
+
+An async function with real awaits now gets a register program. Agent
+code is async from top to bottom, so until now the register tier never
+ran where durable runs spend their time: any function containing an
+await stayed on the stack interpreter.
+
+ROp::Await { dst, src } suspends the frame whole (Flow::Suspend) with
+ip at the next register op and the register file trimmed to its exact
+size, so an image of a suspended frame does not depend on the frame
+pool. On resume the awaited result, delivered on the otherwise unused
+operand stack, is written to dst; a rejection is raised at the await
+through the frame's handlers. The op charges the same budget unit as
+Op::Await. Generators (async ones included) still decline.
+
+Gated by seven await shapes in the register differential corpus
+(argument-position awaits, catch/finally across a suspension,
+interleaved activations, thenables, closures, this/arguments), a
+structural pin, and the tier-identity journal tests.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs  | 67 +++++++++++++++++++++++++++++++---
+ crates/chidori-js/src/reg.rs   | 18 ++++++++-
+ crates/chidori-js/tests/reg.rs | 54 ++++++++++++++++++++++++---
+ 3 files changed, 127 insertions(+), 12 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 1a3b0e0..e49916d 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3975,9 +3975,13 @@ impl Vm {
+             // under a budget. The debug-assert documents the resumed-frame
+             // invariant.
+             debug_assert!(
+-                frame.ip <= reg.direct_args.as_ref().map_or(0, |d| d.len())
+-                    && frame.pending_throw.is_none()
+-                    && frame.pending_return.is_none()
++                frame.pending_return.is_none()
++                    && (frame.ip <= reg.direct_args.as_ref().map_or(0, |d| d.len())
++                        && frame.pending_throw.is_none()
++                        || matches!(
++                            reg.code.get(frame.ip.wrapping_sub(1)),
++                            Some(crate::reg::ROp::Await { .. })
++                        ))
+             );
+             self.run_reg_frame(frame, &proto, reg)
+         } else {
+@@ -5755,6 +5759,48 @@ impl Vm {
+                     .expect("register window")
+             };
+         }
++        // A direct call that bound the parameters itself enters past the
++        // argument loads (`RegProto::direct_args`); a frame resumed after an
++        // `await` enters at the op after its `ROp::Await`; every other entry
++        // is 0.
++        let mut pc: usize = frame.ip;
++        // Resuming a suspended frame (mirror of the stack loop's prologue):
++        // the awaited result arrives on the otherwise unused operand stack
++        // (`resume_frame`) and belongs in the await's destination register;
++        // a rejection arrives as `pending_throw` and is raised at the await.
++        // Only `await` suspends a register frame, so `pending_return` (a
++        // generator's `.return()`) never reaches one.
++        debug_assert!(frame.pending_return.is_none());
++        if let Some(e) = frame.pending_throw.take() {
++            let at = reg.pos.get(pc.saturating_sub(1)).copied();
++            match self.reg_do_completion(
++                &mut frame,
++                proto.num_locals as usize,
++                Completion::Throw(e),
++                at,
++            ) {
++                Ok(RegCtl::Jump(t)) => pc = t,
++                Ok(RegCtl::Return(v)) => {
++                    if let Some(p) = &self.module_capture_proto {
++                        if Rc::ptr_eq(proto, p) {
++                            self.module_capture = Some(frame.cells.clone());
++                        }
++                    }
++                    done!(Flow::Return(v));
++                }
++                Err(e) => {
++                    self.throw_pos = frame.unwind_pos.take().or(at);
++                    done!(Flow::Throw(e))
++                }
++            }
++        } else if let Some(v) = frame.stack.pop() {
++            match reg.code.get(pc.wrapping_sub(1)) {
++                Some(ROp::Await { dst, .. }) => {
++                    Value::put(&mut frame.locals[*dst as usize & RM], v);
++                }
++                _ => unreachable!("a register frame is resumed only at an await"),
++            }
++        }
+         let mut regs = win!();
+         // Budget + cooperative cancellation mirror the stack loop's
+         // `counting` protocol (one predicted branch when neither is
+@@ -5772,9 +5818,6 @@ impl Vm {
+         // `frame.func.proto.consts` was three dependent loads plus a call.
+         let consts = &proto.consts[..];
+         let num_locals = proto.num_locals as usize;
+-        // A direct call that bound the parameters itself enters past the
+-        // argument loads (`RegProto::direct_args`); every other entry is 0.
+-        let mut pc: usize = frame.ip;
+         // Branch to `target`; a backward branch (a loop back-edge) is a
+         // safepoint. Everything live is in the frame at a branch op.
+         macro_rules! jump {
+@@ -5955,6 +5998,18 @@ impl Vm {
+                 // head via the cost table; the op itself runs nothing.
+                 ROp::Charge => {}
+                 ROp::Mov { dst, src } => wr!(*dst, rd!(*src)),
++                ROp::Await { src, .. } => {
++                    let v = rd!(*src);
++                    // The frame leaves whole, at its exact size (the pooled
++                    // window's unused tail is not part of a suspended frame,
++                    // so an image of it does not depend on the pool).
++                    frame.ip = pc;
++                    frame.locals.truncate(reg.num_regs as usize);
++                    return Flow::Suspend(Suspension {
++                        frame,
++                        kind: SuspendKind::Await(v),
++                    });
++                }
+                 ROp::Const { dst, idx } => wr!(*dst, const_of(consts, *idx)),
+                 ROp::Undef { dst } => wr!(*dst, Value::Undefined),
+                 ROp::Null { dst } => wr!(*dst, Value::Null),
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 9a0087e..75364a4 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -401,6 +401,16 @@ pub enum ROp {
+         dst: u16,
+         src: u16,
+     },
++    /// Mirror of `Op::Await`: suspend the frame on the value in `src`. The
++    /// frame leaves the register loop whole (`Flow::Suspend`) with `ip` at
++    /// the op after this one; when it is resumed the awaited result is
++    /// written to `dst` and execution continues there. A rejection is
++    /// delivered as a throw at this op. Registers are the frame's `locals`,
++    /// so everything live across the suspension is already in the frame.
++    Await {
++        dst: u16,
++        src: u16,
++    },
+     Cmp {
+         cmp: CmpOp,
+         dst: u16,
+@@ -764,7 +774,7 @@ fn effect(op: &Op) -> Option<(u32, u32)> {
+         ReturnUndefined | ThrowConstAssign => (0, 0),
+         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr => (2, 1),
+         Neg | Pos | ToNumeric | Inc | Dec | BitNot | Not | TypeofExpr | ToPropertyKey
+-        | ToStringOp => (1, 1),
++        | ToStringOp | Await => (1, 1),
+         Eq | Ne | StrictEq | StrictNe | Lt | Le | Gt | Ge | InstanceOf => (2, 1),
+         Jump(_) => (0, 0),
+         JumpIfTrue(_) | JumpIfFalse(_) => (1, 0),
+@@ -2497,6 +2507,12 @@ impl Emitter<'_> {
+             TypeofExpr => self.unary(RUnary::Typeof),
+             ToPropertyKey => self.unary(RUnary::ToKey),
+             ToStringOp => self.unary(RUnary::ToStr),
++            Await => {
++                let src = self.pop_reg_take();
++                let dst = self.dst();
++                self.push_def(ROp::Await { dst, src });
++                self.push_temp();
++            }
+ 
+             // ---- comparison ----
+             Eq => self.cmp(CmpOp::Eq),
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index f10dcba..4065f59 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -37,6 +37,26 @@ fn run(src: &str, regs: bool) -> (bool, Vec<String>, String) {
+ }
+ 
+ const CORPUS: &[&str] = &[
++    // ---- `await` suspends and resumes a REGISTER frame (ROp::Await) ----
++    // Result lands in the await's destination; live temps and locals
++    // survive the suspension in the frame's registers.
++    "async function f(a) { const x = await a; const y = (await (x + 1)) * 2; return x + y; } f(20).then(function (v) { console.log(v); });",
++    // Await in argument and operand position: values evaluated BEFORE the
++    // await must still be there after it, in order.
++    "function g(a, b, c) { return a + '|' + b + '|' + c; } async function f() { let i = 0; return g(i++, await Promise.resolve(i++), i++) + [i, await 7, i + 1].join(','); } f().then(function (v) { console.log(v); });",
++    // A rejection is thrown AT the await: catch and finally in the same
++    // frame, then a rejection that escapes the function.
++    "async function f() { let log = ''; try { log += await Promise.resolve('a'); await Promise.reject(new TypeError('boom')); log += 'never'; } catch (e) { log += e.name + ':' + e.message; } finally { log += '|fin'; } return log; } f().then(function (v) { console.log(v); }); async function g() { try { await Promise.reject(1); } finally { console.log('g-fin'); } } g().catch(function (e) { console.log('escaped', e); });",
++    // Awaits in loops, interleaved between two activations of one function.
++    "async function f(tag, n) { let s = 0; for (let i = 0; i < n; i++) { s += await i; if (i % 2) { console.log(tag, i, s); } } return s; } f('a', 5).then(function (v) { console.log('a', v); }); f('b', 4).then(function (v) { console.log('b', v); });",
++    // Nested async calls, a thenable, and a non-promise operand.
++    "async function inner(x) { await null; return x * 2; } async function outer() { const a = await inner(1); const b = await { then: function (r) { r(a + 1); } }; const c = await inner(await inner(b)); return [a, b, c]; } outer().then(function (v) { console.log(v.join(',')); });",
++    // Closures captured before an await observe writes made after it; a
++    // return inside try runs finally across a suspension.
++    "async function f() { let n = 1; const get = function () { return n; }; await 0; n = 5; try { return get() + (await 10); } finally { console.log('fin', n); } } f().then(function (v) { console.log(v); });",
++    // `this`, arguments and default parameters across a suspension.
++    "const o = { k: 3, m: async function (a, b = a * 2) { await 0; return this.k + a + b + arguments.length; } }; o.m(1).then(function (v) { console.log(v); }); (async () => { await 0; console.log(typeof this); })();",
++
+     // typeof-dispatch over a DYING TEMP (call result), fused to TypeofBr: the
+     // transplanted operand must not keep the take bit. Covers all eight
+     // typeof names, the negated edge, and an operand that outlives the test.
+@@ -668,8 +688,8 @@ fn structural_translation_pins() {
+         assert!(ok, "{name}: `{needle}` not found:
+ {src}");
+     }
+-    // Must NOT translate: with, direct eval, generators, suspending async
+-    // bodies, `using` declarations, and super class wiring.
++    // Must NOT translate: with, direct eval, generators (async ones too),
++    // `using` declarations, and super class wiring.
+     for (name, needle, src) in [
+         (
+             "with",
+@@ -683,9 +703,9 @@ fn structural_translation_pins() {
+         ),
+         ("generator", "g", "function* g() { yield 1; } [...g()];"),
+         (
+-            "await",
+-            "aw",
+-            "async function aw() { return await 1; } aw();",
++            "async generator",
++            "ag",
++            "async function* ag() { yield await 1; } ag().next();",
+         ),
+         (
+             "extends",
+@@ -910,3 +930,27 @@ fn direct_argument_passing_matches_the_stack_tier() {
+     assert_eq!(of("rest"), Some(None));
+     assert_eq!(of("usesArguments"), Some(None));
+ }
++
++/// An async function with real awaits carries a register program, one
++/// `ROp::Await` per `await`: agent code is async from top to bottom, so
++/// without this the register tier never runs where durable runs spend their
++/// time.
++#[test]
++fn awaits_translate_to_register_suspensions() {
++    let proto = compile_script_regs(
++        "async function f(a) { const x = await a; return x + (await 1); }",
++        true,
++    )
++    .expect("compiles");
++    let mut awaits = 0;
++    walk_protos(&proto, &mut |p| {
++        if let Some(reg) = &p.reg {
++            awaits += reg
++                .code
++                .iter()
++                .filter(|op| matches!(op, chidori_js::reg::ROp::Await { .. }))
++                .count();
++        }
++    });
++    assert_eq!(awaits, 2, "each await is one register suspension point");
++}
+-- 
+2.43.0
+
