@@ -10,6 +10,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0001 | Console-UI benchmark and `bench.sh` | Baseline: load 38 ms, full run 6451 ms (Bun 240 ms; Bun with its JIT off 930 ms) |
 | 0002 | Cycle collector hashes addresses with one multiply instead of SipHash | Not isolated in wall time; removes 12–20% of instructions on allocation-heavy loops (callgrind) |
 | 0003 | Every object shaped; shared closure layouts; polymorphic caches for prototype chains, getters, absent keys, non-plain receivers and property adds | Full run 6356 → about 6100–6240 ms (−3%); closure loop 2880 → 1906 ms; linked-node build 941 → 661 ms; constructor + method 796 → 547 ms; `Object.assign` / `Object.keys` about 7% slower |
+| 0004 | Tracing garbage collector replaces reference counting: copyable object handles, mark-sweep at function entry, loop back-edges and between microtasks; safe Rust throughout | Full run about 6100–6240 → 5767 ms (−6%); peak memory 310 → 260 MB; 13 collections during the run |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
@@ -24,15 +25,26 @@ the Test262 gate (no regressions) and renders the same output as Bun.
 | Rule 2: cache own, prototype-chain, getter, missing-key, string-method and property-adding accesses | Done (0003) |
 | Rule 2: native path for `String.prototype.replace` with a RegExp | Not done; it is about 1% of this run |
 | Rule 3 step 1: measure value sizes | Done: `Value` 32 bytes, property slot 72, object header 144, frame 488 |
-| Rule 3 step 2: stop avoidable reference counting | Not done |
-| Rule 3 step 3: traced heap (safe Rust, index handles) | Not done |
+| Rule 3 step 2: stop avoidable reference counting | Done for objects (0004): handles are copied, not counted. Strings, shapes and compiled code are still counted |
+| Rule 3 step 3: traced heap (safe Rust) | Done (0004). Handles are references to recycled heap slots rather than indexes, so no VM is needed to read one |
 | Rule 3 step 4: one-word values | Not done |
 
-The goal is not met: the full run is 6.2 s against Bun's 0.21 s and 0.88 s
-for Bun with its JIT off. After 0003 the profile is flat — no single
+The goal is not met: the full run is 5.8 s against Bun's 0.21–0.39 s and
+0.88–0.97 s for Bun with its JIT off. The profile is flat — no single
 function is above 5% of instructions apart from the interpreter loop — so
-the remaining factor of seven is the cost of each operation, which is what
-rule 3 steps 2–4 address. Garbage that forms cycles (every `function`
-expression and its `prototype`, every DOM-style parent/child pair) is only
-reclaimed at quiescence, so a long synchronous run grows to 310 MB here
-against Bun's 98 MB; the traced heap is the fix for that as well.
+the remaining factor is the cost of each operation, which rule 3 step 4
+addresses.
+
+## What 0004 costs
+
+- Object slots are recycled but never returned to the operating system. A
+  thread keeps the slots for the most objects it ever had live at once, and
+  a thread that exits strands them. Embedders should run VMs on long-lived
+  threads; `chidori_js::threads::spawn` provides them, and the chidori host
+  uses it for actor, agent and branch threads.
+- The collector does not run while a native function is on the stack, so
+  garbage made under a native call (for example inside an
+  `Array.prototype.forEach` callback) waits until that call returns.
+- Objects handed to the embedder stay alive until
+  `Vm::release_host_roots()`; an embedder that keeps one VM for a long time
+  should call it when it holds no engine values.
