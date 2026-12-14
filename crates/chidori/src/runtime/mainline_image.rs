@@ -5,7 +5,7 @@
 //! with the Rust stack: there is no suspended VM at a pause, so there is
 //! nothing to image and every resume is O(history) re-execution.
 //!
-//! Behind `CHIDORI_MAINLINE_IMAGE` (default OFF) the *pause-capable* effects
+//! By default (`CHIDORI_MAINLINE_IMAGE=0` opts out) the *pause-capable* effects
 //! are routed through the engine's async host-promise path instead
 //! (`Vm::effect_suspend`): the effect yields a promise nothing resolves, the
 //! awaiting frame parks, and the driver stops at a quiescent point where a VM
@@ -46,14 +46,17 @@ const ENVELOPE_VERSION: u32 = 1;
 /// converting them is a separate change, not a wider list here.
 pub(crate) const SUSPENDABLE_PAUSE_EFFECTS: &[&str] = &["input"];
 
-/// Whether mainline pause imaging is on (`CHIDORI_MAINLINE_IMAGE`, default
-/// off). This is a scoped redesign of the pause path, so it is opt-in: with the
-/// flag unset the pause unwinds exactly as it always has and no image is
-/// written or read.
+/// Whether mainline pause imaging is on. It is the default: a paused run
+/// keeps an image of its suspended engine beside the journal, and a resume
+/// restores that image instead of re-executing the run's history. The journal
+/// stays the source of truth, so an image that is absent, stale or refused
+/// only costs a slower resume. `CHIDORI_MAINLINE_IMAGE=0` (or `false`/`off`)
+/// restores the classic pause, which unwinds the engine and resumes by
+/// re-execution alone.
 pub(crate) fn enabled() -> bool {
-    matches!(
+    !matches!(
         std::env::var("CHIDORI_MAINLINE_IMAGE").as_deref(),
-        Ok("1") | Ok("true") | Ok("on")
+        Ok("0") | Ok("false") | Ok("off")
     )
 }
 
@@ -239,6 +242,12 @@ mod tests {
             std::env::set_var("CHIDORI_MAINLINE_IMAGE", "1");
             FlagGuard
         }
+
+        /// Imaging is the default, so the classic pause must be asked for.
+        fn off() -> FlagGuard {
+            std::env::set_var("CHIDORI_MAINLINE_IMAGE", "0");
+            FlagGuard
+        }
     }
 
     impl Drop for FlagGuard {
@@ -359,7 +368,11 @@ mod tests {
         // `imaged` runs with the flag on for both legs; `plain` is the
         // re-execution control.
         let run = |flag_on: bool, base: &Path, dir: &Path| -> (RunResult, usize) {
-            let _on = flag_on.then(FlagGuard::on);
+            let _flag = if flag_on {
+                FlagGuard::on()
+            } else {
+                FlagGuard::off()
+            };
             let path = dir.join("agent.ts");
             std::fs::write(&path, two_pauses).unwrap();
             let input = serde_json::json!({});
@@ -547,7 +560,7 @@ mod tests {
     #[test]
     fn flag_off_writes_no_image_and_resumes_by_replay() {
         let _flag = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        std::env::remove_var("CHIDORI_MAINLINE_IMAGE");
+        let _off = FlagGuard::off();
         let dir = scratch("mainline-image-off");
         let base = dir.join("runs");
         let (paused, resumed) = pause_then_resume(&dir, &base, None);

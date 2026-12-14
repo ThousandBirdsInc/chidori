@@ -257,9 +257,9 @@ Measured (debug build, 600-record history, via the HTTP server): resume
 23 ms warm vs 213 ms replay — and the warm number is flat in history size
 where the replay number grows with it.
 
-### 5.2 Landed (flagged): the mainline pause conversion
+### 5.2 Landed (default): the mainline pause conversion
 
-> `crates/chidori/src/runtime/mainline_image.rs`, `CHIDORI_MAINLINE_IMAGE=1`
+> `crates/chidori/src/runtime/mainline_image.rs`; `CHIDORI_MAINLINE_IMAGE=0` opts out
 
 §5.1 keeps the paused VM alive in the process that started the run; §7 gives a
 suspended VM a durable form. Neither reached the mainline agent loop, because
@@ -267,7 +267,7 @@ there a pause was still an **error unwind**: `run_module` dispatched host
 effects synchronously and `PAUSE_MARKER` tore the engine down with the Rust
 stack, so at the moment the run paused there was nothing left to image.
 
-Behind `CHIDORI_MAINLINE_IMAGE` (default **off**) the pause-capable effects go
+By default (`CHIDORI_MAINLINE_IMAGE=0` restores the classic unwinding pause) the pause-capable effects go
 through the engine's async host-promise path instead. `Vm::effect_suspend`
 classifies a host dispatch failure: a pause yields a pending host promise
 (`register_host_op`) rather than a thrown error, the awaiting frame parks, and
@@ -311,11 +311,11 @@ run images — sub-agents and tool files drive their own engines against the sam
 durable context. Imaging forces eager realm construction (§7.1), and a pause is no
 longer observable in JS as a thrown exception, so a `try/catch` around
 `await chidori.input()` no longer sees one and `finally` blocks do not run at
-the pause; that is the point of the conversion, and it is why it is flagged.
+the pause; that is the point of the conversion, and it is why there is an opt-out.
 Effects that fire *after* a pause in the same turn park unresolved without
 reaching the host, so the paused journal matches the unwind's exactly; the
 synchronous captured natives (`node:` crypto/fs) are not gated that way and can
-still run in a post-pause microtask. With the flag off, none of this exists:
+still run in a post-pause microtask. With `CHIDORI_MAINLINE_IMAGE=0`, none of this exists:
 no image is written, no image is read, and the pause path is byte-identical to
 before.
 

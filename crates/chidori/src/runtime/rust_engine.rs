@@ -736,8 +736,7 @@ fn run_module_inner(
     prepare_module(path, source, TypeScriptImportPolicy::Node)?;
     let js = source;
 
-    // Mainline pause imaging (§5.2), off unless `CHIDORI_MAINLINE_IMAGE` says
-    // otherwise. `_claim` keeps it to the outermost module of the run; the
+    // Mainline pause imaging (§5.2), on unless `CHIDORI_MAINLINE_IMAGE=0`. `_claim` keeps it to the outermost module of the run; the
     // context is what the image is written into and read back from, so a host
     // without one (the recorder backend, the isolate worker) keeps the classic
     // unwinding pause.
