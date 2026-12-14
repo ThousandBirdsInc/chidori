@@ -1,0 +1,134 @@
+From afa9c5fa51393aabb4e8226ddf62d489e674557e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 23:32:05 +0000
+Subject: [PATCH] engine: bind call arguments directly under an op budget too
+
+Every production agent run carries an op budget, and a budgeted run was
+measured 34% slower than an unbudgeted one on the console workload
+(7.77 G instructions against 5.79 G): budgeted execution counts each op
+and gives up several fast paths. This restores one of them.
+
+A direct call moved its arguments straight into the callee's parameter
+registers only when no budget was installed, because the skipped
+argument loads carry budget units. The call now charges those units
+exactly, in one step, before binding; if the budget cannot cover them
+it takes the ordinary entry, so the budget still runs out on the same
+op. The every-budget-value sweep in tests/reg.rs gains short, exact and
+surplus-arity direct calls.
+
+Budgeted console run: 7.769 G -> 7.602 G instructions (-2.1%).
+examples/run reads CHIDORI_RUN_OP_BUDGET so the budgeted mode can be
+measured.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/examples/run.rs |  9 +++++++++
+ crates/chidori-js/src/exec.rs     | 31 +++++++++++++++++++++++--------
+ crates/chidori-js/src/reg.rs      |  5 +++--
+ crates/chidori-js/tests/reg.rs    |  8 ++++++++
+ 4 files changed, 43 insertions(+), 10 deletions(-)
+
+diff --git a/crates/chidori-js/examples/run.rs b/crates/chidori-js/examples/run.rs
+index 02926f6..e5fd780 100644
+--- a/crates/chidori-js/examples/run.rs
++++ b/crates/chidori-js/examples/run.rs
+@@ -10,6 +10,15 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ fn main() {
+     let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+     let mut e = Engine::new();
++    // CHIDORI_RUN_OP_BUDGET=<n> installs an op budget, as every production
++    // agent run has (the runtime's default is 5e9): budgeted execution
++    // counts each op and keeps the unboxed kernel tiers off.
++    if let Some(n) = std::env::var("CHIDORI_RUN_OP_BUDGET")
++        .ok()
++        .and_then(|v| v.parse().ok())
++    {
++        e.vm.op_budget = Some(n);
++    }
+     // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
+     let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
+         Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index e49916d..2d66d1f 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7038,17 +7038,32 @@ impl Vm {
+         self.init_frame(&mut callee, bf, this, Value::Undefined);
+         let direct = {
+             let Frame { func, locals, .. } = &mut *callee;
+-            match func
+-                .proto
+-                .get()
+-                .reg
+-                .as_ref()
+-                .and_then(|r| r.direct_args.as_deref())
+-            {
++            let reg = func.proto.get().reg.as_ref();
++            // Under an op budget the skipped argument loads are still paid
++            // for: their exact units are charged here, in one step. If the
++            // budget cannot cover them the call takes the ordinary entry, so
++            // the budget runs out on exactly the op it would have.
++            let budget_ok = match (self.op_budget.as_mut(), reg) {
++                (None, _) => true,
++                (Some(budget), Some(r)) => match r.direct_args.as_deref() {
++                    Some(dsts) if !uses_arguments => {
++                        let units: u64 = r.costs[..dsts.len()].iter().map(|&c| u64::from(c)).sum();
++                        if *budget >= units {
++                            *budget -= units;
++                            true
++                        } else {
++                            false
++                        }
++                    }
++                    _ => false,
++                },
++                (Some(_), None) => false,
++            };
++            match reg.and_then(|r| r.direct_args.as_deref()) {
+                 // The arguments move straight into the parameter registers
+                 // (see `RegProto::direct_args`); a missing one stays
+                 // `undefined`, a surplus one is released below.
+-                Some(dsts) if !uses_arguments && self.op_budget.is_none() => {
++                Some(dsts) if !uses_arguments && budget_ok => {
+                     for (i, dst) in (at..at + argc).zip(dsts) {
+                         let v = std::mem::replace(&mut caller.locals[i as usize], Value::Undefined);
+                         Value::put(&mut locals[*dst as usize], v);
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 75364a4..9b50e86 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -117,8 +117,9 @@ pub struct RegProto {
+     /// the frame's argument buffer and copying each one out. `None` when
+     /// anything else can observe the arguments (`arguments`, a rest
+     /// parameter, a later or out-of-order read) or the run is a jump target.
+-    /// The skipped ops carry budget units, so a call under an op budget
+-    /// takes the ordinary entry and charges them as usual.
++    /// The skipped ops carry budget units: a call under an op budget charges
++    /// their exact total before binding, and takes the ordinary entry when
++    /// the budget cannot cover it.
+     pub direct_args: Option<Box<[u16]>>,
+     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
+     /// indexed by the op's `ic` payload. Same key-verified discipline as
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index 4065f59..763e6b2 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -446,6 +446,14 @@ fn op_budget_sweep_differential() {
+             console.log("i" + i + ":" + s);
+         }
+         s += o.m();
++        // Direct calls whose arguments are bound without running the
++        // parameter loads: their units are charged in one step, and a
++        // budget that cannot cover them must die inside the callee exactly
++        // where the stack tier's does (short, exact and surplus arity).
++        function add3(a, b, c) { return a + b + (c === undefined ? 1 : c); }
++        s += add3(1, 2);
++        s += add3(1, 2, 3);
++        s += add3(1, 2, 3, tag(9));
+         const t = s > 3 ? "hi" : "lo";
+         try { null.x; } catch (e) { console.log("caught"); }
+         console.log("end:" + t + s);
+-- 
+2.43.0
+

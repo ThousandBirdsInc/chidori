@@ -30,6 +30,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0021 | Design phase 0: a per-thread tier policy, journal-identity tests across every tier combination (record, replay and resume), and a one-core Bun row in the benchmark | No speed change; the gate every later tier must pass |
 | 0022 | Design phase 1: async functions with real awaits run on the register tier; a frame suspends at `await` and stays snapshot-able | Agent code (async throughout) leaves the stack interpreter; console benchmark unchanged (it has no awaits) |
 | 0023 | Design phase 1: a paused run resumes from its engine image by default (`CHIDORI_MAINLINE_IMAGE=0` opts out); the journal remains the fallback and source of truth | Resume no longer re-executes history for `input()` pauses |
+| 0024 | Design phase 2: direct argument binding also runs under the production op budget, charging the skipped units exactly | Budgeted run 2.1% fewer instructions (7.769 → 7.602 G); a budgeted run was measured 34% slower than an unbudgeted one |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
