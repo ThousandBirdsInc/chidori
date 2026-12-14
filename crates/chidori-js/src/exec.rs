@@ -4430,6 +4430,13 @@ impl Vm {
         //    behavior (`length`, indices). Deeper chains, accessors,
         //    proxies, and every other exotic fall to the unchanged
         //    slow path.
+        // `str.length`: answered from the string itself (the key has exotic
+        // behavior, so the caches below never hold it).
+        if let Value::String(st) = obj {
+            if name.as_str() == "length" {
+                return Ok(Value::Number(st.len_utf16() as f64));
+            }
+        }
         if let Value::Object(o) = obj {
             if let Some(ic) = ic {
                 let b = o.borrow();

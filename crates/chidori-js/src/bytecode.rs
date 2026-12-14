@@ -372,9 +372,9 @@ impl std::fmt::Debug for IcExt {
 }
 
 /// Entries kept per polymorphic cache; the oldest is replaced.
-pub const IC_WAYS: usize = 4;
+pub const IC_WAYS: usize = 32;
 /// Refill budget of a site's polymorphic caches (see [`IcExt::fills`]).
-pub const IC_MAX_FILLS: u16 = 200;
+pub const IC_MAX_FILLS: u16 = 4000;
 /// Longest prototype chain a cache entry records.
 pub const IC_MAX_DEPTH: usize = 8;
 

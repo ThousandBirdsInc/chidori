@@ -106,26 +106,30 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
 /// Consult the read entries for a lookup starting at `start`.
 #[inline]
 pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
+    if ext.chain.is_empty() {
+        return ChainHit::Miss;
+    }
+    // The receiver is borrowed once; most entries are rejected by the
+    // pointer compare on their first level.
+    let sb = start.borrow();
+    let epoch = dict_epoch();
     'entries: for e in &ext.chain {
-        if e.has_dict && e.epoch != dict_epoch() {
+        if !level_ok(&e.levels[0], start, &sb) {
+            continue;
+        }
+        if e.has_dict && e.epoch != epoch {
             continue;
         }
         let last = e.levels.len() - 1;
-        let mut cur = {
-            let b = start.borrow();
-            if !level_ok(&e.levels[0], start, &b) {
-                continue;
+        if last == 0 {
+            match read_slot(&sb, e.slot) {
+                ChainHit::Miss => continue,
+                hit => return hit,
             }
-            if last == 0 {
-                match read_slot(&b, e.slot) {
-                    ChainHit::Miss => continue,
-                    hit => return hit,
-                }
-            }
-            match &b.proto {
-                Some(p) => *p,
-                None => continue,
-            }
+        }
+        let mut cur = match &sb.proto {
+            Some(p) => *p,
+            None => continue,
         };
         for (i, level) in e.levels.iter().enumerate().skip(1) {
             let next = {
@@ -176,7 +180,33 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
     let Some(shape) = b.own_shape() else {
         return false;
     };
-    let Some(e) = ext.sets.iter().find(|e| Rc::ptr_eq(&e.from, shape)) else {
+    // Entries that share `from` differ in the prototype chain they were
+    // recorded against (one constructor body run for several classes).
+    let mut found: Option<&SetIc> = None;
+    for e in &ext.sets {
+        if !Rc::ptr_eq(&e.from, shape) {
+            continue;
+        }
+        match &e.kind {
+            SetIcKind::Own(_) => {
+                found = Some(e);
+                break;
+            }
+            SetIcKind::Add {
+                protos,
+                epoch,
+                has_dict,
+                ..
+            } => {
+                if (!*has_dict || *epoch == dict_epoch()) && protos_match(b.proto.as_ref(), protos)
+                {
+                    found = Some(e);
+                    break;
+                }
+            }
+        }
+    }
+    let Some(e) = found else {
         return false;
     };
     match &e.kind {
@@ -193,18 +223,14 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
             }
             false
         }
-        SetIcKind::Add {
-            to,
-            protos,
-            epoch,
-            has_dict,
-        } => {
-            b.extensible
-                && (!*has_dict || *epoch == dict_epoch())
-                && protos_match(b.proto.as_ref(), protos)
-                && b.own_append_cached(&e.from, to, value.clone()).is_ok()
+        SetIcKind::Add { to, .. } => {
+            b.extensible && b.own_append_cached(&e.from, to, value.clone()).is_ok()
         }
     }
+}
+
+fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
 }
 
 /// Run `f` on the site's extension if it may still take new entries.
@@ -236,7 +262,7 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
         if let Some(old) = ext
             .chain
             .iter_mut()
-            .find(|o| same_level(&o.levels[0], &entry.levels[0]))
+            .find(|o| same_levels(&o.levels, &entry.levels))
         {
             *old = entry;
         } else if ext.chain.len() < IC_WAYS {
@@ -251,11 +277,15 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
 
 fn push_set(ic: &IcEntry, entry: SetIc) {
     with_fillable(ic, |ext| {
-        if let Some(old) = ext
-            .sets
-            .iter_mut()
-            .find(|o| Rc::ptr_eq(&o.from, &entry.from))
-        {
+        if let Some(old) = ext.sets.iter_mut().find(|o| {
+            Rc::ptr_eq(&o.from, &entry.from)
+                && match (&o.kind, &entry.kind) {
+                    (SetIcKind::Add { protos: a, .. }, SetIcKind::Add { protos: b, .. }) => {
+                        same_levels(a, b)
+                    }
+                    _ => true,
+                }
+        }) {
             *old = entry;
         } else if ext.sets.len() < IC_WAYS {
             ext.sets.push(entry);
@@ -328,7 +358,12 @@ impl Vm {
                 // (it was demoted by a delete or by index keys): watching it
                 // would move the epoch on every insert and evict every
                 // entry that leans on a dictionary prototype.
-                if levels.is_empty() && b.own_shape().is_none() {
+                // A primitive's lookup starts at its wrapper prototype, which
+                // is a built-in dictionary like any other chain level.
+                if levels.is_empty()
+                    && b.own_shape().is_none()
+                    && matches!(receiver, Value::Object(_))
+                {
                     drop(b);
                     return self.get_prop(receiver, &key);
                 }
