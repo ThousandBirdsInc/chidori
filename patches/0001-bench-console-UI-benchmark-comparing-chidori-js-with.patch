@@ -1,0 +1,377 @@
+From ebc087d743d18b9c1686ce099b8adb5adcce2b7c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 00:17:29 +0000
+Subject: [PATCH 1/3] bench: console-UI benchmark comparing chidori-js with Bun
+
+A React admin console on a pure-JS DOM shim, run identically by Bun (JIT on
+and off) and chidori-js. bench.sh reports load, full-run and mount+edit
+medians and fails when the rendered output differs from Bun's.
+
+Baseline: load 38 ms (Bun 13), full run 6451 ms (Bun 240, JIT off 930).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/bench/app.js      | 137 ++++++++++++++++++++++++++++
+ crates/chidori-js/bench/bench.sh    |  71 ++++++++++++++
+ crates/chidori-js/bench/dom-shim.js | 126 +++++++++++++++++++++++++
+ 3 files changed, 334 insertions(+)
+ create mode 100644 crates/chidori-js/bench/app.js
+ create mode 100755 crates/chidori-js/bench/bench.sh
+ create mode 100644 crates/chidori-js/bench/dom-shim.js
+
+diff --git a/crates/chidori-js/bench/app.js b/crates/chidori-js/bench/app.js
+new file mode 100644
+index 0000000..3c00378
+--- /dev/null
++++ b/crates/chidori-js/bench/app.js
+@@ -0,0 +1,137 @@
++// A console-style admin UI: a toolbar, a filterable table of resources with
++// status badges and nested action menus, a detail pane with a form, and a log
++// tail. Mounted once, then driven through a fixed script of edits.
++(function (g) {
++  var h = React.createElement, useState = React.useState, useMemo = React.useMemo,
++      useReducer = React.useReducer, useCallback = React.useCallback, memo = React.memo;
++  var seed = 7;
++  function rnd(n) { seed = (seed * 1103515245 + 12345) >>> 0; return seed % n; }
++  var REGIONS = ['us-east-1', 'us-west-2', 'eu-west-1', 'ap-south-1', 'sa-east-1'];
++  var KINDS = ['worker', 'queue', 'bucket', 'database', 'function', 'cache', 'gateway'];
++  var STATES = ['running', 'pending', 'stopped', 'degraded'];
++  function makeRows(n) {
++    var rows = [];
++    for (var i = 0; i < n; i++) rows.push({
++      id: 'res-' + (1000 + i), name: KINDS[rnd(KINDS.length)] + '-' + rnd(9000),
++      kind: KINDS[rnd(KINDS.length)], region: REGIONS[rnd(REGIONS.length)],
++      state: STATES[rnd(STATES.length)], cpu: rnd(100), mem: rnd(64000),
++      tags: { team: 'team-' + rnd(12), tier: rnd(3) === 0 ? 'gold' : 'std' } });
++    return rows;
++  }
++  function reducer(s, a) {
++    switch (a.type) {
++      case 'filter': return Object.assign({}, s, { filter: a.value });
++      case 'select': return Object.assign({}, s, { selected: a.id });
++      case 'sort': return Object.assign({}, s, { sort: a.key, asc: s.sort === a.key ? !s.asc : true });
++      case 'rename': return Object.assign({}, s, { rows: s.rows.map(function (r) {
++        return r.id === a.id ? Object.assign({}, r, { name: a.name }) : r; }) });
++      case 'tick': return Object.assign({}, s, {
++        rows: s.rows.map(function (r, i) { return i % a.every === a.phase
++          ? Object.assign({}, r, { cpu: (r.cpu + 13) % 100, state: STATES[(i + a.phase) % 4] }) : r; }),
++        log: s.log.concat([{ n: s.log.length, msg: 'tick ' + a.phase + ' updated every ' + a.every }]).slice(-40) });
++      case 'remove': return Object.assign({}, s, { rows: s.rows.filter(function (r) { return r.id !== a.id; }) });
++      case 'add': return Object.assign({}, s, { rows: makeRows(a.n).concat(s.rows) });
++    }
++    return s;
++  }
++  function Badge(p) { return h('span', { className: 'badge badge-' + p.state, title: p.state }, p.state); }
++  function Meter(p) {
++    return h('div', { className: 'meter' },
++      h('div', { className: 'meter-fill', style: { width: p.value + '%' } }),
++      h('span', { className: 'meter-label' }, p.value + '%'));
++  }
++  function Menu(p) {
++    return h('ul', { className: 'menu' }, ['restart', 'stop', 'logs', 'delete'].map(function (a) {
++      return h('li', { key: a }, h('button', { type: 'button', 'data-action': a, onClick: function () { p.onAction(a, p.id); } }, a)); }));
++  }
++  var Row = memo(function Row(p) {
++    var r = p.row;
++    return h('tr', { className: p.selected ? 'row selected' : 'row', 'data-id': r.id },
++      h('td', null, h('a', { href: '#/' + r.id, onClick: function () { p.onSelect(r.id); } }, r.name)),
++      h('td', null, r.kind), h('td', null, r.region),
++      h('td', null, h(Badge, { state: r.state })),
++      h('td', null, h(Meter, { value: r.cpu })),
++      h('td', { className: 'num' }, (r.mem / 1024).toFixed(1) + ' GiB'),
++      h('td', null, Object.keys(r.tags).map(function (k) { return h('span', { key: k, className: 'tag' }, k + '=' + r.tags[k]); })),
++      h('td', null, h(Menu, { id: r.id, onAction: p.onAction })));
++  });
++  function Table(p) {
++    var rows = useMemo(function () {
++      var f = p.filter.toLowerCase();
++      var out = p.rows.filter(function (r) { return !f || r.name.indexOf(f) >= 0 || r.region.indexOf(f) >= 0; });
++      var k = p.sort, dir = p.asc ? 1 : -1;
++      out.sort(function (a, b) { return a[k] < b[k] ? -dir : a[k] > b[k] ? dir : 0; });
++      return out;
++    }, [p.rows, p.filter, p.sort, p.asc]);
++    return h('table', { className: 'grid' },
++      h('thead', null, h('tr', null, ['name', 'kind', 'region', 'state', 'cpu', 'mem', 'tags', ''].map(function (c) {
++        return h('th', { key: c, onClick: function () { p.onSort(c); }, 'aria-sort': p.sort === c ? (p.asc ? 'ascending' : 'descending') : 'none' }, c); }))),
++      h('tbody', null, rows.map(function (r) {
++        return h(Row, { key: r.id, row: r, selected: r.id === p.selected, onSelect: p.onSelect, onAction: p.onAction }); })),
++      h('tfoot', null, h('tr', null, h('td', { colSpan: 8 }, rows.length + ' of ' + p.rows.length + ' resources'))));
++  }
++  function Field(p) {
++    return h('label', { className: 'field' }, h('span', null, p.label),
++      h('input', { name: p.name, value: p.value, readOnly: !p.onChange, onChange: p.onChange || undefined }));
++  }
++  function Detail(p) {
++    var r = p.row;
++    if (!r) return h('aside', { className: 'detail empty' }, 'Select a resource');
++    return h('aside', { className: 'detail' }, h('h2', null, r.name),
++      h('form', null, h(Field, { label: 'Name', name: 'name', value: r.name, onChange: function () {} }),
++        h(Field, { label: 'Region', name: 'region', value: r.region }),
++        h(Field, { label: 'Kind', name: 'kind', value: r.kind }),
++        h('fieldset', null, h('legend', null, 'Tags'), Object.keys(r.tags).map(function (k) {
++          return h(Field, { key: k, label: k, name: 'tag-' + k, value: r.tags[k] }); }))),
++      h('dl', null, h('dt', null, 'cpu'), h('dd', null, h(Meter, { value: r.cpu })),
++        h('dt', null, 'state'), h('dd', null, h(Badge, { state: r.state }))));
++  }
++  function Log(p) {
++    return h('ol', { className: 'log' }, p.entries.map(function (e) {
++      return h('li', { key: e.n }, h('time', null, '#' + e.n), ' ', e.msg); }));
++  }
++  function App(p) {
++    var st = useReducer(reducer, null, function () {
++      return { rows: makeRows(p.n), filter: '', selected: null, sort: 'name', asc: true, log: [] }; });
++    var s = st[0], dispatch = st[1];
++    g.__dispatch = dispatch;
++    var onSelect = useCallback(function (id) { dispatch({ type: 'select', id: id }); }, []);
++    var onSort = useCallback(function (key) { dispatch({ type: 'sort', key: key }); }, []);
++    var onAction = useCallback(function (a, id) { if (a === 'delete') dispatch({ type: 'remove', id: id }); }, []);
++    var counts = useMemo(function () {
++      var c = {}; s.rows.forEach(function (r) { c[r.state] = (c[r.state] || 0) + 1; }); return c; }, [s.rows]);
++    var sel = null;
++    for (var i = 0; i < s.rows.length; i++) if (s.rows[i].id === s.selected) { sel = s.rows[i]; break; }
++    return h('div', { className: 'console' },
++      h('header', { className: 'toolbar' }, h('h1', null, 'Resources'),
++        h('input', { type: 'search', value: s.filter, onChange: function () {}, placeholder: 'Filter' }),
++        STATES.map(function (k) { return h('span', { key: k, className: 'count' }, k + ': ' + (counts[k] || 0)); })),
++      h('main', null, h(Table, { rows: s.rows, filter: s.filter, sort: s.sort, asc: s.asc, selected: s.selected,
++        onSelect: onSelect, onSort: onSort, onAction: onAction }), h(Detail, { row: sel })),
++      h('footer', null, h(Log, { entries: s.log })));
++  }
++  function hash(s) { var x = 2166136261; for (var i = 0; i < s.length; i++) { x ^= s.charCodeAt(i); x = Math.imul(x, 16777619); } return (x >>> 0).toString(16); }
++  g.__bench = {
++    mount: function (n) {
++      var root = document.createElement('div'); document.body.appendChild(root);
++      g.__root = root;
++      ReactDOM.render(h(App, { n: n }), root);
++      __drain();
++      return hash(root.innerHTML);
++    },
++    edit: function (rounds) {
++      var d = function (a) { ReactDOM.flushSync(function () { g.__dispatch(a); }); __drain(); };
++      var sorts = ['cpu', 'region', 'mem', 'name', 'state'], filters = ['us-', 'worker', '', 'eu', 'e-1', ''];
++      for (var i = 0; i < rounds; i++) {
++        d({ type: 'tick', every: 3 + (i % 5), phase: i % 3 });
++        d({ type: 'select', id: 'res-' + (1000 + (i * 37) % 300) });
++        d({ type: 'rename', id: 'res-' + (1000 + (i * 53) % 300), name: 'renamed-' + i });
++        if (i % 4 === 0) d({ type: 'sort', key: sorts[(i / 4) % sorts.length] });
++        if (i % 6 === 0) d({ type: 'filter', value: filters[(i / 6) % filters.length] });
++        if (i % 10 === 9) { d({ type: 'remove', id: 'res-' + (1000 + i) }); d({ type: 'add', n: 2 }); }
++      }
++      d({ type: 'filter', value: '' });
++      return hash(g.__root.innerHTML);
++    }
++  };
++})(globalThis);
+diff --git a/crates/chidori-js/bench/bench.sh b/crates/chidori-js/bench/bench.sh
+new file mode 100755
+index 0000000..c316a17
+--- /dev/null
++++ b/crates/chidori-js/bench/bench.sh
+@@ -0,0 +1,71 @@
++#!/usr/bin/env bash
++# Console-UI benchmark: chidori-js against Bun (JIT on and off).
++#
++# The workload is a React admin console (toolbar, sortable/filterable table
++# of 300 resources, detail form, log tail) running on a pure-JS DOM shim, so
++# every engine executes the same bytes:
++#   load  — evaluate the shim, React, ReactDOM and the app
++#   full  — load, mount the app, then run a scripted series of edits
++#
++#   crates/chidori-js/bench/bench.sh [runs]     (default 10; reports the median)
++#
++# Exit status is non-zero when chidori-js renders different output than Bun.
++set -euo pipefail
++here="$(cd "$(dirname "$0")" && pwd)"
++root="$(cd "$here/../../.." && pwd)"
++runs="${1:-10}"
++out="$root/target/console-bench"
++vendor="$root/crates/chidori-wasm/www/vendor"
++mkdir -p "$out"
++
++{
++  cat "$here/dom-shim.js"
++  for lib in react react-dom; do
++    # The UMD wrappers must take their browser-global branch in every engine.
++    echo '(function(){var module,exports,define,require;'
++    cat "$vendor/$lib.production.min.js"
++    echo '}).call(globalThis);'
++  done
++  cat "$here/app.js"
++} > "$out/load.js"
++{
++  cat "$out/load.js"
++  echo 'console.log("mount " + __bench.mount(300));'
++  echo 'console.log("edit " + __bench.edit(60));'
++} > "$out/full.js"
++
++cargo build --release -q -p chidori-js --example run --manifest-path "$root/Cargo.toml"
++chidori="$root/target/release/examples/run"
++
++expect="$(bun "$out/full.js")"
++check() { # name, command...
++  local name="$1"; shift
++  local got; got="$("$@" "$out/full.js" | grep -E '^(mount|edit) ' || true)"
++  if [ "$got" != "$expect" ]; then
++    echo "OUTPUT MISMATCH ($name):"; echo "  bun:  $expect" | tr '\n' ' '; echo; echo "  got:  $got" | tr '\n' ' '; echo
++    exit 1
++  fi
++}
++check "chidori-js" "$chidori"
++if "$chidori" --help 2>/dev/null | grep -q -- --jit; then check "chidori-js --jit" "$chidori" --jit; fi
++
++python3 - "$runs" "$out" "$chidori" <<'PY'
++import os, statistics, subprocess, sys, time
++runs, out, chidori = int(sys.argv[1]), sys.argv[2], sys.argv[3]
++def ms(cmd, env=None):
++    ts = []
++    for _ in range(runs):
++        t = time.perf_counter()
++        subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=True,
++                       env={**os.environ, **(env or {})})
++        ts.append((time.perf_counter() - t) * 1000)
++    return statistics.median(ts)
++engines = [("Bun", ["bun"], None), ("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None)]
++rows = {"Load": "load.js", "Full run": "full.js"}
++res = {r: [ms(cmd + [os.path.join(out, f)], env) for _, cmd, env in engines] for r, f in rows.items()}
++res["Mount + edit"] = [f - l for f, l in zip(res["Full run"], res["Load"])]
++print("| | " + " | ".join(n for n, _, _ in engines) + " |")
++print("| --- |" + " --- |" * len(engines))
++for r, vals in res.items():
++    print(f"| {r} | " + " | ".join(f"{v:.0f} ms" for v in vals) + " |")
++PY
+diff --git a/crates/chidori-js/bench/dom-shim.js b/crates/chidori-js/bench/dom-shim.js
+new file mode 100644
+index 0000000..f9e4ce4
+--- /dev/null
++++ b/crates/chidori-js/bench/dom-shim.js
+@@ -0,0 +1,126 @@
++// Minimal DOM for running react-dom outside a browser. Pure JavaScript and
++// engine-neutral: Bun and chidori-js execute exactly this file, so the
++// benchmark compares engines, not host DOM implementations.
++(function (g) {
++  function Node(type, name, doc) {
++    this.nodeType = type; this.nodeName = name; this.ownerDocument = doc;
++    this.parentNode = null; this.firstChild = null; this.lastChild = null;
++    this.previousSibling = null; this.nextSibling = null;
++  }
++  var NP = Node.prototype;
++  NP.appendChild = function (c) { return this.insertBefore(c, null); };
++  NP.insertBefore = function (c, ref) {
++    if (c.parentNode) c.parentNode.removeChild(c);
++    c.parentNode = this;
++    if (ref) {
++      var p = ref.previousSibling;
++      c.previousSibling = p; c.nextSibling = ref; ref.previousSibling = c;
++      if (p) p.nextSibling = c; else this.firstChild = c;
++    } else {
++      var l = this.lastChild;
++      c.previousSibling = l; c.nextSibling = null;
++      if (l) l.nextSibling = c; else this.firstChild = c;
++      this.lastChild = c;
++    }
++    return c;
++  };
++  NP.removeChild = function (c) {
++    var p = c.previousSibling, n = c.nextSibling;
++    if (p) p.nextSibling = n; else this.firstChild = n;
++    if (n) n.previousSibling = p; else this.lastChild = p;
++    c.parentNode = c.previousSibling = c.nextSibling = null;
++    return c;
++  };
++  NP.contains = function (o) { for (; o; o = o.parentNode) if (o === this) return true; return false; };
++  NP.addEventListener = function () {};
++  NP.removeEventListener = function () {};
++  NP.getRootNode = function () { var n = this; while (n.parentNode) n = n.parentNode; return n; };
++  Object.defineProperty(NP, 'childNodes', { get: function () {
++    var out = []; for (var c = this.firstChild; c; c = c.nextSibling) out.push(c); return out; } });
++  Object.defineProperty(NP, 'textContent', {
++    get: function () {
++      if (this.nodeType === 3 || this.nodeType === 8) return this.data;
++      var s = ''; for (var c = this.firstChild; c; c = c.nextSibling) s += c.textContent; return s;
++    },
++    set: function (v) {
++      if (this.nodeType === 3 || this.nodeType === 8) { this.data = String(v); return; }
++      while (this.firstChild) this.removeChild(this.firstChild);
++      if (v !== '' && v != null) this.appendChild(this.ownerDocument.createTextNode(String(v)));
++    } });
++  Object.defineProperty(NP, 'nodeValue', {
++    get: function () { return this.nodeType === 3 || this.nodeType === 8 ? this.data : null; },
++    set: function (v) { if (this.nodeType === 3 || this.nodeType === 8) this.data = String(v); } });
++
++  var HTML_NS = 'http://www.w3.org/1999/xhtml';
++  function Element(name, doc, ns) {
++    Node.call(this, 1, name.toUpperCase(), doc);
++    this.tagName = this.nodeName; this.localName = name; this.namespaceURI = ns || HTML_NS;
++    this.attributes = {}; this.style = {}; this.value = ''; this.checked = false;
++  }
++  var EP = Element.prototype = Object.create(NP);
++  EP.constructor = Element;
++  EP.setAttribute = function (k, v) { this.attributes[k] = String(v); };
++  EP.getAttribute = function (k) { var v = this.attributes[k]; return v === undefined ? null : v; };
++  EP.hasAttribute = function (k) { return k in this.attributes; };
++  EP.removeAttribute = function (k) { delete this.attributes[k]; };
++  EP.setAttributeNS = function (_ns, k, v) { this.attributes[k] = String(v); };
++  EP.removeAttributeNS = function (_ns, k) { delete this.attributes[k]; };
++  EP.focus = function () {}; EP.blur = function () {};
++  Object.defineProperty(EP, 'className', {
++    get: function () { return this.attributes['class'] || ''; },
++    set: function (v) { this.attributes['class'] = String(v); } });
++  Object.defineProperty(EP, 'id', {
++    get: function () { return this.attributes.id || ''; },
++    set: function (v) { this.attributes.id = String(v); } });
++  var ESC = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' };
++  function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return ESC[c]; }); }
++  function serialize(n, out) {
++    if (n.nodeType === 3) { out.push(esc(n.data)); return; }
++    if (n.nodeType === 8) { out.push('<!--', n.data, '-->'); return; }
++    out.push('<', n.localName);
++    var keys = Object.keys(n.attributes).sort();
++    for (var i = 0; i < keys.length; i++) out.push(' ', keys[i], '="', esc(n.attributes[keys[i]]), '"');
++    var sk = Object.keys(n.style).sort(), st = '';
++    for (var j = 0; j < sk.length; j++) if (n.style[sk[j]] !== '') st += sk[j] + ':' + n.style[sk[j]] + ';';
++    if (st) out.push(' style="', esc(st), '"');
++    out.push('>');
++    for (var c = n.firstChild; c; c = c.nextSibling) serialize(c, out);
++    out.push('</', n.localName, '>');
++  }
++  Object.defineProperty(EP, 'innerHTML', {
++    get: function () { var out = []; for (var c = this.firstChild; c; c = c.nextSibling) serialize(c, out); return out.join(''); },
++    set: function (v) { this.textContent = v; } });
++  Object.defineProperty(EP, 'outerHTML', { get: function () { var out = []; serialize(this, out); return out.join(''); } });
++
++  function Document() {
++    Node.call(this, 9, '#document', null);
++    this.documentElement = new Element('html', this);
++    this.body = new Element('body', this);
++    this.appendChild(this.documentElement); this.documentElement.appendChild(this.body);
++    this.defaultView = g; this.activeElement = this.body;
++  }
++  var DP = Document.prototype = Object.create(NP);
++  DP.createElement = function (n) { return new Element(n, this); };
++  DP.createElementNS = function (ns, n) { return new Element(n, this, ns); };
++  DP.createTextNode = function (t) { var n = new Node(3, '#text', this); n.data = String(t); return n; };
++  DP.createComment = function (t) { var n = new Node(8, '#comment', this); n.data = String(t); return n; };
++  DP.createDocumentFragment = function () { return new Node(11, '#document-fragment', this); };
++
++  g.window = g; g.self = g;
++  g.Node = Node; g.Element = Element; g.HTMLElement = Element; g.HTMLIFrameElement = function () {};
++  g.document = new Document();
++  g.navigator = { userAgent: 'bench' };
++  g.location = { protocol: 'http:', href: 'http://bench/' };
++  // Deterministic task queue: timers and message ports run when the driver
++  // drains them, so every engine sees the same schedule.
++  var tasks = [];
++  g.__tasks = tasks;
++  g.__drain = function () { for (var i = 0; i < tasks.length; i++) tasks[i](); tasks.length = 0; };
++  g.setTimeout = function (f) { tasks.push(f); return tasks.length; };
++  g.clearTimeout = function () {};
++  g.MessageChannel = undefined;
++  g.requestAnimationFrame = function (f) { tasks.push(f); return tasks.length; };
++  g.cancelAnimationFrame = function () {};
++  var t = 0;
++  g.performance = { now: function () { return (t += 0.01); } };
++})(globalThis);
+-- 
+2.43.0
+

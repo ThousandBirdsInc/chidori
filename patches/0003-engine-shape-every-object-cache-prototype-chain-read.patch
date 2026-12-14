@@ -1,0 +1,1181 @@
+From 07ca4abc5386fa9b0199d4d009418a7de2a91b60 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 01:05:39 +0000
+Subject: [PATCH 3/3] engine: shape every object, cache prototype-chain reads
+ and property adds
+
+Three changes that only work together:
+
+- Every object is born shaped, under one per-thread root shape, including
+  built-in prototypes and constructors, functions and arrays (they were
+  dictionary-mode). Objects wider than 128 keys still use a dictionary.
+- Closures are created under shared layouts (length/name[/prototype], and
+  constructor for the prototype object): a slot vector each instead of a
+  hash table each.
+- Property sites gain polymorphic caches (src/ic.rs) next to the existing
+  monomorphic own-slot cache: up to four entries per site covering further
+  receiver shapes, properties any number of levels up the prototype chain,
+  getters, keys absent from the whole chain, non-plain receivers (functions,
+  arrays, string/number/boolean primitives), and writes that add a property
+  as a cached shape transition. An entry records key layout only and is
+  verified by re-walking the live chain by shape identity, so a stale entry
+  can only miss. Dictionary-mode prototypes are pinned by identity plus an
+  epoch that moves when a watched dictionary gains or loses a key.
+
+Measured against the previous commit (medians, same machine):
+  console bench full run   6356 ms -> 6096-6240 ms (about -3%)
+  closure create+call x1M  2880 ms -> 1906 ms
+  linked-node build        941 ms  -> 661 ms
+  constructor + method     796 ms  -> 547 ms
+  Object.assign / keys     about +7% (532 -> 566, 465 -> 500)
+Callgrind: 8.9e9 -> 8.0e9 instructions on mount + 6 edit rounds.
+Tests: chidori-js, chidori-wasm and chidori suites pass; Test262 gate shows
+no regressions (40758 pass, the same 4 known failures).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |  87 ++++++
+ crates/chidori-js/src/compiler.rs |   1 +
+ crates/chidori-js/src/exec.rs     | 186 +++++++-----
+ crates/chidori-js/src/ic.rs       | 471 ++++++++++++++++++++++++++++++
+ crates/chidori-js/src/lib.rs      |   1 +
+ crates/chidori-js/src/realm.rs    |  32 +-
+ crates/chidori-js/src/reg.rs      |   1 +
+ crates/chidori-js/src/shape.rs    |  25 +-
+ crates/chidori-js/src/value.rs    |  92 +++++-
+ 9 files changed, 819 insertions(+), 77 deletions(-)
+ create mode 100644 crates/chidori-js/src/ic.rs
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index d0ba94f..f7f2511 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -337,6 +337,93 @@ pub struct IcEntry {
+     pub own_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+     /// As `own_shape`, for the prototype holder's `proto_slot`.
+     pub proto_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
++    /// Polymorphic caches for everything the monomorphic fields above do
++    /// not cover; allocated on a site's first such access. See [`IcExt`].
++    pub ext: std::cell::RefCell<Option<Box<IcExt>>>,
++}
++
++/// The polymorphic part of an inline-cache site.
++#[derive(Default)]
++pub struct IcExt {
++    /// Read-side entries: further receiver shapes, properties found any
++    /// number of levels up the prototype chain, getters, keys absent from
++    /// the whole chain, and receivers that are not plain objects
++    /// (functions, arrays, primitives).
++    pub chain: Vec<ChainIc>,
++    /// Write-side entries: further receiver shapes for in-place writes, and
++    /// shape transitions for writes that ADD a property.
++    pub sets: Vec<SetIc>,
++    /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
++    /// site is megamorphic and stops caching.
++    pub fills: u16,
++    /// Next entry to replace once a list is full.
++    pub victim: u8,
++}
++
++impl std::fmt::Debug for IcExt {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(
++            f,
++            "IcExt({} reads, {} writes)",
++            self.chain.len(),
++            self.sets.len()
++        )
++    }
++}
++
++/// Entries kept per polymorphic cache; the oldest is replaced.
++pub const IC_WAYS: usize = 4;
++/// Refill budget of a site's polymorphic caches (see [`IcExt::fills`]).
++pub const IC_MAX_FILLS: u16 = 200;
++/// Longest prototype chain a cache entry records.
++pub const IC_MAX_DEPTH: usize = 8;
++
++/// One level of a cached prototype-chain walk: what must still be true of
++/// the object found at that level for the cached outcome to stand.
++pub enum ChainLevel {
++    /// A shaped object: shape identity pins its exact key list, whichever
++    /// object it is.
++    Shape(Rc<crate::shape::Shape>),
++    /// A dictionary-mode object (built-in prototypes, constructors): pinned
++    /// by identity plus the dictionary epoch (`value::dict_epoch`). Held
++    /// weakly — the weak count keeps the address from being reused.
++    Dict(std::rc::Weak<std::cell::RefCell<crate::value::ObjectData>>),
++}
++
++/// A cached `[[Get]]` outcome: starting at the receiver (or, for a primitive
++/// receiver, its wrapper prototype), `levels` are the objects walked, none
++/// but the last holding the key. `slot` is the key's slot on the last level,
++/// or [`ChainIc::ABSENT`] when the chain ends without it.
++pub struct ChainIc {
++    pub levels: Box<[ChainLevel]>,
++    pub slot: u32,
++    /// `value::dict_epoch()` at fill; checked only when `has_dict`.
++    pub epoch: u64,
++    pub has_dict: bool,
++}
++
++impl ChainIc {
++    pub const ABSENT: u32 = u32::MAX;
++}
++
++/// A cached `[[Set]]` outcome for a plain-object receiver at shape `from`.
++pub struct SetIc {
++    pub from: Rc<crate::shape::Shape>,
++    pub kind: SetIcKind,
++}
++
++pub enum SetIcKind {
++    /// The receiver owns the key at this slot.
++    Own(u32),
++    /// The receiver lacks the key and so does its whole prototype chain
++    /// (`protos`, starting at the receiver's prototype): the write appends
++    /// the property, moving the receiver to shape `to`.
++    Add {
++        to: Rc<crate::shape::Shape>,
++        protos: Box<[ChainLevel]>,
++        epoch: u64,
++        has_dict: bool,
++    },
+ }
+ 
+ impl FuncProto {
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 1265008..adb4790 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2556,6 +2556,7 @@ impl Compiler {
+                     holder: std::cell::RefCell::new(None),
+                     own_shape: std::cell::RefCell::new(None),
+                     proto_shape: std::cell::RefCell::new(None),
++                    ext: std::cell::RefCell::new(None),
+                 })
+                 .collect(),
+             code,
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 81a50eb..6f8e9bd 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4358,8 +4358,16 @@ impl Vm {
+                     // Refill: own data property first (ordinary only),
+                     // then a one-level proto data property when no own
+                     // props can shadow.
++                    //
++                    // A site whose monomorphic cache already holds ANOTHER
++                    // shape keeps it: this receiver goes to the polymorphic
++                    // entries below instead of evicting it on every visit.
++                    let mono_taken = match (b.own_shape(), &*ic.own_shape.borrow()) {
++                        (Some(s), Some(c)) => !Rc::ptr_eq(c, s),
++                        _ => false,
++                    };
+                     let key = PropertyKey::Str(name.clone());
+-                    if is_ord {
++                    if is_ord && !mono_taken {
+                         if let Some((idx, _, prop)) = b.own_get_full(&key) {
+                             if let PropertyKind::Data { value, .. } = &prop.kind {
+                                 ic.own_slot.set(idx as u32);
+@@ -4369,7 +4377,7 @@ impl Vm {
+                             }
+                         }
+                     }
+-                    if b.own_is_empty() {
++                    if b.own_is_empty() && !mono_taken {
+                         if let Some(p) = &b.proto {
+                             let pb = p.borrow();
+                             if matches!(pb.internal, Internal::Ordinary)
+@@ -4392,6 +4400,21 @@ impl Vm {
+                 }
+             }
+         }
++        // Polymorphic entries (src/ic.rs): other shapes, prototype chains,
++        // getters, absent keys, and non-plain-object receivers.
++        if let Some(ic) = ic {
++            if let Some(start) = self.lookup_start(obj) {
++                let hit = match ic.ext.borrow().as_deref() {
++                    Some(ext) => crate::ic::chain_lookup(&start, ext),
++                    None => crate::ic::ChainHit::Miss,
++                };
++                return match hit {
++                    crate::ic::ChainHit::Value(v) => Ok(v),
++                    crate::ic::ChainHit::Getter(g) => self.call(g, obj.clone(), &[]),
++                    crate::ic::ChainHit::Miss => self.chain_get_fill(&start, obj, name, ic),
++                };
++            }
++        }
+         self.get_prop(obj, &PropertyKey::Str(name.clone()))
+     }
+ 
+@@ -4452,20 +4475,43 @@ impl Vm {
+                             }
+                         }
+                     }
++                    // Polymorphic entries (src/ic.rs): further shapes, and
++                    // cached transitions for writes that add the property.
++                    if let Some(ext) = ic.ext.borrow().as_deref() {
++                        if crate::ic::set_lookup(&mut b, ext, &value) {
++                            return Ok(value);
++                        }
++                    }
+                     let key = PropertyKey::Str(name.clone());
+                     let new_shape = b.own_shape().cloned();
++                    let mono_taken = match (&new_shape, &*ic.own_shape.borrow()) {
++                        (Some(s), Some(c)) => !Rc::ptr_eq(c, s),
++                        _ => false,
++                    };
++                    let mut absent = true;
+                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
++                        absent = false;
+                         if let PropertyKind::Data {
+                             value: slot,
+                             writable: true,
+                         } = &mut prop.kind
+                         {
+-                            ic.own_slot.set(idx as u32);
+-                            *ic.own_shape.borrow_mut() = new_shape;
+                             *slot = value.clone();
++                            match new_shape {
++                                Some(s) if mono_taken => Self::set_own_fill(ic, s, idx as u32),
++                                s => {
++                                    ic.own_slot.set(idx as u32);
++                                    *ic.own_shape.borrow_mut() = s;
++                                }
++                            }
+                             return Ok(value);
+                         }
+                     }
++                    if absent {
++                        drop(b);
++                        self.set_add_fill(o, name, value.clone(), strict, ic)?;
++                        return Ok(value);
++                    }
+                 }
+             }
+         }
+@@ -8647,86 +8693,82 @@ impl Vm {
+         } else {
+             self.realm.function_proto.clone()
+         };
+-        let obj = self.alloc(ObjectData::new(
+-            Some(func_proto),
+-            Internal::Function(FunctionInner::Bytecode(bf)),
+-        ));
+-        {
+-            let mut b = obj.borrow_mut();
+-            b.own_insert(
+-                PropertyKey::str("length"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::Number(length as f64),
+-                        writable: false,
+-                    },
+-                    enumerable: false,
+-                    configurable: true,
+-                },
+-            );
+-            b.own_insert(
+-                PropertyKey::str("name"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::str(&name),
+-                        writable: false,
+-                    },
+-                    enumerable: false,
+-                    configurable: true,
+-                },
+-            );
+-        }
+-        // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`.
+-        if matches!(
++        // Born SHAPED under the realm's shared closure layouts: one slot
++        // vector per function (and one for its `prototype` object) instead
++        // of a hash table each.
++        let shapes = self
++            .realm
++            .fn_shapes
++            .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
++        let hidden = |value: Value, writable: bool, configurable: bool| Property {
++            kind: PropertyKind::Data { value, writable },
++            enumerable: false,
++            configurable,
++        };
++        let ctor_like = matches!(
+             kind,
+             FuncKind::Normal | FuncKind::ClassCtor | FuncKind::DerivedCtor
+-        ) {
+-            let proto_obj = self.new_object();
+-            proto_obj.borrow_mut().own_insert(
+-                PropertyKey::str("constructor"),
+-                Property::builtin(Value::Object(obj.clone())),
+-            );
+-            obj.borrow_mut().own_insert(
+-                PropertyKey::str("prototype"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::Object(proto_obj),
+-                        // A CLASS constructor's `prototype` is read-only
+-                        // (spec ClassDefinitionEvaluation); an ordinary
+-                        // function's is writable.
+-                        writable: !kind.is_class_ctor(),
+-                    },
+-                    enumerable: false,
+-                    configurable: false,
+-                },
+-            );
+-        } else if matches!(
++        );
++        let generator_like = matches!(
+             kind,
+             FuncKind::Generator
+                 | FuncKind::GeneratorMethod
+                 | FuncKind::AsyncGenerator
+                 | FuncKind::AsyncGeneratorMethod
+-        ) {
+-            // A generator/async-generator function's `.prototype` is an object
+-            // whose [[Prototype]] is %Generator%/%AsyncGenerator% — and it has no
+-            // `constructor` property (spec 27.3.3 / 27.4.3).
++        );
++        let has_prototype = ctor_like || generator_like;
++        let mut slots = Vec::with_capacity(2 + usize::from(has_prototype));
++        slots.push(hidden(Value::Number(length as f64), false, true));
++        slots.push(hidden(Value::str(&name), false, true));
++        let shape = if has_prototype {
++            &shapes.with_prototype
++        } else {
++            &shapes.plain
++        };
++        // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`
++        // holding `constructor`. A generator/async-generator function's is
++        // an object whose [[Prototype]] is %Generator%/%AsyncGenerator% with
++        // no `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
++        // written once the function object exists.
++        let proto_obj = if ctor_like {
++            Some(self.alloc(ObjectData::new_shaped_with(
++                Some(self.realm.object_proto.clone()),
++                shapes.prototype_object.clone(),
++                vec![Property::builtin(Value::Undefined)],
++                false,
++            )))
++        } else if generator_like {
+             let instance_proto = if kind.is_async() {
+                 self.realm.async_generator_proto.clone()
+             } else {
+                 self.realm.generator_proto.clone()
+             };
+-            let proto_obj = self.alloc_ordinary(Some(instance_proto));
+-            obj.borrow_mut().own_insert(
+-                PropertyKey::str("prototype"),
+-                Property {
+-                    kind: PropertyKind::Data {
+-                        value: Value::Object(proto_obj),
+-                        writable: true,
+-                    },
+-                    enumerable: false,
+-                    configurable: false,
+-                },
+-            );
++            Some(self.alloc_ordinary(Some(instance_proto)))
++        } else {
++            None
++        };
++        if let Some(p) = &proto_obj {
++            // A CLASS constructor's `prototype` is read-only (spec
++            // ClassDefinitionEvaluation); other functions' are writable.
++            slots.push(hidden(
++                Value::Object(p.clone()),
++                !kind.is_class_ctor(),
++                false,
++            ));
++        }
++        let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
++        data.internal = Internal::Function(FunctionInner::Bytecode(bf));
++        let obj = self.alloc(data);
++        if ctor_like {
++            if let Some(p) = &proto_obj {
++                if let Some(Property {
++                    kind: PropertyKind::Data { value, .. },
++                    ..
++                }) = p.borrow_mut().own_prop_at_mut(0)
++                {
++                    *value = Value::Object(obj.clone());
++                }
++            }
+         }
+         obj
+     }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+new file mode 100644
+index 0000000..32c6601
+--- /dev/null
++++ b/crates/chidori-js/src/ic.rs
+@@ -0,0 +1,471 @@
++//! Polymorphic inline caches: prototype-chain reads and property-adding
++//! writes.
++//!
++//! The monomorphic fields of [`IcEntry`] answer "the receiver's own data
++//! property at a known slot". Everything else a property site commonly does
++//! is cached here, as a short list of entries per site ([`IcExt`]):
++//!
++//! - a property found any number of levels up the prototype chain (methods
++//!   on instances that have own fields, inherited methods two classes up);
++//! - a getter anywhere on that chain;
++//! - a key that is absent from the whole chain (`props.key`, `x.then`);
++//! - receivers that are not plain objects: functions and constructors
++//!   (`Object.keys`, `React.createElement`), arrays, and primitives, whose
++//!   lookup starts at the wrapper prototype (`str.replace`, `n.toFixed`);
++//! - further receiver shapes at a site that sees more than one;
++//! - writes that ADD a property (`this.x = …` in a constructor), as a cached
++//!   shape transition.
++//!
++//! A cached outcome is a fact about KEY LAYOUT only: "walking the chain from
++//! the receiver, these levels do not hold the key and this one holds it at
++//! slot N". Each level is pinned either by shape identity (a shape is an
++//! exact key list, so any object of that shape will do) or, for
++//! dictionary-mode objects such as built-in prototypes, by object identity
++//! plus the dictionary epoch (`value::dict_epoch`), which moves whenever a
++//! watched dictionary object gains or loses a key. A hit re-walks the live
++//! chain checking each level, then reads the property's CURRENT kind and
++//! value, so value updates, attribute changes and prototype swaps can never
++//! produce a stale answer — only a miss, which falls back to the ordinary
++//! lookup. Keys with exotic own behavior on some object kind (`length`,
++//! array indices, canonical numeric strings) are never cached here, and
++//! neither is any chain that passes through a Proxy or a module namespace.
++
++use std::rc::Rc;
++
++use crate::bytecode::{
++    ChainIc, ChainLevel, IcEntry, IcExt, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS, IC_WAYS,
++};
++use crate::value::{
++    dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
++};
++use crate::vm::Vm;
++
++/// Outcome of consulting a site's read entries.
++pub(crate) enum ChainHit {
++    Value(Value),
++    /// An accessor: call this getter with the original receiver. Returned
++    /// rather than called so no cache borrow spans the (re-entrant) call.
++    Getter(Value),
++    Miss,
++}
++
++/// Whether `name` has only ordinary own-property behavior on every object
++/// kind (so a chain walk may treat every non-Proxy level as a plain map).
++#[inline]
++fn plain_name(name: &str) -> bool {
++    name != "length"
++        && crate::value::canonical_index(name).is_none()
++        && !crate::vm::is_canonical_numeric(name)
++}
++
++#[inline]
++fn exotic_lookup(b: &ObjectData) -> bool {
++    matches!(
++        b.internal,
++        Internal::Proxy(_) | Internal::ModuleNamespace(_)
++    )
++}
++
++#[inline]
++fn level_ok(level: &ChainLevel, obj: &JsObject, b: &ObjectData) -> bool {
++    match level {
++        ChainLevel::Shape(s) => {
++            b.own_shape().is_some_and(|c| Rc::ptr_eq(c, s)) && !exotic_lookup(b)
++        }
++        ChainLevel::Dict(w) => {
++            std::ptr::eq(w.as_ptr(), Rc::as_ptr(&obj.0)) && b.own_shape().is_none()
++        }
++    }
++}
++
++#[inline]
++fn same_level(a: &ChainLevel, b: &ChainLevel) -> bool {
++    match (a, b) {
++        (ChainLevel::Shape(x), ChainLevel::Shape(y)) => Rc::ptr_eq(x, y),
++        (ChainLevel::Dict(x), ChainLevel::Dict(y)) => x.ptr_eq(y),
++        _ => false,
++    }
++}
++
++#[inline]
++fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
++    if slot == ChainIc::ABSENT {
++        // The cached chain ended here; it still must.
++        return if b.proto.is_none() {
++            ChainHit::Value(Value::Undefined)
++        } else {
++            ChainHit::Miss
++        };
++    }
++    match b.own_prop_at(slot as usize).map(|p| &p.kind) {
++        Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
++        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(g.clone()),
++        Some(PropertyKind::Accessor { get: None, .. }) => ChainHit::Value(Value::Undefined),
++        None => ChainHit::Miss,
++    }
++}
++
++/// Consult the read entries for a lookup starting at `start`.
++#[inline]
++pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
++    'entries: for e in &ext.chain {
++        if e.has_dict && e.epoch != dict_epoch() {
++            continue;
++        }
++        let last = e.levels.len() - 1;
++        let mut cur = {
++            let b = start.borrow();
++            if !level_ok(&e.levels[0], start, &b) {
++                continue;
++            }
++            if last == 0 {
++                match read_slot(&b, e.slot) {
++                    ChainHit::Miss => continue,
++                    hit => return hit,
++                }
++            }
++            match &b.proto {
++                Some(p) => p.clone(),
++                None => continue,
++            }
++        };
++        for (i, level) in e.levels.iter().enumerate().skip(1) {
++            let next = {
++                let b = cur.borrow();
++                if !level_ok(level, &cur, &b) {
++                    continue 'entries;
++                }
++                if i == last {
++                    match read_slot(&b, e.slot) {
++                        ChainHit::Miss => continue 'entries,
++                        hit => return hit,
++                    }
++                }
++                match &b.proto {
++                    Some(p) => p.clone(),
++                    None => continue 'entries,
++                }
++            };
++            cur = next;
++        }
++    }
++    ChainHit::Miss
++}
++
++/// Whether the live chain starting at `first` is exactly `levels` and then
++/// ends — the "key is absent from every prototype" half of an add entry.
++#[inline]
++fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
++    let mut cur = first.cloned();
++    for level in levels {
++        let Some(c) = cur else { return false };
++        let next = {
++            let b = c.borrow();
++            if !level_ok(level, &c, &b) {
++                return false;
++            }
++            b.proto.clone()
++        };
++        cur = next;
++    }
++    cur.is_none()
++}
++
++/// Consult the write entries for a plain-object receiver (already mutably
++/// borrowed as `b`). `Ok(())` means the write was performed.
++#[inline]
++pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool {
++    let Some(shape) = b.own_shape() else {
++        return false;
++    };
++    let Some(e) = ext.sets.iter().find(|e| Rc::ptr_eq(&e.from, shape)) else {
++        return false;
++    };
++    match &e.kind {
++        SetIcKind::Own(slot) => {
++            if let Some(prop) = b.own_prop_at_mut(*slot as usize) {
++                if let PropertyKind::Data {
++                    value: cell,
++                    writable: true,
++                } = &mut prop.kind
++                {
++                    *cell = value.clone();
++                    return true;
++                }
++            }
++            false
++        }
++        SetIcKind::Add {
++            to,
++            protos,
++            epoch,
++            has_dict,
++        } => {
++            b.extensible
++                && (!*has_dict || *epoch == dict_epoch())
++                && protos_match(b.proto.as_ref(), protos)
++                && b.own_append_cached(&e.from, to, value.clone()).is_ok()
++        }
++    }
++}
++
++/// Run `f` on the site's extension if it may still take new entries.
++fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
++    let mut slot = ic.ext.borrow_mut();
++    let ext = slot.get_or_insert_with(Default::default);
++    if ext.fills >= IC_MAX_FILLS {
++        return;
++    }
++    ext.fills += 1;
++    if ext.fills == IC_MAX_FILLS {
++        // Megamorphic: stop paying for entries that keep missing.
++        ext.chain = Vec::new();
++        ext.sets = Vec::new();
++        return;
++    }
++    f(ext);
++}
++
++fn fillable(ic: &IcEntry) -> bool {
++    ic.ext
++        .borrow()
++        .as_ref()
++        .is_none_or(|e| e.fills < IC_MAX_FILLS)
++}
++
++fn push_chain(ic: &IcEntry, entry: ChainIc) {
++    with_fillable(ic, |ext| {
++        if let Some(old) = ext
++            .chain
++            .iter_mut()
++            .find(|o| same_level(&o.levels[0], &entry.levels[0]))
++        {
++            *old = entry;
++        } else if ext.chain.len() < IC_WAYS {
++            ext.chain.push(entry);
++        } else {
++            let v = ext.victim as usize % IC_WAYS;
++            ext.victim = ext.victim.wrapping_add(1);
++            ext.chain[v] = entry;
++        }
++    });
++}
++
++fn push_set(ic: &IcEntry, entry: SetIc) {
++    with_fillable(ic, |ext| {
++        if let Some(old) = ext
++            .sets
++            .iter_mut()
++            .find(|o| Rc::ptr_eq(&o.from, &entry.from))
++        {
++            *old = entry;
++        } else if ext.sets.len() < IC_WAYS {
++            ext.sets.push(entry);
++        } else {
++            let v = ext.victim as usize % IC_WAYS;
++            ext.victim = ext.victim.wrapping_add(1);
++            ext.sets[v] = entry;
++        }
++    });
++}
++
++/// Record `obj` as a chain level. Dictionary objects are collected in
++/// `dicts` to be watched once the walk holds no borrow.
++fn record_level(
++    obj: &JsObject,
++    b: &ObjectData,
++    levels: &mut Vec<ChainLevel>,
++    dicts: &mut Vec<JsObject>,
++) {
++    match b.own_shape() {
++        Some(s) => levels.push(ChainLevel::Shape(s.clone())),
++        None => {
++            levels.push(ChainLevel::Dict(Rc::downgrade(&obj.0)));
++            dicts.push(obj.clone());
++        }
++    }
++}
++
++impl Vm {
++    /// The object a named lookup on `base` starts at: the object itself, or
++    /// a primitive's wrapper prototype. `None` for values with no properties
++    /// (the caller's ordinary path raises the TypeError).
++    #[inline]
++    pub(crate) fn lookup_start(&self, base: &Value) -> Option<JsObject> {
++        Some(match base {
++            Value::Object(o) => o.clone(),
++            Value::String(_) => self.realm.string_proto.clone(),
++            Value::Number(_) => self.realm.number_proto.clone(),
++            Value::Bool(_) => self.realm.boolean_proto.clone(),
++            _ => return None,
++        })
++    }
++
++    /// Read-miss path: perform the lookup for `name` starting at `start`,
++    /// and cache its layout when it is cacheable.
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn chain_get_fill(
++        &mut self,
++        start: &JsObject,
++        receiver: &Value,
++        name: &JsString,
++        ic: &IcEntry,
++    ) -> Result<Value, Value> {
++        let key = PropertyKey::Str(name.clone());
++        if !plain_name(name.as_str()) || !fillable(ic) {
++            return self.get_prop(receiver, &key);
++        }
++        let mut levels = Vec::new();
++        let mut dicts = Vec::new();
++        let mut cur = start.clone();
++        let (slot, hit) = loop {
++            let next = {
++                let b = cur.borrow();
++                if exotic_lookup(&b) || levels.len() >= IC_MAX_DEPTH {
++                    drop(b);
++                    return self.get_prop(receiver, &key);
++                }
++                // A dictionary-mode RECEIVER is an object being used as a map
++                // (it was demoted by a delete or by index keys): watching it
++                // would move the epoch on every insert and evict every
++                // entry that leans on a dictionary prototype.
++                if levels.is_empty() && b.own_shape().is_none() {
++                    drop(b);
++                    return self.get_prop(receiver, &key);
++                }
++                record_level(&cur, &b, &mut levels, &mut dicts);
++                if let Some((idx, _, prop)) = b.own_get_full(&key) {
++                    let hit = match &prop.kind {
++                        PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
++                        PropertyKind::Accessor { get: Some(g), .. } => ChainHit::Getter(g.clone()),
++                        PropertyKind::Accessor { get: None, .. } => {
++                            ChainHit::Value(Value::Undefined)
++                        }
++                    };
++                    break (idx as u32, hit);
++                }
++                match &b.proto {
++                    Some(p) => p.clone(),
++                    None => break (ChainIc::ABSENT, ChainHit::Value(Value::Undefined)),
++                }
++            };
++            cur = next;
++        };
++        let has_dict = !dicts.is_empty();
++        for d in &dicts {
++            d.borrow_mut().watch_for_ic();
++        }
++        push_chain(
++            ic,
++            ChainIc {
++                levels: levels.into_boxed_slice(),
++                slot,
++                epoch: dict_epoch(),
++                has_dict,
++            },
++        );
++        match hit {
++            ChainHit::Value(v) => Ok(v),
++            ChainHit::Getter(g) => self.call(g, receiver.clone(), &[]),
++            ChainHit::Miss => unreachable!("the walk resolves or returns"),
++        }
++    }
++
++    /// Remember that plain-object receivers of shape `from` own `name` at
++    /// `slot` (a further shape at a site whose monomorphic cache is taken).
++    pub(crate) fn set_own_fill(ic: &IcEntry, from: Rc<crate::shape::Shape>, slot: u32) {
++        push_set(
++            ic,
++            SetIc {
++                from,
++                kind: SetIcKind::Own(slot),
++            },
++        );
++    }
++
++    /// Write-miss path for a property the receiver does not own: perform the
++    /// ordinary `[[Set]]`, and when it turned out to be a plain append with
++    /// nothing on the prototype chain to consult, cache the transition.
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn set_add_fill(
++        &mut self,
++        o: &JsObject,
++        name: &JsString,
++        value: Value,
++        strict: bool,
++        ic: &IcEntry,
++    ) -> Result<(), Value> {
++        let key = PropertyKey::Str(name.clone());
++        let base = Value::Object(o.clone());
++        let plan = self.set_add_plan(o, &key, ic);
++        if strict {
++            self.set_prop_strict(&base, &key, value)?;
++        } else {
++            self.set_prop(&base, &key, value)?;
++        }
++        if let Some((from, protos, dicts)) = plan {
++            let to = match o.borrow().own_shape() {
++                Some(s) if s.appends(&from, &key) => s.clone(),
++                _ => return Ok(()),
++            };
++            let has_dict = !dicts.is_empty();
++            for d in &dicts {
++                d.borrow_mut().watch_for_ic();
++            }
++            push_set(
++                ic,
++                SetIc {
++                    from,
++                    kind: SetIcKind::Add {
++                        to,
++                        protos: protos.into_boxed_slice(),
++                        epoch: dict_epoch(),
++                        has_dict,
++                    },
++                },
++            );
++        }
++        Ok(())
++    }
++
++    /// The cacheable description of "assigning `key` to `o` appends an own
++    /// property": the receiver's current shape and its prototype chain, none
++    /// of whose levels holds the key. `None` when the write is anything else.
++    fn set_add_plan(
++        &self,
++        o: &JsObject,
++        key: &PropertyKey,
++        ic: &IcEntry,
++    ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
++        if !key.as_str().is_some_and(plain_name) || !fillable(ic) {
++            return None;
++        }
++        let (from, mut cur) = {
++            let b = o.borrow();
++            if !matches!(b.internal, Internal::Ordinary) || !b.extensible {
++                return None;
++            }
++            let from = b.own_shape()?.clone();
++            if from.lookup(key).is_some() {
++                return None;
++            }
++            (from, b.proto.clone())
++        };
++        let mut levels = Vec::new();
++        let mut dicts = Vec::new();
++        while let Some(c) = cur {
++            let next = {
++                let b = c.borrow();
++                if exotic_lookup(&b) || levels.len() >= IC_MAX_DEPTH || b.own_contains_key(key) {
++                    return None;
++                }
++                record_level(&c, &b, &mut levels, &mut dicts);
++                b.proto.clone()
++            };
++            cur = next;
++        }
++        Some((from, levels, dicts))
++    }
++}
+diff --git a/crates/chidori-js/src/lib.rs b/crates/chidori-js/src/lib.rs
+index 947b505..cbe8d60 100644
+--- a/crates/chidori-js/src/lib.rs
++++ b/crates/chidori-js/src/lib.rs
+@@ -33,6 +33,7 @@ pub mod fxhash;
+ pub mod gc;
+ pub mod generator;
+ pub mod host;
++mod ic;
+ pub mod image;
+ pub mod iter;
+ /// Cranelift baseline JIT for the typed kernel tier; present only under the
+diff --git a/crates/chidori-js/src/realm.rs b/crates/chidori-js/src/realm.rs
+index c3c834b..c355600 100644
+--- a/crates/chidori-js/src/realm.rs
++++ b/crates/chidori-js/src/realm.rs
+@@ -207,6 +207,35 @@ pub struct Realm {
+     /// layouts. Per-realm (not global) so shape identity checks stay
+     /// realm-local, mirroring the proto-identity inline caches.
+     pub shape_root: Rc<crate::shape::Shape>,
++    /// Shared key layouts of closure objects (see [`FnShapes`]), built on
++    /// the first closure this realm creates.
++    pub fn_shapes: std::cell::OnceCell<FnShapes>,
++}
++
++/// The key layouts every bytecode closure is born with, so creating one is
++/// a slot vector under a shared shape rather than a private hash table per
++/// function (and per `prototype` object).
++pub struct FnShapes {
++    /// `length`, `name` — arrows, methods, async functions.
++    pub plain: Rc<crate::shape::Shape>,
++    /// `length`, `name`, `prototype` — constructors and generators.
++    pub with_prototype: Rc<crate::shape::Shape>,
++    /// `constructor` — a constructor's fresh `prototype` object.
++    pub prototype_object: Rc<crate::shape::Shape>,
++}
++
++impl FnShapes {
++    pub fn new(root: &Rc<crate::shape::Shape>) -> FnShapes {
++        use crate::value::PropertyKey;
++        let plain = root
++            .transition(PropertyKey::str("length"))
++            .transition(PropertyKey::str("name"));
++        FnShapes {
++            with_prototype: plain.transition(PropertyKey::str("prototype")),
++            plain,
++            prototype_object: root.transition(PropertyKey::str("constructor")),
++        }
++    }
+ }
+ 
+ impl Realm {
+@@ -355,7 +384,8 @@ impl Realm {
+             symbol_eval_vars: bare_symbol(24, "[[EvalVarsScope]]"),
+             lazy_sections: Vec::new(),
+             symbol_registry: indexmap::IndexMap::new(),
+-            shape_root: crate::shape::Shape::new_root(),
++            shape_root: crate::shape::Shape::thread_root(),
++            fn_shapes: std::cell::OnceCell::new(),
+         }
+     }
+ }
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index b493425..504ed03 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1348,6 +1348,7 @@ pub fn regify(
+             holder: std::cell::RefCell::new(None),
+             own_shape: std::cell::RefCell::new(None),
+             proto_shape: std::cell::RefCell::new(None),
++            ext: std::cell::RefCell::new(None),
+         })
+         .collect();
+     debug_assert_eq!(e.code.len(), e.costs.len());
+diff --git a/crates/chidori-js/src/shape.rs b/crates/chidori-js/src/shape.rs
+index 0494231..88b3c91 100644
+--- a/crates/chidori-js/src/shape.rs
++++ b/crates/chidori-js/src/shape.rs
+@@ -102,8 +102,29 @@ impl std::fmt::Debug for Shape {
+     }
+ }
+ 
++thread_local! {
++    /// The root every object on this thread is born under. One tree per
++    /// thread (not per realm) so objects created without a realm at hand —
++    /// built-in prototypes and constructors, functions, arrays — are shaped
++    /// too, and the inline caches can verify a prototype chain by shape
++    /// identity alone. A shape is only ever a key list, so sharing the tree
++    /// between realms shares nothing observable.
++    static THREAD_ROOT: Rc<Shape> = Shape::new_root();
++}
++
++/// Objects wider than this are stored in dictionary mode: a transition
++/// chain per key stops paying for itself (the global object, large
++/// namespace tables).
++const MAX_SHAPED_KEYS: usize = 128;
++
+ impl Shape {
+-    /// The empty root of a transition tree (one per realm, held by `Realm`).
++    /// This thread's shared root shape (see [`THREAD_ROOT`]).
++    pub fn thread_root() -> Rc<Shape> {
++        THREAD_ROOT.with(Rc::clone)
++    }
++
++    /// A fresh, private root (tests and tools; the engine uses
++    /// [`Shape::thread_root`]).
+     pub fn new_root() -> Rc<Shape> {
+         Rc::new(Shape {
+             parent: None,
+@@ -324,6 +345,6 @@ impl Shape {
+     /// an object used as a sparse array — dictionary mode fits better).
+     #[inline]
+     pub fn can_append(key: &PropertyKey, len: usize) -> bool {
+-        len < INDEX_KEY_BOUND || key.array_index().is_none()
++        len < MAX_SHAPED_KEYS && (len < INDEX_KEY_BOUND || key.array_index().is_none())
+     }
+ }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 7caa343..0ef1cba 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1207,9 +1207,35 @@ pub(crate) enum PropStorage {
+     Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
+ }
+ 
++thread_local! {
++    /// Bumped whenever a dictionary-mode object that an inline cache watches
++    /// (see `ObjectData::ic_watched`) gains or loses a key. Prototype-chain
++    /// caches that passed through such an object record the epoch they were
++    /// filled at and miss once it moves. Purely a cache-validity signal: it
++    /// is never observable and never serialized.
++    static DICT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
++}
++
++/// The current dictionary-watch epoch (see [`DICT_EPOCH`]).
++#[inline]
++pub fn dict_epoch() -> u64 {
++    DICT_EPOCH.with(|e| e.get())
++}
++
++#[cold]
++fn bump_dict_epoch() {
++    DICT_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
++}
++
+ impl Default for PropStorage {
++    /// Empty storage under the thread's shared root shape: every object is
++    /// born shaped and only a demoting edge (delete, index-key spam, very
++    /// wide objects) moves it to a private dictionary.
+     fn default() -> Self {
+-        PropStorage::Dict(crate::fxhash::FxIndexMap::default())
++        PropStorage::Shaped {
++            shape: crate::shape::Shape::thread_root(),
++            slots: Vec::new(),
++        }
+     }
+ }
+ 
+@@ -1347,6 +1373,12 @@ pub struct ObjectData {
+     /// scan); drift could only ever be toward `true`, which merely declines
+     /// a fast path — never toward an unsound `false`.
+     has_idx_keys: bool,
++    /// Set once an inline cache records this DICTIONARY-mode object as a
++    /// level of a prototype-chain lookup (see [`dict_epoch`]). A watched
++    /// object bumps the epoch whenever its key set changes, which is what
++    /// invalidates those caches. Never set on shaped objects — their shape
++    /// identity already pins the key set.
++    ic_watched: bool,
+     pub internal: Internal,
+     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
+     /// Boxed so the common no-privates object pays one pointer. Attached
+@@ -1362,6 +1394,7 @@ impl ObjectData {
+             props: PropStorage::default(),
+             extensible: true,
+             has_idx_keys: false,
++            ic_watched: false,
+             internal,
+             privates: None,
+         }
+@@ -1379,6 +1412,7 @@ impl ObjectData {
+             },
+             extensible: true,
+             has_idx_keys: false,
++            ic_watched: false,
+             internal: Internal::Ordinary,
+             privates: None,
+         }
+@@ -1406,6 +1440,7 @@ impl ObjectData {
+             props: PropStorage::Shaped { shape, slots },
+             extensible: true,
+             has_idx_keys,
++            ic_watched: false,
+             internal: Internal::Ordinary,
+             privates: None,
+         }
+@@ -1537,7 +1572,13 @@ impl ObjectData {
+     pub fn own_insert(&mut self, key: PropertyKey, prop: Property) -> Option<Property> {
+         self.has_idx_keys |= key.array_index().is_some();
+         match &mut self.props {
+-            PropStorage::Dict(m) => return m.insert(key, prop),
++            PropStorage::Dict(m) => {
++                let old = m.insert(key, prop);
++                if old.is_none() && self.ic_watched {
++                    bump_dict_epoch();
++                }
++                return old;
++            }
+             PropStorage::Shaped { shape, slots } => {
+                 if let Some(slot) = shape.lookup(&key) {
+                     // Replacing at an existing key keeps slot order in both
+@@ -1576,6 +1617,9 @@ impl ObjectData {
+             PropStorage::Dict(m) => m.shift_remove(key),
+             PropStorage::Shaped { .. } => unreachable!("demoted above"),
+         };
++        if self.ic_watched && removed.is_some() {
++            bump_dict_epoch();
++        }
+         if self.has_idx_keys && removed.is_some() {
+             // Deletes are rare and already O(n) (shift_remove); keep the
+             // flag exact by recounting.
+@@ -1627,6 +1671,41 @@ impl ObjectData {
+         }
+     }
+ 
++    /// Mark this dictionary-mode object as a level of a cached prototype-chain
++    /// lookup, so later key-set changes invalidate that cache. Returns
++    /// `false` (and marks nothing) for a shaped object.
++    #[inline]
++    pub fn watch_for_ic(&mut self) -> bool {
++        match &self.props {
++            PropStorage::Dict(_) => {
++                self.ic_watched = true;
++                true
++            }
++            PropStorage::Shaped { .. } => false,
++        }
++    }
++
++    /// Append a default data property by a CACHED shape transition: valid
++    /// only when the object is currently at `from`, and `to` is `from` plus
++    /// the key being added (the caller's cache established both). Returns
++    /// the value back when the object is no longer at `from`.
++    #[inline]
++    pub fn own_append_cached(
++        &mut self,
++        from: &Rc<crate::shape::Shape>,
++        to: &Rc<crate::shape::Shape>,
++        value: Value,
++    ) -> Result<(), Value> {
++        match &mut self.props {
++            PropStorage::Shaped { shape, slots } if Rc::ptr_eq(shape, from) => {
++                *shape = to.clone();
++                slots.push(Property::data(value));
++                Ok(())
++            }
++            _ => Err(value),
++        }
++    }
++
+     /// The property at slot `i` WITHOUT retrieving its key — for
+     /// shape-verified cache hits, where shape identity already pins the key
+     /// at every slot.
+@@ -1758,6 +1837,9 @@ impl ObjectData {
+     #[inline]
+     pub fn own_clear(&mut self) {
+         self.has_idx_keys = false;
++        if self.ic_watched {
++            bump_dict_epoch();
++        }
+         match &mut self.props {
+             PropStorage::Dict(m) => m.clear(),
+             PropStorage::Shaped { shape, slots } => {
+@@ -1772,6 +1854,9 @@ impl ObjectData {
+     #[inline]
+     pub fn set_props_map(&mut self, map: crate::fxhash::FxIndexMap<PropertyKey, Property>) {
+         self.has_idx_keys = map.keys().any(|k| k.array_index().is_some());
++        if self.ic_watched {
++            bump_dict_epoch();
++        }
+         self.props = PropStorage::Dict(map);
+     }
+ 
+@@ -1782,6 +1867,9 @@ impl ObjectData {
+     #[inline]
+     pub fn take_props_values(&mut self) -> PropsIntoValues {
+         self.has_idx_keys = false;
++        if self.ic_watched {
++            bump_dict_epoch();
++        }
+         match std::mem::take(&mut self.props) {
+             PropStorage::Dict(m) => PropsIntoValues::Dict(m.into_values()),
+             PropStorage::Shaped { slots, .. } => PropsIntoValues::Slots(slots.into_iter()),
+-- 
+2.43.0
+

@@ -1,0 +1,113 @@
+From 6d4a303a76d8d845bf13cfa0087b3e10cb83882a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 01:05:29 +0000
+Subject: [PATCH 2/3] engine: hash the cycle collector's address tables with
+ one multiply
+
+Every table in collect_cycles is keyed by an allocation address, but they
+used std's default SipHash, which was a fifth of all instructions on
+allocation-heavy runs (callgrind: closure-creation loop 20%, linked-node
+construction 12%). A single-multiply hasher with the halves swapped (heap
+addresses are aligned) replaces it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/gc.rs | 46 +++++++++++++++++++++++++++++--------
+ 1 file changed, 37 insertions(+), 9 deletions(-)
+
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index d252e1c..f1d013a 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -51,8 +51,6 @@
+ //! cannot see its operand stack.
+ 
+ use std::cell::RefCell;
+-use std::collections::HashMap;
+-use std::collections::HashSet;
+ use std::rc::Rc;
+ 
+ use crate::value::{
+@@ -60,6 +58,36 @@ use crate::value::{
+ };
+ use crate::vm::{Completion, Frame, GeneratorState, PromiseState, Reaction, Vm};
+ 
++/// Hasher for the collector's address-keyed tables. Every key is one
++/// `usize` (an allocation address), so a single multiply does the job; the
++/// default SipHash cost a fifth of all instructions on allocation-heavy
++/// runs. The halves are swapped because heap addresses are aligned: the
++/// product's well-mixed high bits must land where the table takes its
++/// bucket index from.
++#[derive(Default)]
++struct AddrHasher(u64);
++
++impl std::hash::Hasher for AddrHasher {
++    #[inline]
++    fn write(&mut self, bytes: &[u8]) {
++        for &b in bytes {
++            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++        }
++    }
++    #[inline]
++    fn write_usize(&mut self, n: usize) {
++        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
++    }
++    #[inline]
++    fn finish(&self) -> u64 {
++        self.0.rotate_left(32)
++    }
++}
++
++type AddrBuild = std::hash::BuildHasherDefault<AddrHasher>;
++type HashMap<K, V> = std::collections::HashMap<K, V, AddrBuild>;
++type HashSet<K> = std::collections::HashSet<K, AddrBuild>;
++
+ /// Minimum allocations between automatic collections. The auto threshold is
+ /// re-armed to `max(GC_AUTO_FLOOR, live)` after every collection, so a scan
+ /// (which is O(live)) happens at most once per that many allocations —
+@@ -157,8 +185,8 @@ impl Vm {
+             .iter()
+             .map(|o| Rc::strong_count(&o.0) as isize - 1)
+             .collect();
+-        let mut seen_cells: HashSet<usize> = HashSet::new();
+-        let mut seen_frames: HashSet<usize> = HashSet::new();
++        let mut seen_cells: HashSet<usize> = HashSet::default();
++        let mut seen_frames: HashSet<usize> = HashSet::default();
+         // Host-shared cells: pre-seeding marks them "already counted", so the
+         // inner edge is never subtracted and the contents stay rooted.
+         let mut root_values: Vec<Value> = Vec::new();
+@@ -197,7 +225,7 @@ impl Vm {
+         // object that happens not to be registered), with a pointer-keyed
+         // visited set and fresh cell/frame memoization (a memoized cell's
+         // contents are marked on its first visit, so sharing is safe here).
+-        let mut visited: HashSet<usize> = HashSet::new();
++        let mut visited: HashSet<usize> = HashSet::default();
+         let mut work: Vec<JsObject> = Vec::new();
+         for (i, o) in live.iter().enumerate() {
+             if gc_refs[i] > 0 {
+@@ -209,8 +237,8 @@ impl Vm {
+                 work.push(o.clone());
+             }
+         }
+-        let mut mark_cells: HashSet<usize> = HashSet::new();
+-        let mut mark_frames: HashSet<usize> = HashSet::new();
++        let mut mark_cells: HashSet<usize> = HashSet::default();
++        let mut mark_frames: HashSet<usize> = HashSet::default();
+         // Ephemeron worklist: `(key ptr, value)` for every entry of every
+         // LIVE WeakMap whose key is an object. The value is marked only once
+         // its key is marked (spec ephemeron semantics: a WeakMap entry keeps
+@@ -292,8 +320,8 @@ impl Vm {
+         // candidates only (plus live weak-collection entries), not the heap.
+         let mut in_edges: Vec<isize> = vec![0; live.len()];
+         {
+-            let mut vseen_cells: HashSet<usize> = HashSet::new();
+-            let mut vseen_frames: HashSet<usize> = HashSet::new();
++            let mut vseen_cells: HashSet<usize> = HashSet::default();
++            let mut vseen_frames: HashSet<usize> = HashSet::default();
+             let marked_view = &marked;
+             let index_view = &index;
+             let mut count_edge = |t: &JsObject| {
+-- 
+2.43.0
+
