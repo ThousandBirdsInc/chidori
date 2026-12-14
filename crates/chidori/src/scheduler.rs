@@ -34,7 +34,7 @@ use crate::tools::ToolRegistry;
 /// Sized by measurement against the DEBUG build, which is the binding
 /// constraint: an unoptimized interpreter frame costs ~35 KiB of native
 /// stack, roughly 10x its release counterpart, because every arm-local in the
-/// big dispatch matches gets its own slot. At 128 MiB the depth guard fires
+/// big dispatch matches gets its own slot. At 128 MiB the depth guard fired
 /// its catchable RangeError through ~3000 frames — comfortably past the 2000
 /// default — while release clears 16000.
 ///
@@ -44,7 +44,11 @@ use crate::tools::ToolRegistry;
 /// `default_depth_recursion_throws_not_aborts` began aborting the test
 /// process instead of throwing. Release was never affected — it keeps an 8x
 /// margin — so no shipped binary carried this.
-pub const JS_THREAD_STACK_BYTES: usize = 128 * 1024 * 1024;
+///
+/// Raised from 128 MiB when the register loop's cheaper value copies and
+/// in-place operand reads took a debug frame to ~45 KiB: 3000 frames then
+/// need ~135 MiB. 192 MiB leaves room for a 65 KiB frame at that depth.
+pub const JS_THREAD_STACK_BYTES: usize = 192 * 1024 * 1024;
 
 /// Build the process's tokio runtime. Exactly `tokio::runtime::Runtime::new()`
 /// plus [`JS_THREAD_STACK_BYTES`]-sized threads: agent JS executes on this

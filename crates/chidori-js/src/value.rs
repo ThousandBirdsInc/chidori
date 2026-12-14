@@ -615,7 +615,7 @@ impl PartialEq for JsString {
     /// The inline-vs-inline case — short property names, which is nearly
     /// every key compare of a shape walk — is decided here, in the caller;
     /// everything else goes out of line.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
@@ -815,7 +815,7 @@ pub enum Value {
 pub struct Taken(std::mem::ManuallyDrop<Value>);
 
 impl Taken {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn new(v: Value) -> Taken {
         Taken(std::mem::ManuallyDrop::new(v))
     }
@@ -823,14 +823,14 @@ impl Taken {
 
 impl std::ops::Deref for Taken {
     type Target = Value;
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn deref(&self) -> &Value {
         &self.0
     }
 }
 
 impl Drop for Taken {
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn drop(&mut self) {
         if self.0.is_counted() {
             let v = std::mem::replace(&mut self.0, std::mem::ManuallyDrop::new(Value::Undefined));
@@ -842,7 +842,7 @@ impl Drop for Taken {
 impl Clone for Value {
     /// Objects, numbers and the other immediates are plain copies, tested
     /// for inline; only the reference-counted variants take the call.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn clone(&self) -> Value {
         match self {
             Value::Object(o) => Value::Object(*o),
@@ -874,14 +874,14 @@ impl Value {
 
     /// Whether dropping this value does anything (it owns a reference
     /// count). Everything else may be overwritten or forgotten freely.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn is_counted(&self) -> bool {
         matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_))
     }
 
     /// `*slot = v` without the out-of-line drop call when the old value
     /// owns nothing.
-    #[inline(always)]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn put(slot: &mut Value, v: Value) {
         let old = std::mem::replace(slot, v);
         if old.is_counted() {
