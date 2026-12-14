@@ -337,9 +337,40 @@ pub struct IcEntry {
     pub own_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
     /// As `own_shape`, for the prototype holder's `proto_slot`.
     pub proto_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+    /// The address of `own_shape`'s shape (0 when none), so a hit is one
+    /// load and compare. The `Rc` above keeps the address from being
+    /// reused while it is cached; the two are only ever set together
+    /// ([`IcEntry::set_own_shape`]).
+    pub own_id: std::cell::Cell<usize>,
+    /// As `own_id`, for `proto_shape`.
+    pub proto_id: std::cell::Cell<usize>,
     /// Polymorphic caches for everything the monomorphic fields above do
     /// not cover; allocated on a site's first such access. See [`IcExt`].
     pub ext: std::cell::RefCell<Option<Box<IcExt>>>,
+}
+
+impl IcEntry {
+    #[inline]
+    pub fn set_own_shape(&self, s: Option<Rc<crate::shape::Shape>>) {
+        self.own_id
+            .set(s.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize));
+        *self.own_shape.borrow_mut() = s;
+    }
+    #[inline]
+    pub fn set_proto_shape(&self, s: Option<Rc<crate::shape::Shape>>) {
+        self.proto_id
+            .set(s.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize));
+        *self.proto_shape.borrow_mut() = s;
+    }
+    /// Whether `s` is the cached own shape.
+    #[inline(always)]
+    pub fn own_is(&self, s: &Rc<crate::shape::Shape>) -> bool {
+        Rc::as_ptr(s) as usize == self.own_id.get()
+    }
+    #[inline(always)]
+    pub fn proto_is(&self, s: &Rc<crate::shape::Shape>) -> bool {
+        Rc::as_ptr(s) as usize == self.proto_id.get()
+    }
 }
 
 /// The polymorphic part of an inline-cache site.

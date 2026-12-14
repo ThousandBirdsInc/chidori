@@ -423,6 +423,16 @@ impl JsString {
         }
     }
     /// Canonical well-formed WTF-8 bytes — the basis for equality and hashing.
+    /// Content comparison with a Rust string, without validating an inline
+    /// string as UTF-8 first (which `as_str` must do).
+    #[inline]
+    pub fn is_str(&self, s: &str) -> bool {
+        match &self.0 {
+            Repr::Inline { meta, buf } => &buf[..inline_len(*meta)] == s.as_bytes(),
+            Repr::Utf8(u, _) => u.as_bytes() == s.as_bytes(),
+            _ => self.as_str() == s,
+        }
+    }
     pub fn wtf8_bytes(&self) -> &[u8] {
         match &self.0 {
             Repr::Inline { meta, buf } => &buf[..inline_len(*meta)],
@@ -748,13 +758,8 @@ impl fmt::Debug for JsObject {
     }
 }
 
-/// A JS value. `Clone` is cheap for all variants (scalars or `Rc` bumps).
-// (A hand-written `Clone` with an inline immediate fast path was measured
-// 2026-10-21 and rejected: on object-glue code most cloned registers hold
-// strings/objects, so the inline tag test only preceded the same call, and
-// the hot loop grew by more than the immediate clones saved — +1.8%
-// instructions on mixed_helpers, +4% on array_hof.)
-#[derive(Clone)]
+/// A JS value. `Clone` is cheap for all variants (scalars, handle copies, or
+/// `Rc` bumps); see the hand-written impl below.
 // The primitive representation (RFC 2195: tag byte + union of C-laid-out
 // variant structs) pins the layout the `jit` feature's dense-element fast
 // path reads: the tag at byte 0 (`Value::JIT_NUMBER_TAG`) and a `Number`'s
@@ -786,7 +791,58 @@ pub enum Value {
     Hole = 9,
 }
 
+impl Clone for Value {
+    /// Objects, numbers and the other immediates are plain copies, tested
+    /// for inline; only the reference-counted variants take the call.
+    #[inline(always)]
+    fn clone(&self) -> Value {
+        match self {
+            Value::Object(o) => Value::Object(*o),
+            Value::Number(n) => Value::Number(*n),
+            Value::Undefined => Value::Undefined,
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(*b),
+            _ => self.clone_counted(),
+        }
+    }
+}
+
 impl Value {
+    #[inline(never)]
+    fn clone_counted(&self) -> Value {
+        match self {
+            Value::String(s) => Value::String(s.clone()),
+            Value::Symbol(s) => Value::Symbol(s.clone()),
+            Value::BigInt(b) => Value::BigInt(b.clone()),
+            Value::Uninitialized => Value::Uninitialized,
+            Value::Hole => Value::Hole,
+            Value::Object(o) => Value::Object(*o),
+            Value::Number(n) => Value::Number(*n),
+            Value::Undefined => Value::Undefined,
+            Value::Null => Value::Null,
+            Value::Bool(b) => Value::Bool(*b),
+        }
+    }
+
+    /// Whether dropping this value does anything (it owns a reference
+    /// count). Everything else may be overwritten or forgotten freely.
+    #[inline(always)]
+    pub fn is_counted(&self) -> bool {
+        matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_))
+    }
+
+    /// `*slot = v` without the out-of-line drop call when the old value
+    /// owns nothing.
+    #[inline(always)]
+    pub fn put(slot: &mut Value, v: Value) {
+        let old = std::mem::replace(slot, v);
+        if old.is_counted() {
+            drop(old);
+        } else {
+            std::mem::forget(old);
+        }
+    }
+
     /// The `jit` tier's raw dense-element contract (see `crate::jit`): the
     /// `#[repr(u8)]` tag value of [`Value::Number`], read by compiled code
     /// to test a dense slot before loading its payload. Must match the

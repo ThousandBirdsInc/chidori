@@ -49,6 +49,21 @@ pub(crate) enum ChainHit {
     Miss,
 }
 
+/// [`plain_name`] for a key held as a `JsString`: decided from the first byte
+/// for the common identifier-like key, without validating it as UTF-8.
+#[inline]
+fn plain_key(name: &JsString) -> bool {
+    if name.is_str("length") {
+        return false;
+    }
+    match name.wtf8_bytes().first() {
+        Some(c) if c.is_ascii_digit() || matches!(*c, b'-' | b'I' | b'N') => {
+            plain_name(name.as_str())
+        }
+        _ => true,
+    }
+}
+
 /// Whether `name` has only ordinary own-property behavior on every object
 /// kind (so a chain walk may treat every non-Proxy level as a plain map).
 #[inline]
@@ -341,7 +356,7 @@ impl Vm {
         ic: &IcEntry,
     ) -> Result<Value, Value> {
         let key = PropertyKey::Str(name.clone());
-        if !plain_name(name.as_str()) || !fillable(ic) {
+        if !plain_key(name) || !fillable(ic) {
             return self.get_prop(receiver, &key);
         }
         let mut levels = Vec::new();

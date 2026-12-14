@@ -2556,6 +2556,8 @@ impl Compiler {
                     holder: std::cell::RefCell::new(None),
                     own_shape: std::cell::RefCell::new(None),
                     proto_shape: std::cell::RefCell::new(None),
+                    own_id: std::cell::Cell::new(0),
+                    proto_id: std::cell::Cell::new(0),
                     ext: std::cell::RefCell::new(None),
                 })
                 .collect(),

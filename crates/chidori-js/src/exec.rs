@@ -4433,7 +4433,7 @@ impl Vm {
         // `str.length`: answered from the string itself (the key has exotic
         // behavior, so the caches below never hold it).
         if let Value::String(st) = obj {
-            if name.as_str() == "length" {
+            if name.is_str("length") {
                 return Ok(Value::Number(st.len_utf16() as f64));
             }
         }
@@ -4451,13 +4451,13 @@ impl Vm {
                 // answered directly from the dense Vec, mirroring
                 // `get_from_object`'s array arm (a reified `length` can
                 // only live in `props`, which is empty here).
-                if is_arr && b.own_is_empty() && name.as_str() == "length" {
+                if is_arr && b.own_is_empty() && name.is_str("length") {
                     if let Internal::Array(a) = &b.internal {
                         return Ok(Value::Number(a.len() as f64));
                     }
                 }
                 let plain_key = !is_arr
-                    || (name.as_str() != "length"
+                    || (!name.is_str("length")
                         && crate::value::canonical_index(name.as_str()).is_none());
                 if (is_ord || is_arr) && plain_key {
                     // Own-property hit: never touches the holder cell.
@@ -4468,10 +4468,7 @@ impl Vm {
                         // can differ (attributes live per-object), checked
                         // as before. Dictionary-mode receivers keep the
                         // key-verified slot hint unchanged.
-                        let shape_ok = match (b.own_shape(), &*ic.own_shape.borrow()) {
-                            (Some(s), Some(c)) => Rc::ptr_eq(c, s),
-                            _ => false,
-                        };
+                        let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
                         if shape_ok {
                             if let Some(prop) = b.own_prop_at(ic.own_slot.get() as usize) {
                                 if let PropertyKind::Data { value, .. } = &prop.kind {
@@ -4503,10 +4500,7 @@ impl Vm {
                                 // Holder identity is already verified; a
                                 // shape-verified slot replaces the key
                                 // compare when the holder is shaped.
-                                let shape_ok = match (hb.own_shape(), &*ic.proto_shape.borrow()) {
-                                    (Some(s), Some(c)) => Rc::ptr_eq(c, s),
-                                    _ => false,
-                                };
+                                let shape_ok = hb.own_shape().is_some_and(|s| ic.proto_is(s));
                                 if shape_ok {
                                     if let Some(prop) = hb.own_prop_at(ic.proto_slot.get() as usize)
                                     {
@@ -4537,17 +4531,15 @@ impl Vm {
                     // A site whose monomorphic cache already holds ANOTHER
                     // shape keeps it: this receiver goes to the polymorphic
                     // entries below instead of evicting it on every visit.
-                    let mono_taken = match (b.own_shape(), &*ic.own_shape.borrow()) {
-                        (Some(s), Some(c)) => !Rc::ptr_eq(c, s),
-                        _ => false,
-                    };
+                    let mono_taken =
+                        ic.own_id.get() != 0 && b.own_shape().is_some_and(|s| !ic.own_is(s));
                     let key = PropertyKey::Str(name.clone());
                     if is_ord && !mono_taken {
                         if let Some((idx, _, prop)) = b.own_get_full(&key) {
                             if let PropertyKind::Data { value, .. } = &prop.kind {
                                 ic.own_slot.set(idx as u32);
                                 let v = value.clone();
-                                *ic.own_shape.borrow_mut() = b.own_shape().cloned();
+                                ic.set_own_shape(b.own_shape().cloned());
                                 return Ok(v);
                             }
                         }
@@ -4563,7 +4555,7 @@ impl Vm {
                                         ic.proto_slot.set(idx as u32);
                                         let v = value.clone();
                                         let holder_obj = *p;
-                                        *ic.proto_shape.borrow_mut() = pb.own_shape().cloned();
+                                        ic.set_proto_shape(pb.own_shape().cloned());
                                         drop(pb);
                                         *ic.holder.borrow_mut() = Some(holder_obj);
                                         return Ok(v);
@@ -4619,10 +4611,7 @@ impl Vm {
                 if matches!(b.internal, Internal::Ordinary) {
                     // Shape-verified write (docs §3.3): pointer compare, then
                     // the same writable-data-kind check as before.
-                    let shape_ok = match (b.own_shape(), &*ic.own_shape.borrow()) {
-                        (Some(s), Some(c)) => Rc::ptr_eq(c, s),
-                        _ => false,
-                    };
+                    let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
                     if shape_ok {
                         if let Some(prop) = b.own_prop_at_mut(ic.own_slot.get() as usize) {
                             if let PropertyKind::Data {
@@ -4659,10 +4648,8 @@ impl Vm {
                     }
                     let key = PropertyKey::Str(name.clone());
                     let new_shape = b.own_shape().cloned();
-                    let mono_taken = match (&new_shape, &*ic.own_shape.borrow()) {
-                        (Some(s), Some(c)) => !Rc::ptr_eq(c, s),
-                        _ => false,
-                    };
+                    let mono_taken =
+                        ic.own_id.get() != 0 && new_shape.as_ref().is_some_and(|s| !ic.own_is(s));
                     let mut absent = true;
                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
                         absent = false;
@@ -4676,7 +4663,7 @@ impl Vm {
                                 Some(s) if mono_taken => Self::set_own_fill(ic, s, idx as u32),
                                 s => {
                                     ic.own_slot.set(idx as u32);
-                                    *ic.own_shape.borrow_mut() = s;
+                                    ic.set_own_shape(s);
                                 }
                             }
                             return Ok(value);
@@ -5710,9 +5697,10 @@ impl Vm {
                 }};
             }
             macro_rules! wr {
-                ($i:expr, $v:expr) => {
-                    frame.locals[$i as usize] = $v
-                };
+                ($i:expr, $v:expr) => {{
+                    let v = $v;
+                    Value::put(&mut frame.locals[$i as usize], v)
+                }};
             }
             // Borrow-or-take operand read for ops whose helper takes the
             // operand by REFERENCE: a live register is borrowed in place (no
