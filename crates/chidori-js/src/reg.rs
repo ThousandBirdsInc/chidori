@@ -117,8 +117,9 @@ pub struct RegProto {
     /// the frame's argument buffer and copying each one out. `None` when
     /// anything else can observe the arguments (`arguments`, a rest
     /// parameter, a later or out-of-order read) or the run is a jump target.
-    /// The skipped ops carry budget units, so a call under an op budget
-    /// takes the ordinary entry and charges them as usual.
+    /// The skipped ops carry budget units: a call under an op budget charges
+    /// their exact total before binding, and takes the ordinary entry when
+    /// the budget cannot cover it.
     pub direct_args: Option<Box<[u16]>>,
     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
     /// indexed by the op's `ic` payload. Same key-verified discipline as

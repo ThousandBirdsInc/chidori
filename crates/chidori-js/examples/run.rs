@@ -10,6 +10,15 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     let mut e = Engine::new();
+    // CHIDORI_RUN_OP_BUDGET=<n> installs an op budget, as every production
+    // agent run has (the runtime's default is 5e9): budgeted execution
+    // counts each op and keeps the unboxed kernel tiers off.
+    if let Some(n) = std::env::var("CHIDORI_RUN_OP_BUDGET")
+        .ok()
+        .and_then(|v| v.parse().ok())
+    {
+        e.vm.op_budget = Some(n);
+    }
     // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
     let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
         Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),

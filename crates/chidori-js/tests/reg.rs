@@ -446,6 +446,14 @@ fn op_budget_sweep_differential() {
             console.log("i" + i + ":" + s);
         }
         s += o.m();
+        // Direct calls whose arguments are bound without running the
+        // parameter loads: their units are charged in one step, and a
+        // budget that cannot cover them must die inside the callee exactly
+        // where the stack tier's does (short, exact and surplus arity).
+        function add3(a, b, c) { return a + b + (c === undefined ? 1 : c); }
+        s += add3(1, 2);
+        s += add3(1, 2, 3);
+        s += add3(1, 2, 3, tag(9));
         const t = s > 3 ? "hi" : "lo";
         try { null.x; } catch (e) { console.log("caught"); }
         console.log("end:" + t + s);

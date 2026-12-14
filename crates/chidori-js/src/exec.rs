@@ -7038,17 +7038,32 @@ impl Vm {
         self.init_frame(&mut callee, bf, this, Value::Undefined);
         let direct = {
             let Frame { func, locals, .. } = &mut *callee;
-            match func
-                .proto
-                .get()
-                .reg
-                .as_ref()
-                .and_then(|r| r.direct_args.as_deref())
-            {
+            let reg = func.proto.get().reg.as_ref();
+            // Under an op budget the skipped argument loads are still paid
+            // for: their exact units are charged here, in one step. If the
+            // budget cannot cover them the call takes the ordinary entry, so
+            // the budget runs out on exactly the op it would have.
+            let budget_ok = match (self.op_budget.as_mut(), reg) {
+                (None, _) => true,
+                (Some(budget), Some(r)) => match r.direct_args.as_deref() {
+                    Some(dsts) if !uses_arguments => {
+                        let units: u64 = r.costs[..dsts.len()].iter().map(|&c| u64::from(c)).sum();
+                        if *budget >= units {
+                            *budget -= units;
+                            true
+                        } else {
+                            false
+                        }
+                    }
+                    _ => false,
+                },
+                (Some(_), None) => false,
+            };
+            match reg.and_then(|r| r.direct_args.as_deref()) {
                 // The arguments move straight into the parameter registers
                 // (see `RegProto::direct_args`); a missing one stays
                 // `undefined`, a surplus one is released below.
-                Some(dsts) if !uses_arguments && self.op_budget.is_none() => {
+                Some(dsts) if !uses_arguments && budget_ok => {
                     for (i, dst) in (at..at + argc).zip(dsts) {
                         let v = std::mem::replace(&mut caller.locals[i as usize], Value::Undefined);
                         Value::put(&mut locals[*dst as usize], v);
