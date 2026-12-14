@@ -37,6 +37,26 @@ fn run(src: &str, regs: bool) -> (bool, Vec<String>, String) {
 }
 
 const CORPUS: &[&str] = &[
+    // ---- `await` suspends and resumes a REGISTER frame (ROp::Await) ----
+    // Result lands in the await's destination; live temps and locals
+    // survive the suspension in the frame's registers.
+    "async function f(a) { const x = await a; const y = (await (x + 1)) * 2; return x + y; } f(20).then(function (v) { console.log(v); });",
+    // Await in argument and operand position: values evaluated BEFORE the
+    // await must still be there after it, in order.
+    "function g(a, b, c) { return a + '|' + b + '|' + c; } async function f() { let i = 0; return g(i++, await Promise.resolve(i++), i++) + [i, await 7, i + 1].join(','); } f().then(function (v) { console.log(v); });",
+    // A rejection is thrown AT the await: catch and finally in the same
+    // frame, then a rejection that escapes the function.
+    "async function f() { let log = ''; try { log += await Promise.resolve('a'); await Promise.reject(new TypeError('boom')); log += 'never'; } catch (e) { log += e.name + ':' + e.message; } finally { log += '|fin'; } return log; } f().then(function (v) { console.log(v); }); async function g() { try { await Promise.reject(1); } finally { console.log('g-fin'); } } g().catch(function (e) { console.log('escaped', e); });",
+    // Awaits in loops, interleaved between two activations of one function.
+    "async function f(tag, n) { let s = 0; for (let i = 0; i < n; i++) { s += await i; if (i % 2) { console.log(tag, i, s); } } return s; } f('a', 5).then(function (v) { console.log('a', v); }); f('b', 4).then(function (v) { console.log('b', v); });",
+    // Nested async calls, a thenable, and a non-promise operand.
+    "async function inner(x) { await null; return x * 2; } async function outer() { const a = await inner(1); const b = await { then: function (r) { r(a + 1); } }; const c = await inner(await inner(b)); return [a, b, c]; } outer().then(function (v) { console.log(v.join(',')); });",
+    // Closures captured before an await observe writes made after it; a
+    // return inside try runs finally across a suspension.
+    "async function f() { let n = 1; const get = function () { return n; }; await 0; n = 5; try { return get() + (await 10); } finally { console.log('fin', n); } } f().then(function (v) { console.log(v); });",
+    // `this`, arguments and default parameters across a suspension.
+    "const o = { k: 3, m: async function (a, b = a * 2) { await 0; return this.k + a + b + arguments.length; } }; o.m(1).then(function (v) { console.log(v); }); (async () => { await 0; console.log(typeof this); })();",
+
     // typeof-dispatch over a DYING TEMP (call result), fused to TypeofBr: the
     // transplanted operand must not keep the take bit. Covers all eight
     // typeof names, the negated edge, and an operand that outlives the test.
@@ -668,8 +688,8 @@ fn structural_translation_pins() {
         assert!(ok, "{name}: `{needle}` not found:
 {src}");
     }
-    // Must NOT translate: with, direct eval, generators, suspending async
-    // bodies, `using` declarations, and super class wiring.
+    // Must NOT translate: with, direct eval, generators (async ones too),
+    // `using` declarations, and super class wiring.
     for (name, needle, src) in [
         (
             "with",
@@ -683,9 +703,9 @@ fn structural_translation_pins() {
         ),
         ("generator", "g", "function* g() { yield 1; } [...g()];"),
         (
-            "await",
-            "aw",
-            "async function aw() { return await 1; } aw();",
+            "async generator",
+            "ag",
+            "async function* ag() { yield await 1; } ag().next();",
         ),
         (
             "extends",
@@ -909,4 +929,28 @@ fn direct_argument_passing_matches_the_stack_tier() {
     assert_eq!(of("none"), Some(Some(0)));
     assert_eq!(of("rest"), Some(None));
     assert_eq!(of("usesArguments"), Some(None));
+}
+
+/// An async function with real awaits carries a register program, one
+/// `ROp::Await` per `await`: agent code is async from top to bottom, so
+/// without this the register tier never runs where durable runs spend their
+/// time.
+#[test]
+fn awaits_translate_to_register_suspensions() {
+    let proto = compile_script_regs(
+        "async function f(a) { const x = await a; return x + (await 1); }",
+        true,
+    )
+    .expect("compiles");
+    let mut awaits = 0;
+    walk_protos(&proto, &mut |p| {
+        if let Some(reg) = &p.reg {
+            awaits += reg
+                .code
+                .iter()
+                .filter(|op| matches!(op, chidori_js::reg::ROp::Await { .. }))
+                .count();
+        }
+    });
+    assert_eq!(awaits, 2, "each await is one register suspension point");
 }

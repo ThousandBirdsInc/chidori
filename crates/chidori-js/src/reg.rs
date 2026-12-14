@@ -401,6 +401,16 @@ pub enum ROp {
         dst: u16,
         src: u16,
     },
+    /// Mirror of `Op::Await`: suspend the frame on the value in `src`. The
+    /// frame leaves the register loop whole (`Flow::Suspend`) with `ip` at
+    /// the op after this one; when it is resumed the awaited result is
+    /// written to `dst` and execution continues there. A rejection is
+    /// delivered as a throw at this op. Registers are the frame's `locals`,
+    /// so everything live across the suspension is already in the frame.
+    Await {
+        dst: u16,
+        src: u16,
+    },
     Cmp {
         cmp: CmpOp,
         dst: u16,
@@ -764,7 +774,7 @@ fn effect(op: &Op) -> Option<(u32, u32)> {
         ReturnUndefined | ThrowConstAssign => (0, 0),
         Add | Sub | Mul | Div | Mod | Pow | BitAnd | BitOr | BitXor | Shl | Shr | UShr => (2, 1),
         Neg | Pos | ToNumeric | Inc | Dec | BitNot | Not | TypeofExpr | ToPropertyKey
-        | ToStringOp => (1, 1),
+        | ToStringOp | Await => (1, 1),
         Eq | Ne | StrictEq | StrictNe | Lt | Le | Gt | Ge | InstanceOf => (2, 1),
         Jump(_) => (0, 0),
         JumpIfTrue(_) | JumpIfFalse(_) => (1, 0),
@@ -2497,6 +2507,12 @@ impl Emitter<'_> {
             TypeofExpr => self.unary(RUnary::Typeof),
             ToPropertyKey => self.unary(RUnary::ToKey),
             ToStringOp => self.unary(RUnary::ToStr),
+            Await => {
+                let src = self.pop_reg_take();
+                let dst = self.dst();
+                self.push_def(ROp::Await { dst, src });
+                self.push_temp();
+            }
 
             // ---- comparison ----
             Eq => self.cmp(CmpOp::Eq),

@@ -3975,9 +3975,13 @@ impl Vm {
             // under a budget. The debug-assert documents the resumed-frame
             // invariant.
             debug_assert!(
-                frame.ip <= reg.direct_args.as_ref().map_or(0, |d| d.len())
-                    && frame.pending_throw.is_none()
-                    && frame.pending_return.is_none()
+                frame.pending_return.is_none()
+                    && (frame.ip <= reg.direct_args.as_ref().map_or(0, |d| d.len())
+                        && frame.pending_throw.is_none()
+                        || matches!(
+                            reg.code.get(frame.ip.wrapping_sub(1)),
+                            Some(crate::reg::ROp::Await { .. })
+                        ))
             );
             self.run_reg_frame(frame, &proto, reg)
         } else {
@@ -5755,6 +5759,48 @@ impl Vm {
                     .expect("register window")
             };
         }
+        // A direct call that bound the parameters itself enters past the
+        // argument loads (`RegProto::direct_args`); a frame resumed after an
+        // `await` enters at the op after its `ROp::Await`; every other entry
+        // is 0.
+        let mut pc: usize = frame.ip;
+        // Resuming a suspended frame (mirror of the stack loop's prologue):
+        // the awaited result arrives on the otherwise unused operand stack
+        // (`resume_frame`) and belongs in the await's destination register;
+        // a rejection arrives as `pending_throw` and is raised at the await.
+        // Only `await` suspends a register frame, so `pending_return` (a
+        // generator's `.return()`) never reaches one.
+        debug_assert!(frame.pending_return.is_none());
+        if let Some(e) = frame.pending_throw.take() {
+            let at = reg.pos.get(pc.saturating_sub(1)).copied();
+            match self.reg_do_completion(
+                &mut frame,
+                proto.num_locals as usize,
+                Completion::Throw(e),
+                at,
+            ) {
+                Ok(RegCtl::Jump(t)) => pc = t,
+                Ok(RegCtl::Return(v)) => {
+                    if let Some(p) = &self.module_capture_proto {
+                        if Rc::ptr_eq(proto, p) {
+                            self.module_capture = Some(frame.cells.clone());
+                        }
+                    }
+                    done!(Flow::Return(v));
+                }
+                Err(e) => {
+                    self.throw_pos = frame.unwind_pos.take().or(at);
+                    done!(Flow::Throw(e))
+                }
+            }
+        } else if let Some(v) = frame.stack.pop() {
+            match reg.code.get(pc.wrapping_sub(1)) {
+                Some(ROp::Await { dst, .. }) => {
+                    Value::put(&mut frame.locals[*dst as usize & RM], v);
+                }
+                _ => unreachable!("a register frame is resumed only at an await"),
+            }
+        }
         let mut regs = win!();
         // Budget + cooperative cancellation mirror the stack loop's
         // `counting` protocol (one predicted branch when neither is
@@ -5772,9 +5818,6 @@ impl Vm {
         // `frame.func.proto.consts` was three dependent loads plus a call.
         let consts = &proto.consts[..];
         let num_locals = proto.num_locals as usize;
-        // A direct call that bound the parameters itself enters past the
-        // argument loads (`RegProto::direct_args`); every other entry is 0.
-        let mut pc: usize = frame.ip;
         // Branch to `target`; a backward branch (a loop back-edge) is a
         // safepoint. Everything live is in the frame at a branch op.
         macro_rules! jump {
@@ -5955,6 +5998,18 @@ impl Vm {
                 // head via the cost table; the op itself runs nothing.
                 ROp::Charge => {}
                 ROp::Mov { dst, src } => wr!(*dst, rd!(*src)),
+                ROp::Await { src, .. } => {
+                    let v = rd!(*src);
+                    // The frame leaves whole, at its exact size (the pooled
+                    // window's unused tail is not part of a suspended frame,
+                    // so an image of it does not depend on the pool).
+                    frame.ip = pc;
+                    frame.locals.truncate(reg.num_regs as usize);
+                    return Flow::Suspend(Suspension {
+                        frame,
+                        kind: SuspendKind::Await(v),
+                    });
+                }
                 ROp::Const { dst, idx } => wr!(*dst, const_of(consts, *idx)),
                 ROp::Undef { dst } => wr!(*dst, Value::Undefined),
                 ROp::Null { dst } => wr!(*dst, Value::Null),
