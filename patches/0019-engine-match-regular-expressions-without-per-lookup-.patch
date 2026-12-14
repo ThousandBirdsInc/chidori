@@ -1,0 +1,77 @@
+From bfc677c59545efd9a45d714703095c645b63d7dc Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 10:07:52 +0000
+Subject: [PATCH 19/19] engine: match regular expressions without per-lookup
+ and per-position allocations
+
+The compiled-regex cache built two owned strings for every lookup, and
+the matcher allocated a fresh capture buffer for every start position it
+tried. The cache is now looked up by borrowed strings and the matcher
+clears one buffer per search.
+
+Console bundle, short workload: 5.846 -> 5.801 G instructions (-0.8%).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/regexp.rs | 21 +++++++++++++++------
+ 1 file changed, 15 insertions(+), 6 deletions(-)
+
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index a62d539..eeaf0da 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -99,23 +99,29 @@ pub fn regex_exec(
+ fn compile_cached(pattern: &str, flags: &str) -> Result<std::rc::Rc<Regex>, String> {
+     const CACHE_CAP: usize = 128;
+     thread_local! {
++        // pattern → the compiled regex for each flag string seen with it.
++        // Looked up by borrowed `&str`s, so a hit allocates nothing.
+         static REGEX_CACHE: std::cell::RefCell<
+-            std::collections::HashMap<(String, String), std::rc::Rc<Regex>>,
++            std::collections::HashMap<String, Vec<(String, std::rc::Rc<Regex>)>>,
+         > = std::cell::RefCell::new(std::collections::HashMap::new());
+     }
+     REGEX_CACHE.with(|cache| {
+         if let Some(re) = cache
+             .borrow()
+-            .get(&(pattern.to_string(), flags.to_string()))
++            .get(pattern)
++            .and_then(|by_flags| by_flags.iter().find(|(f, _)| f == flags))
+         {
+-            return Ok(re.clone());
++            return Ok(re.1.clone());
+         }
+         let re = std::rc::Rc::new(Regex::compile(pattern, flags)?);
+         let mut cache = cache.borrow_mut();
+-        if cache.len() >= CACHE_CAP {
++        if cache.len() >= CACHE_CAP && !cache.contains_key(pattern) {
+             cache.clear();
+         }
+-        cache.insert((pattern.to_string(), flags.to_string()), re.clone());
++        cache
++            .entry(pattern.to_string())
++            .or_default()
++            .push((flags.to_string(), re.clone()));
+         Ok(re)
+     })
+ }
+@@ -1493,11 +1499,14 @@ impl Regex {
+             stack_base,
+             exhausted: std::cell::Cell::new(false),
+         };
++        // One capture buffer for the whole search, cleared per start
++        // position (a failed attempt may leave captures behind).
++        let mut caps: Caps = vec![None; self.group_count + 1];
+         loop {
+             if at > input.len() {
+                 return Ok(None);
+             }
+-            let mut caps: Caps = vec![None; self.group_count + 1];
++            caps.fill(None);
+             let attempt = ctx.match_node(&self.root, at, &mut caps, &|pos, _caps| Some(pos));
+             // A blown budget poisons the whole attempt, whichever way it came
+             // out: a `None` may be a match we never got to, and a `Some` may
+-- 
+2.43.0
+
