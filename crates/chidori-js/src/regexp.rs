@@ -2510,60 +2510,40 @@ impl Vm {
             return Err(self.throw_syntax(&msg));
         }
         let source = if pattern.is_empty() { "(?:)" } else { pattern };
-        let o = self.alloc(ObjectData::new(
-            Some(self.realm.regexp_proto),
-            Internal::Ordinary,
-        ));
-        {
-            let mut b = o.borrow_mut();
+        // Every RegExp has the same four own slots in the same order, so the
+        // shape is resolved once per realm and each object is one slot-vec
+        // allocation — no per-key transition lookups.
+        let shape = match &self.realm.regexp_shape {
+            Some(s) => s.clone(),
+            None => {
+                let mut leaf = self.realm.shape_root.clone();
+                for k in [REGEXP_MARK, "[[Source]]", "[[Flags]]", "lastIndex"] {
+                    leaf = leaf.transition(PropertyKey::str(k));
+                }
+                self.realm.regexp_shape = Some(leaf.clone());
+                leaf
+            }
+        };
+        let hidden = |value: Value, writable: bool| Property {
+            kind: PropertyKind::Data { value, writable },
+            enumerable: false,
+            configurable: false,
+        };
+        let slots = vec![
             // Hidden brand marker.
-            b.own_insert(
-                PropertyKey::str(REGEXP_MARK),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::Bool(true),
-                        writable: false,
-                    },
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
+            hidden(Value::Bool(true), false),
             // Internal source/flags strings used by exec to re-parse per call.
-            b.own_insert(
-                PropertyKey::str("[[Source]]"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::str(source),
-                        writable: false,
-                    },
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
-            b.own_insert(
-                PropertyKey::str("[[Flags]]"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::str(flags),
-                        writable: false,
-                    },
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
+            hidden(Value::str(source), false),
+            hidden(Value::str(flags), false),
             // The writable lastIndex data property.
-            b.own_insert(
-                PropertyKey::str("lastIndex"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::Number(0.0),
-                        writable: true,
-                    },
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
-        }
+            hidden(Value::Number(0.0), true),
+        ];
+        let o = self.alloc(ObjectData::new_shaped_with(
+            Some(self.realm.regexp_proto),
+            shape,
+            slots,
+            false,
+        ));
         Ok(Value::Object(o))
     }
 }

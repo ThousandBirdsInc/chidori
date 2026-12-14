@@ -900,6 +900,7 @@ impl Trace for Realm {
             array_values,
             regexp_pristine,
             regexp_pristine_shape: _,
+            regexp_shape: _,
             string_char_code_at,
             builtin_iter_next,
             object_proto,

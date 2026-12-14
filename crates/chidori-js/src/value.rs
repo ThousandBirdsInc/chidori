@@ -612,7 +612,23 @@ impl JsString {
 }
 
 impl PartialEq for JsString {
+    /// The inline-vs-inline case — short property names, which is nearly
+    /// every key compare of a shape walk — is decided here, in the caller;
+    /// everything else goes out of line.
+    #[inline(always)]
     fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
+                a == b && ab == bb
+            }
+            _ => self.eq_general(other),
+        }
+    }
+}
+
+impl JsString {
+    #[inline(never)]
+    fn eq_general(&self, other: &Self) -> bool {
         // Pointer-equality fast path: strings are shared by `Rc`, and the hot
         // comparisons (property-map probes against bytecode-constant keys)
         // usually compare a clone of the very same allocation. Content equality
@@ -789,6 +805,38 @@ pub enum Value {
     /// the iteration/own-key machinery skips it; reading it yields `undefined`
     /// (via the prototype chain). It never escapes into user-observable values.
     Hole = 9,
+}
+
+/// A value an interpreter op moved out of a register and will let go of
+/// when the op ends. Dropping it releases a string/symbol/bigint and does
+/// nothing for anything else — the same rule as [`Value::put`] — so the
+/// usual case (a number, a boolean, an object handle) costs a tag test
+/// rather than an out-of-line drop call.
+pub struct Taken(std::mem::ManuallyDrop<Value>);
+
+impl Taken {
+    #[inline(always)]
+    pub fn new(v: Value) -> Taken {
+        Taken(std::mem::ManuallyDrop::new(v))
+    }
+}
+
+impl std::ops::Deref for Taken {
+    type Target = Value;
+    #[inline(always)]
+    fn deref(&self) -> &Value {
+        &self.0
+    }
+}
+
+impl Drop for Taken {
+    #[inline(always)]
+    fn drop(&mut self) {
+        if self.0.is_counted() {
+            let v = std::mem::replace(&mut self.0, std::mem::ManuallyDrop::new(Value::Undefined));
+            drop(std::mem::ManuallyDrop::into_inner(v));
+        }
+    }
 }
 
 impl Clone for Value {

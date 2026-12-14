@@ -3488,18 +3488,26 @@ impl Vm {
             .iter()
             .skip(used)
             .all(|v| matches!(v, Value::Undefined)));
-        for slot in frame.locals.iter_mut().take(used) {
+        let live = used.min(frame.locals.len());
+        for slot in &mut frame.locals[..live] {
+            // `put` releases a string/symbol/bigint and merely overwrites
+            // anything else (objects are traced, not counted), so the common
+            // leftovers — numbers, booleans, object handles — cost a tag
+            // test and a store instead of a drop-glue call.
             if !matches!(slot, Value::Undefined) {
-                *slot = Value::Undefined;
+                Value::put(slot, Value::Undefined);
             }
         }
-        for cell in frame.cells.drain(..) {
-            // A localized binding's slot is the shared placeholder (see
-            // `init_frame`): never poolable (its count is never 1), so skip
-            // the pool probe — this was one out-of-line call per cell per
-            // return, on every call of a function with localized bindings.
-            if !Rc::ptr_eq(&cell, &self.dummy_cell) {
-                self.recycle_cell(cell);
+        if !frame.cells.is_empty() {
+            for cell in frame.cells.drain(..) {
+                // A localized binding's slot is the shared placeholder (see
+                // `init_frame`): never poolable (its count is never 1), so
+                // skip the pool probe — this was one out-of-line call per
+                // cell per return, on every call of a function with
+                // localized bindings.
+                if !Rc::ptr_eq(&cell, &self.dummy_cell) {
+                    self.recycle_cell(cell);
+                }
             }
         }
         // Clears guarded by "already clear": each unconditional `= Undefined`
@@ -4473,6 +4481,9 @@ impl Vm {
                 return Ok(Value::Number(st.len_utf16() as f64));
             }
         }
+        // Set once the polymorphic entries were consulted (and missed) for
+        // this receiver, so the tail below does not walk them again.
+        let mut poly_missed = false;
         if let Value::Object(o) = obj {
             if let Some(ic) = ic {
                 let b = o.borrow();
@@ -4560,6 +4571,24 @@ impl Vm {
                             }
                         }
                     }
+                    // The polymorphic entries come BEFORE any refill attempt:
+                    // a site that settled on them (a method read off the
+                    // prototype of an object that has own fields, a second
+                    // shape, a getter) would otherwise pay a full — and
+                    // failing — own-property lookup on every visit before
+                    // reaching the entry that answers it.
+                    let poly = match ic.ext.borrow().as_deref() {
+                        Some(ext) => crate::ic::chain_lookup(o, ext),
+                        None => crate::ic::ChainHit::Miss,
+                    };
+                    match poly {
+                        crate::ic::ChainHit::Value(v) => return Ok(v),
+                        crate::ic::ChainHit::Getter(g) => {
+                            drop(b);
+                            return self.call(g, obj.clone(), &[]);
+                        }
+                        crate::ic::ChainHit::Miss => poly_missed = true,
+                    }
                     // Refill: own data property first (ordinary only),
                     // then a one-level proto data property when no own
                     // props can shadow.
@@ -4607,9 +4636,13 @@ impl Vm {
         // getters, absent keys, and non-plain-object receivers.
         if let Some(ic) = ic {
             if let Some(start) = self.lookup_start(obj) {
-                let hit = match ic.ext.borrow().as_deref() {
-                    Some(ext) => crate::ic::chain_lookup(&start, ext),
-                    None => crate::ic::ChainHit::Miss,
+                let hit = if poly_missed {
+                    crate::ic::ChainHit::Miss
+                } else {
+                    match ic.ext.borrow().as_deref() {
+                        Some(ext) => crate::ic::chain_lookup(&start, ext),
+                        None => crate::ic::ChainHit::Miss,
+                    }
                 };
                 return match hit {
                     crate::ic::ChainHit::Value(v) => Ok(v),
@@ -4655,7 +4688,7 @@ impl Vm {
                                 writable: true,
                             } = &mut prop.kind
                             {
-                                *slot = value.clone();
+                                Value::put(slot, value.clone());
                                 return Ok(value);
                             }
                         }
@@ -4669,7 +4702,7 @@ impl Vm {
                                     writable: true,
                                 } = &mut prop.kind
                                 {
-                                    *slot = value.clone();
+                                    Value::put(slot, value.clone());
                                     return Ok(value);
                                 }
                             }
@@ -4694,7 +4727,7 @@ impl Vm {
                             writable: true,
                         } = &mut prop.kind
                         {
-                            *slot = value.clone();
+                            Value::put(slot, value.clone());
                             match new_shape {
                                 Some(s) if mono_taken => Self::set_own_fill(ic, s, idx as u32),
                                 s => {
@@ -5751,11 +5784,11 @@ impl Vm {
                 ($i:expr, $slot:ident) => {{
                     let i = $i as usize;
                     if i & crate::reg::TAKE as usize != 0 {
-                        $slot = std::mem::replace(
+                        $slot = crate::value::Taken::new(std::mem::replace(
                             &mut frame.locals[i & !(crate::reg::TAKE as usize)],
                             Value::Undefined,
-                        );
-                        &$slot
+                        ));
+                        &*$slot
                     } else {
                         &frame.locals[i]
                     }
@@ -5768,18 +5801,18 @@ impl Vm {
                 ($a:expr, $b:expr, $ta:ident, $tb:ident) => {{
                     let (ia, ib) = ($a as usize, $b as usize);
                     $ta = if ia & crate::reg::TAKE as usize != 0 {
-                        Some(std::mem::replace(
+                        Some(crate::value::Taken::new(std::mem::replace(
                             &mut frame.locals[ia & !(crate::reg::TAKE as usize)],
                             Value::Undefined,
-                        ))
+                        )))
                     } else {
                         None
                     };
                     $tb = if ib & crate::reg::TAKE as usize != 0 {
-                        Some(std::mem::replace(
+                        Some(crate::value::Taken::new(std::mem::replace(
                             &mut frame.locals[ib & !(crate::reg::TAKE as usize)],
                             Value::Undefined,
-                        ))
+                        )))
                     } else {
                         None
                     };
@@ -5887,7 +5920,7 @@ impl Vm {
                     if matches!(slot, Value::Uninitialized) {
                         tdz_throw!();
                     }
-                    *slot = v;
+                    Value::put(slot, v);
                 }
                 ROp::InitLocalTdz { local } => wr!(*local, Value::Uninitialized),
                 ROp::IncLocal { local, dec } => {
@@ -5939,11 +5972,26 @@ impl Vm {
                 ROp::Arith { kind, dst, a, b } => {
                     // Number × Number inline (the generic `arith` call is the
                     // BigInt/coercion path).
-                    let (a, b) = (rd!(*a), rd!(*b));
-                    let r = if let (Value::Number(x), Value::Number(y)) = (&a, &b) {
-                        Value::Number(number_arith_raw(*x, *y, *kind))
-                    } else {
-                        tryv!(self.arith(a, b, *kind))
+                    // Peeked in place: two Numbers need neither a copy out of
+                    // the registers nor a release afterwards. (A consumed
+                    // temp then keeps its dead Number instead of being
+                    // reset — nothing reads a dead register.)
+                    const KEEP: usize = !(crate::reg::TAKE as usize);
+                    let fast = match (
+                        &frame.locals[*a as usize & KEEP],
+                        &frame.locals[*b as usize & KEEP],
+                    ) {
+                        (Value::Number(x), Value::Number(y)) => {
+                            Some(number_arith_raw(*x, *y, *kind))
+                        }
+                        _ => None,
+                    };
+                    let r = match fast {
+                        Some(n) => Value::Number(n),
+                        None => {
+                            let (a, b) = (rd!(*a), rd!(*b));
+                            tryv!(self.arith(a, b, *kind))
+                        }
                     };
                     wr!(*dst, r);
                 }
@@ -5956,12 +6004,17 @@ impl Vm {
                     // A Number constant is read straight off the const table
                     // (no `Value` materialization) when the operand is a
                     // Number — the `i % 7`, `i & 1023`, `x * 3` idioms.
-                    let a = rd!(*a);
-                    let r = match (&a, &consts[*konst as usize]) {
+                    const KEEP: usize = !(crate::reg::TAKE as usize);
+                    let fast = match (&frame.locals[*a as usize & KEEP], &consts[*konst as usize]) {
                         (Value::Number(x), Const::Number(k)) => {
-                            Value::Number(number_arith_raw(*x, *k, *kind))
+                            Some(number_arith_raw(*x, *k, *kind))
                         }
-                        _ => {
+                        _ => None,
+                    };
+                    let r = match fast {
+                        Some(n) => Value::Number(n),
+                        None => {
+                            let a = rd!(*a);
                             let b = const_of(consts, *konst);
                             tryv!(self.arith(a, b, *kind))
                         }
@@ -5989,6 +6042,27 @@ impl Vm {
                     }
                     let b = self.const_val(&frame, *konst);
                     let r = tryv!(self.arith(a, b, *kind));
+                    wr!(*dst, r);
+                }
+                // `!x` and `typeof x` only look at the operand.
+                ROp::Unary {
+                    kind: RUnary::Not,
+                    dst,
+                    src,
+                } => {
+                    let taken;
+                    let v: &Value = rref!(*src, taken);
+                    let r = Value::Bool(!self.to_boolean(v));
+                    wr!(*dst, r);
+                }
+                ROp::Unary {
+                    kind: RUnary::Typeof,
+                    dst,
+                    src,
+                } => {
+                    let taken;
+                    let v: &Value = rref!(*src, taken);
+                    let r = Value::String(crate::names::typeof_result(v.type_of()));
                     wr!(*dst, r);
                 }
                 ROp::Unary { kind, dst, src } => {
@@ -6494,7 +6568,7 @@ impl Vm {
         }
         macro_rules! wr {
             ($i:expr, $v:expr) => {
-                frame.locals[$i as usize] = $v
+                Value::put(&mut frame.locals[$i as usize], $v)
             };
         }
         match op {

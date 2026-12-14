@@ -58,6 +58,9 @@ pub struct Realm {
     /// the slot of each: while the prototype still has this shape the check
     /// reads eleven slots instead of probing eleven keys.
     pub regexp_pristine_shape: Option<(Rc<crate::shape::Shape>, Vec<u32>)>,
+    /// The shape every RegExp object is created with (its four internal
+    /// slots), resolved on first use.
+    pub regexp_shape: Option<Rc<crate::shape::Shape>>,
     /// The canonical `String.prototype.charCodeAt`, pinned at install for
     /// the kernel `CharCodeAt` entry guard (and bail-shape reconstruction).
     pub string_char_code_at: Option<JsObject>,
@@ -327,6 +330,7 @@ impl Realm {
             array_values: None,
             regexp_pristine: Vec::new(),
             regexp_pristine_shape: None,
+            regexp_shape: None,
             builtin_iter_next: Vec::new(),
             object_proto: bare(),
             function_proto: bare(),
