@@ -898,6 +898,7 @@ impl Trace for Realm {
             array_push,
             array_pop,
             array_values,
+            regexp_pristine,
             string_char_code_at,
             builtin_iter_next,
             object_proto,
@@ -980,6 +981,7 @@ impl Trace for Realm {
         array_push.trace(t);
         array_pop.trace(t);
         array_values.trace(t);
+        regexp_pristine.trace(t);
         string_char_code_at.trace(t);
         builtin_iter_next.trace(t);
         object_proto.trace(t);

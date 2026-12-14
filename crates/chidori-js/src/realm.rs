@@ -47,6 +47,13 @@ pub struct Realm {
     /// the live `@@iterator` against it: a replaced `@@iterator` (or a replaced
     /// `%ArrayIteratorPrototype%.next`) must take the observable generic path.
     pub array_values: Option<JsObject>,
+    /// The built-in functions a RegExp replace consults on `RegExp.prototype`
+    /// (`exec`, the `flags` getter, the per-flag getters and `@@replace`, in
+    /// [`crate::builtins::regexp_builtin::PRISTINE_KEYS`] order), pinned at
+    /// install. While the prototype still holds exactly these, a replace on
+    /// an unmodified RegExp runs the matcher directly; empty means "never
+    /// take the direct path".
+    pub regexp_pristine: Vec<JsObject>,
     /// The canonical `String.prototype.charCodeAt`, pinned at install for
     /// the kernel `CharCodeAt` entry guard (and bail-shape reconstruction).
     pub string_char_code_at: Option<JsObject>,
@@ -314,6 +321,7 @@ impl Realm {
             string_char_code_at: None,
             array_pop: None,
             array_values: None,
+            regexp_pristine: Vec::new(),
             builtin_iter_next: Vec::new(),
             object_proto: bare(),
             function_proto: bare(),

@@ -150,6 +150,252 @@ pub fn install(vm: &mut Vm) {
     define_flag_getter(vm, &proto, "sticky", 'y');
 
     install_symbol_protocol(vm, &proto);
+    pin_pristine(vm, &proto);
+}
+
+/// The string-keyed `RegExp.prototype` members a replace reads, in the order
+/// they are pinned in `Realm::regexp_pristine` (`@@replace` follows them).
+pub const PRISTINE_KEYS: [&str; 10] = [
+    "exec",
+    "flags",
+    "hasIndices",
+    "global",
+    "ignoreCase",
+    "multiline",
+    "dotAll",
+    "unicode",
+    "unicodeSets",
+    "sticky",
+];
+
+/// The function a prototype property resolves to without running code: a
+/// data property's value, or an accessor's getter.
+fn pristine_target(proto: &JsObject, key: &PropertyKey) -> Option<JsObject> {
+    let b = proto.borrow();
+    match &b.own_get(key)?.kind {
+        PropertyKind::Data {
+            value: Value::Object(f),
+            ..
+        } => Some(*f),
+        PropertyKind::Accessor {
+            get: Some(Value::Object(f)),
+            ..
+        } => Some(*f),
+        _ => None,
+    }
+}
+
+fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
+    let mut fns = Vec::with_capacity(PRISTINE_KEYS.len() + 1);
+    for name in PRISTINE_KEYS {
+        match pristine_target(proto, &PropertyKey::str(name)) {
+            Some(f) => fns.push(f),
+            None => return,
+        }
+    }
+    match pristine_target(proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone())) {
+        Some(f) => fns.push(f),
+        None => return,
+    }
+    vm.realm.regexp_pristine = fns;
+}
+
+/// Whether `rx` is a RegExp a replace can run without consulting any user
+/// code: its prototype is the realm's `RegExp.prototype`, that prototype
+/// still holds every pinned built-in, and the object itself carries nothing
+/// but its internal slots and a writable numeric `lastIndex`. Returns that
+/// `lastIndex`.
+fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
+    let proto = vm.realm.regexp_proto;
+    let last_index = {
+        let b = rx.borrow();
+        if b.own_len() != 4 || !b.proto.is_some_and(|p| p.same(&proto)) {
+            return None;
+        }
+        if !b.own_contains_key(&PropertyKey::str(REGEXP_MARK)) {
+            return None;
+        }
+        match &b.own_get(&PropertyKey::str("lastIndex"))?.kind {
+            PropertyKind::Data {
+                value: Value::Number(n),
+                writable: true,
+            } => *n,
+            _ => return None,
+        }
+    };
+    let pinned = &vm.realm.regexp_pristine;
+    if pinned.len() != PRISTINE_KEYS.len() + 1 {
+        return None;
+    }
+    for (name, want) in PRISTINE_KEYS.iter().zip(pinned) {
+        if !pristine_target(&proto, &PropertyKey::str(name))?.same(want) {
+            return None;
+        }
+    }
+    let replace = pristine_target(&proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone()))?;
+    if !replace.same(&pinned[PRISTINE_KEYS.len()]) {
+        return None;
+    }
+    Some(last_index)
+}
+
+/// `RegExp.prototype[@@replace]` for the case where nothing it does is
+/// observable except its result and the final `lastIndex`: an unmodified
+/// RegExp (see [`pristine_last_index`]) without named groups, a primitive
+/// subject string, and a replacement that is a function or a primitive
+/// string. The matcher runs straight over the code units; the generic
+/// protocol's match arrays, `flags`/`exec` lookups and per-match `lastIndex`
+/// round trips are skipped. `None` declines to the generic path, having
+/// changed nothing.
+pub fn replace_pristine(
+    vm: &mut Vm,
+    rx: &JsObject,
+    s: &JsString,
+    repl: &Value,
+) -> Option<Result<Value, Value>> {
+    let functional = match repl {
+        Value::String(_) => false,
+        Value::Object(_) if vm.is_callable(repl) => true,
+        _ => return None,
+    };
+    let last_index = pristine_last_index(vm, rx)?;
+    let (source, flags) = regexp_source_flags(rx);
+    if !regexp_group_names(&source, &flags).is_empty() {
+        return None;
+    }
+    Some(replace_pristine_run(
+        vm, rx, s, repl, functional, last_index, &source, &flags,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn replace_pristine_run(
+    vm: &mut Vm,
+    rx: &JsObject,
+    s: &JsString,
+    repl: &Value,
+    functional: bool,
+    last_index: f64,
+    source: &str,
+    flags: &str,
+) -> Result<Value, Value> {
+    let global = flags.contains('g');
+    let sticky = flags.contains('y');
+    let unicode = flags.contains('u') || flags.contains('v');
+    let units = s.to_utf16_vec();
+    let rxv = Value::Object(*rx);
+    let li_key = PropertyKey::str("lastIndex");
+
+    // Every match is found before any replacement runs, exactly as the
+    // generic protocol orders it, so a replacer function cannot disturb the
+    // scan.
+    let mut matches: Vec<ReMatch> = Vec::new();
+    if global {
+        let mut li = 0usize;
+        loop {
+            vm.native_tick()?;
+            if li > units.len() {
+                break;
+            }
+            let m = match regex_exec(source, flags, &units, li) {
+                Ok(m) => m,
+                Err(e) => {
+                    vm.set_prop_strict(&rxv, &li_key, Value::Number(li as f64))?;
+                    return Err(vm.throw_range(e.message()));
+                }
+            };
+            let Some(m) = m else { break };
+            li = if m.end == m.start {
+                advance_string_index(&units, m.end, unicode)
+            } else {
+                m.end
+            };
+            matches.push(m);
+        }
+        // A global scan always ends on a failed exec, which resets lastIndex.
+        vm.set_prop_strict(&rxv, &li_key, Value::Number(0.0))?;
+    } else {
+        vm.native_tick()?;
+        // ToLength of the (numeric) lastIndex; only a sticky regexp uses it.
+        let start = if sticky {
+            if last_index.is_nan() || last_index <= 0.0 {
+                0
+            } else if last_index >= usize::MAX as f64 {
+                usize::MAX
+            } else {
+                last_index as usize
+            }
+        } else {
+            0
+        };
+        let m = if start > units.len() {
+            None
+        } else {
+            regex_exec(source, flags, &units, start).map_err(|e| vm.throw_range(e.message()))?
+        };
+        if sticky {
+            let next = m.as_ref().map_or(0, |m| m.end);
+            vm.set_prop_strict(&rxv, &li_key, Value::Number(next as f64))?;
+        }
+        matches.extend(m);
+    }
+    if matches.is_empty() {
+        return Ok(Value::String(s.clone()));
+    }
+
+    let templ: Vec<u16> = match repl {
+        Value::String(t) if !functional => t.to_utf16_vec(),
+        _ => Vec::new(),
+    };
+    let literal = !functional && !templ.contains(&(b'$' as u16));
+    let mut out: Vec<u16> = Vec::with_capacity(units.len());
+    let mut next_pos = 0usize;
+    for m in &matches {
+        let position = m.start;
+        let replacement: Vec<u16> = if functional {
+            let mut args: Vec<Value> = Vec::with_capacity(m.groups.len() + 2);
+            args.push(Value::String(JsString::from_code_units(
+                &units[m.start..m.end],
+            )));
+            for g in m.groups.iter().skip(1) {
+                args.push(match g {
+                    Some((a, b)) => Value::String(JsString::from_code_units(&units[*a..*b])),
+                    None => Value::Undefined,
+                });
+            }
+            args.push(Value::Number(position as f64));
+            args.push(Value::String(s.clone()));
+            let r = vm.call(repl.clone(), Value::Undefined, &args)?;
+            vm.to_js_string(&r)?.to_utf16_vec()
+        } else if literal {
+            Vec::new()
+        } else {
+            let captures: Vec<Option<Vec<u16>>> = m
+                .groups
+                .iter()
+                .skip(1)
+                .map(|g| g.map(|(a, b)| units[a..b].to_vec()))
+                .collect();
+            get_substitution(
+                vm,
+                &units[m.start..m.end],
+                &units,
+                position,
+                &captures,
+                &Value::Undefined,
+                &templ,
+            )?
+        };
+        if position >= next_pos {
+            out.extend_from_slice(&units[next_pos..position]);
+            out.extend_from_slice(if literal { &templ } else { &replacement });
+            next_pos = m.end;
+        }
+    }
+    if next_pos < units.len() {
+        out.extend_from_slice(&units[next_pos..]);
+    }
+    Ok(Value::String(JsString::from_code_units(&out)))
 }
 
 /// Install `RegExp.prototype[@@match/@@matchAll/@@replace/@@search/@@split]`.
@@ -175,6 +421,11 @@ fn install_symbol_protocol(vm: &mut Vm, proto: &JsObject) {
     // [Symbol.replace](string, replaceValue) — generic over the receiver.
     let f = vm.new_native("[Symbol.replace]", 2, |vm, this, args| {
         require_object(vm, &this, "Symbol.replace")?;
+        if let (Value::Object(rx), Some(Value::String(s))) = (&this, args.first()) {
+            if let Some(r) = replace_pristine(vm, rx, s, &arg(args, 1)) {
+                return r;
+            }
+        }
         let s = vm.to_js_string(&arg(args, 0))?;
         sym_replace_generic(vm, &this, &s, &arg(args, 1))
     });

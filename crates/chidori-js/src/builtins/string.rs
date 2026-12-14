@@ -715,6 +715,11 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         }
         let search = arg(args, 0);
         let repl = arg(args, 1);
+        if let (Value::Object(rx), Value::String(s)) = (&search, &this) {
+            if let Some(r) = super::regexp_builtin::replace_pristine(vm, rx, s, &repl) {
+                return r;
+            }
+        }
         if matches!(search, Value::Object(_)) {
             let key = PropertyKey::Sym(vm.realm.symbol_replace.clone());
             if let Some(m) = get_method(vm, &search, &key)? {
