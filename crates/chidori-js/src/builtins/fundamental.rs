@@ -16,7 +16,7 @@ pub fn install(vm: &mut Vm) {
     // Engine-private introspection for Node's util.inspect: the constructor
     // name captured when an object's prototype was nulled (see
     // `ordinary_set_prototype_of`), or undefined when none was recorded.
-    let global = vm.realm.global.clone();
+    let global = vm.realm.global;
     vm.define_method(&global, "__chidori_ctor_hint", 1, |_vm, _t, args| {
         Ok(match args.first() {
             Some(Value::Object(o)) => o
@@ -658,27 +658,19 @@ pub(crate) fn create_data_property_or_throw(
 ) -> Result<(), Value> {
     let ok = if vm.is_proxy(obj) {
         let desc = vm.new_object();
-        vm.set_prop(
-            &Value::Object(desc.clone()),
-            &PropertyKey::str("value"),
-            value,
-        )?;
+        vm.set_prop(&Value::Object(desc), &PropertyKey::str("value"), value)?;
         let t = Value::Bool(true);
         vm.set_prop(
-            &Value::Object(desc.clone()),
+            &Value::Object(desc),
             &PropertyKey::str("writable"),
             t.clone(),
         )?;
         vm.set_prop(
-            &Value::Object(desc.clone()),
+            &Value::Object(desc),
             &PropertyKey::str("enumerable"),
             t.clone(),
         )?;
-        vm.set_prop(
-            &Value::Object(desc.clone()),
-            &PropertyKey::str("configurable"),
-            t,
-        )?;
+        vm.set_prop(&Value::Object(desc), &PropertyKey::str("configurable"), t)?;
         vm.proxy_define_property(obj, key, Value::Object(desc))?
     } else {
         let d = PropDesc {
@@ -831,7 +823,7 @@ fn store_property(
 }
 
 fn install_object(vm: &mut Vm) {
-    let proto = vm.realm.object_proto.clone();
+    let proto = vm.realm.object_proto;
 
     vm.define_method(&proto, "hasOwnProperty", 1, |vm, this, args| {
         let key = vm.to_property_key(&arg(args, 0))?;
@@ -962,7 +954,7 @@ fn install_object(vm: &mut Vm) {
         if vm.is_proxy(&o) {
             return vm.proxy_get_prototype_of(&o);
         }
-        let proto = o.borrow().proto.clone();
+        let proto = o.borrow().proto;
         Ok(match proto {
             Some(p) => Value::Object(p),
             None => Value::Null,
@@ -1010,9 +1002,9 @@ fn install_object(vm: &mut Vm) {
     });
 
     // Object constructor.
-    let ctor_cell: std::rc::Rc<std::cell::OnceCell<JsObject>> =
-        std::rc::Rc::new(std::cell::OnceCell::new());
-    let cc = ctor_cell.clone();
+    let ctor_cell: crate::gc::Rooted<std::cell::OnceCell<JsObject>> =
+        crate::gc::Rooted::new(std::cell::OnceCell::new());
+    let cc = ctor_cell.share();
     let ctor = vm.new_native_ctor(
         "Object",
         1,
@@ -1045,7 +1037,7 @@ fn install_object(vm: &mut Vm) {
             }
         },
     );
-    let _ = ctor_cell.set(ctor.clone());
+    let _ = ctor_cell.set(ctor);
     vm.install_ctor("Object", &ctor, &proto);
 
     vm.define_method(&ctor, "keys", 1, |vm, _t, args| {
@@ -1067,7 +1059,7 @@ fn install_object(vm: &mut Vm) {
                 continue;
             }
             if vm.own_key_enumerable(&o, &k)? {
-                out.push(vm.get_prop(&Value::Object(o.clone()), &k)?);
+                out.push(vm.get_prop(&Value::Object(o), &k)?);
             }
         }
         Ok(Value::Object(vm.new_array(out)))
@@ -1082,7 +1074,7 @@ fn install_object(vm: &mut Vm) {
                 _ => continue,
             };
             if vm.own_key_enumerable(&o, &k)? {
-                let val = vm.get_prop(&Value::Object(o.clone()), &k)?;
+                let val = vm.get_prop(&Value::Object(o), &k)?;
                 out.push(Value::Object(vm.new_array(vec![Value::String(ks), val])));
             }
         }
@@ -1129,10 +1121,10 @@ fn install_object(vm: &mut Vm) {
             // Copy every enumerable own key (string and symbol), invoking
             // getters on the source and setters on the target. Proxy-aware.
             for k in vm.enumerable_own_keys_dyn(&so)? {
-                let val = vm.get_prop(&Value::Object(so.clone()), &k)?;
+                let val = vm.get_prop(&Value::Object(so), &k)?;
                 // Object.assign uses Set(target, key, value, true): a failed
                 // write (read-only / non-extensible target) throws a TypeError.
-                vm.set_prop_strict(&Value::Object(target.clone()), &k, val)?;
+                vm.set_prop_strict(&Value::Object(target), &k, val)?;
             }
         }
         Ok(Value::Object(target))
@@ -1190,7 +1182,7 @@ fn install_object(vm: &mut Vm) {
         if vm.is_proxy(&o) {
             return vm.proxy_get_prototype_of(&o);
         }
-        let proto = o.borrow().proto.clone();
+        let proto = o.borrow().proto;
         Ok(match proto {
             Some(p) => Value::Object(p),
             None => Value::Null,
@@ -1314,10 +1306,7 @@ fn install_object(vm: &mut Vm) {
 }
 
 fn install_object_extra(vm: &mut Vm) {
-    let ctor = match vm.get_prop(
-        &Value::Object(vm.realm.global.clone()),
-        &PropertyKey::str("Object"),
-    ) {
+    let ctor = match vm.get_prop(&Value::Object(vm.realm.global), &PropertyKey::str("Object")) {
         Ok(Value::Object(o)) => o,
         _ => return,
     };
@@ -1575,7 +1564,7 @@ fn lookup_accessor(
     // `globalThis.__lookupGetter__("Date")` must answer `undefined` (a data
     // property), never a lazy section stub's internal getter.
     super::materialize_lazy_for_key(vm, o, key);
-    let mut cur = Some(o.clone());
+    let mut cur = Some(*o);
     while let Some(obj) = cur {
         // For a Proxy, [[GetOwnProperty]] and [[GetPrototypeOf]] dispatch to the
         // handler traps (which may throw — that propagates out).
@@ -1607,7 +1596,7 @@ fn lookup_accessor(
                     PropertyKind::Data { .. } => Value::Undefined,
                 });
             }
-            b.proto.clone()
+            b.proto
         };
         cur = next;
     }
@@ -1626,7 +1615,7 @@ fn define_accessor_or_throw(
 ) -> Result<(), Value> {
     if vm.is_proxy(o) {
         let attrs = vm.new_object();
-        let av = Value::Object(attrs.clone());
+        let av = Value::Object(attrs);
         let slot = if want_get { "get" } else { "set" };
         vm.set_prop(&av, &PropertyKey::str(slot), accessor)?;
         vm.set_prop(&av, &PropertyKey::str("enumerable"), Value::Bool(true))?;
@@ -1667,9 +1656,9 @@ pub(crate) fn object_to_string(vm: &mut Vm, this: &Value) -> Result<Value, Value
     // Spec 20.1.3.6: IsArray (proxy-aware) → Callable → other internal slots.
     let builtin_tag = if is_array_exotic(vm, &o)? {
         "Array"
-    } else if vm.is_callable(&Value::Object(o.clone())) {
+    } else if vm.is_callable(&Value::Object(o)) {
         "Function"
-    } else if is_regexp(&Value::Object(o.clone())) {
+    } else if is_regexp(&Value::Object(o)) {
         "RegExp"
     } else {
         let b = o.borrow();
@@ -1684,7 +1673,7 @@ pub(crate) fn object_to_string(vm: &mut Vm, this: &Value) -> Result<Value, Value
         }
     };
     let tag_sym = vm.realm.symbol_to_string_tag.clone();
-    let tag_val = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::Sym(tag_sym))?;
+    let tag_val = vm.get_prop(&Value::Object(o), &PropertyKey::Sym(tag_sym))?;
     let tag = match &tag_val {
         Value::String(s) => s.as_str().to_string(),
         _ => builtin_tag.to_string(),
@@ -1693,7 +1682,7 @@ pub(crate) fn object_to_string(vm: &mut Vm, this: &Value) -> Result<Value, Value
 }
 
 pub(crate) fn is_array_exotic(vm: &Vm, o: &JsObject) -> Result<bool, Value> {
-    let mut cur = o.clone();
+    let mut cur = *o;
     loop {
         let target = {
             let b = cur.borrow();
@@ -1705,7 +1694,7 @@ pub(crate) fn is_array_exotic(vm: &Vm, o: &JsObject) -> Result<bool, Value> {
                             "Cannot perform 'IsArray' on a proxy that has been revoked",
                         ));
                     }
-                    p.target.clone()
+                    p.target
                 }
                 _ => return Ok(false),
             }
@@ -1723,7 +1712,7 @@ pub(crate) const CTOR_HINT_PRIVATE_ID: u64 = u64::MAX;
 /// change on a non-extensible object, and rejects prototype cycles. Returns true
 /// on success (and mutates `o`'s prototype).
 pub(crate) fn ordinary_set_prototype_of(vm: &Vm, o: &JsObject, proto: Option<JsObject>) -> bool {
-    let current = o.borrow().proto.clone();
+    let current = o.borrow().proto;
     let same = match (&proto, &current) {
         (None, None) => true,
         (Some(a), Some(b)) => a.same(b),
@@ -1742,7 +1731,7 @@ pub(crate) fn ordinary_set_prototype_of(vm: &Vm, o: &JsObject, proto: Option<JsO
     }
     // Walk the proposed chain looking for `o` itself (a cycle). Stop at a Proxy,
     // whose [[GetPrototypeOf]] is not the ordinary one.
-    let mut p = proto.clone();
+    let mut p = proto;
     while let Some(pp) = p {
         if pp.same(o) {
             return false;
@@ -1750,7 +1739,7 @@ pub(crate) fn ordinary_set_prototype_of(vm: &Vm, o: &JsObject, proto: Option<JsO
         if vm.is_proxy(&pp) {
             break;
         }
-        let next = pp.borrow().proto.clone();
+        let next = pp.borrow().proto;
         p = next;
     }
     // V8's hidden classes remember which constructor made an object even after
@@ -2085,7 +2074,7 @@ fn define_properties(vm: &mut Vm, obj: &JsObject, props: &Value) -> Result<(), V
         if !enumerable {
             continue;
         }
-        let desc = vm.get_prop(&Value::Object(po.clone()), &k)?;
+        let desc = vm.get_prop(&Value::Object(po), &k)?;
         let d = to_property_descriptor(vm, &desc)?;
         descriptors.push((k, d));
     }
@@ -2132,7 +2121,7 @@ pub(crate) fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
 }
 
 fn install_function(vm: &mut Vm) {
-    let proto = vm.realm.function_proto.clone();
+    let proto = vm.realm.function_proto;
 
     vm.define_method(&proto, "call", 1, |vm, this, args| {
         if !vm.is_callable(&this) {
@@ -2161,7 +2150,7 @@ fn install_function(vm: &mut Vm) {
     });
     vm.define_method(&proto, "bind", 1, |vm, this, args| {
         let target = match &this {
-            Value::Object(o) if o.borrow().is_callable() => o.clone(),
+            Value::Object(o) if o.borrow().is_callable() => *o,
             _ => return Err(vm.throw_type("Bind must be called on a function")),
         };
         let bound_this = arg(args, 0);
@@ -2191,7 +2180,7 @@ fn install_function(vm: &mut Vm) {
         };
 
         let bound = vm.alloc(ObjectData::new(
-            Some(vm.realm.function_proto.clone()),
+            Some(vm.realm.function_proto),
             Internal::Function(FunctionInner::Bound(BoundFunction {
                 target,
                 bound_this,
@@ -2309,20 +2298,17 @@ fn install_function(vm: &mut Vm) {
 
 fn array_like_to_vec(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     let o = vm.to_object(v)?;
-    let len_v = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("length"))?;
+    let len_v = vm.get_prop(&Value::Object(o), &PropertyKey::str("length"))?;
     let len = vm.to_length(&len_v)?;
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
-        out.push(vm.get_prop(
-            &Value::Object(o.clone()),
-            &PropertyKey::from_index(i as u32),
-        )?);
+        out.push(vm.get_prop(&Value::Object(o), &PropertyKey::from_index(i as u32))?);
     }
     Ok(out)
 }
 
 fn install_symbol(vm: &mut Vm) {
-    let proto = vm.realm.symbol_proto.clone();
+    let proto = vm.realm.symbol_proto;
 
     let ctor = vm.new_native_ctor(
         "Symbol",
@@ -2494,7 +2480,7 @@ fn sym_this(this: &Value) -> Value {
 }
 
 fn install_boolean(vm: &mut Vm) {
-    let proto = vm.realm.boolean_proto.clone();
+    let proto = vm.realm.boolean_proto;
     proto.borrow_mut().internal = Internal::Boolean(false);
     let ctor = vm.new_native_ctor(
         "Boolean",
@@ -2503,7 +2489,7 @@ fn install_boolean(vm: &mut Vm) {
         |vm, _t, args| {
             let b = vm.to_boolean(&arg(args, 0));
             Ok(Value::Object(vm.alloc(ObjectData::new(
-                Some(vm.realm.boolean_proto.clone()),
+                Some(vm.realm.boolean_proto),
                 Internal::Boolean(b),
             ))))
         },
@@ -2551,20 +2537,20 @@ fn install_errors(vm: &mut Vm) {
         } else if let Some(ec) = &error_ctor {
             // A NativeError constructor's [[Prototype]] is the Error constructor
             // (e.g. `Object.getPrototypeOf(RangeError) === Error`).
-            ctor.borrow_mut().proto = Some(ec.clone());
+            ctor.borrow_mut().proto = Some(*ec);
         }
     }
 
     // EvalError lacks a realm-resident prototype (nothing throws it internally);
     // create an ordinary prototype chaining to Error.prototype.
-    let error_proto = vm.realm.error_proto.clone();
+    let error_proto = vm.realm.error_proto;
     {
         let name = "EvalError";
-        let proto = vm.alloc_ordinary(Some(error_proto.clone()));
+        let proto = vm.alloc_ordinary(Some(error_proto));
         let ctor = install_error_kind(vm, &proto, name);
         // Subtype ctor inherits from the Error constructor.
         if let Some(ec) = &error_ctor {
-            ctor.borrow_mut().proto = Some(ec.clone());
+            ctor.borrow_mut().proto = Some(*ec);
         }
     }
 
@@ -2639,7 +2625,7 @@ fn install_errors(vm: &mut Vm) {
 /// `SuppressedError(error, suppressed, message)` — installs `error` and
 /// `suppressed` own data properties plus the usual error message/stack.
 fn install_suppressed_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
-    let proto = vm.alloc_ordinary(Some(vm.realm.error_proto.clone()));
+    let proto = vm.alloc_ordinary(Some(vm.realm.error_proto));
     proto.borrow_mut().own_insert(
         PropertyKey::str("name"),
         Property::builtin(Value::str("SuppressedError")),
@@ -2650,12 +2636,9 @@ fn install_suppressed_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
     );
     vm.define_method(&proto, "toString", 0, error_to_string);
 
-    let proto_for_ctor = proto.clone();
+    let proto_for_ctor = crate::gc::Rooted::new(proto);
     let build = move |vm: &mut Vm, _t: Value, args: &[Value]| -> Result<Value, Value> {
-        let o = vm.alloc(ObjectData::new(
-            Some(proto_for_ctor.clone()),
-            Internal::Error,
-        ));
+        let o = vm.alloc(ObjectData::new(Some(*proto_for_ctor), Internal::Error));
         // 3rd argument is the message.
         let msg = arg(args, 2);
         if !msg.is_undefined() {
@@ -2676,6 +2659,8 @@ fn install_suppressed_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
         install_error_stack(vm, &o);
         Ok(Value::Object(o))
     };
+    // The closure's only capture is the rooted prototype.
+    let build = crate::gc::NoGc(std::rc::Rc::new(build));
     let build_call = build.clone();
     let ctor = vm.new_native_ctor(
         "SuppressedError",
@@ -2684,7 +2669,7 @@ fn install_suppressed_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
         move |vm, t, args| build(vm, t, args),
     );
     if let Some(ec) = error_ctor {
-        ctor.borrow_mut().proto = Some(ec.clone());
+        ctor.borrow_mut().proto = Some(*ec);
     }
     vm.install_ctor("SuppressedError", &ctor, &proto);
 }
@@ -2703,16 +2688,16 @@ fn install_error_kind(vm: &mut Vm, proto: &JsObject, name: &str) -> JsObject {
     );
     vm.define_method(proto, "toString", 0, error_to_string);
 
-    let proto_for_ctor = proto.clone();
+    let proto_for_ctor = crate::gc::Rooted::new(*proto);
     let ctor = vm.new_native_ctor(
         name,
         1,
         {
-            let p = proto_for_ctor.clone();
+            let p = proto_for_ctor.share();
             move |vm, _t, args| make_error_obj(vm, &p, args)
         },
         {
-            let p = proto_for_ctor.clone();
+            let p = proto_for_ctor;
             move |vm, _t, args| make_error_obj(vm, &p, args)
         },
     );
@@ -2747,7 +2732,7 @@ fn error_to_string(vm: &mut Vm, this: Value, _args: &[Value]) -> Result<Value, V
 }
 
 fn make_error_obj(vm: &mut Vm, proto: &JsObject, args: &[Value]) -> Result<Value, Value> {
-    let o = vm.alloc(ObjectData::new(Some(proto.clone()), Internal::Error));
+    let o = vm.alloc(ObjectData::new(Some(*proto), Internal::Error));
     let msg = arg(args, 0);
     if !msg.is_undefined() {
         // ToString(message) is observable and throws for e.g. a Symbol.
@@ -2766,9 +2751,9 @@ fn make_error_obj(vm: &mut Vm, proto: &JsObject, args: &[Value]) -> Result<Value
 /// `HasProperty`/`Get` on `options` are observable and may throw (propagated).
 fn install_error_options(vm: &mut Vm, o: &JsObject, options: Value) -> Result<(), Value> {
     if let Value::Object(opts) = options {
-        let has_cause = vm.has_prop(&Value::Object(opts.clone()), &PropertyKey::str("cause"))?;
+        let has_cause = vm.has_prop(&Value::Object(opts), &PropertyKey::str("cause"))?;
         if has_cause {
-            let cause = vm.get_prop(&Value::Object(opts.clone()), &PropertyKey::str("cause"))?;
+            let cause = vm.get_prop(&Value::Object(opts), &PropertyKey::str("cause"))?;
             o.borrow_mut()
                 .own_insert(PropertyKey::str("cause"), Property::builtin(cause));
         }
@@ -2779,7 +2764,7 @@ fn install_error_options(vm: &mut Vm, o: &JsObject, options: Value) -> Result<()
 /// Best-effort `stack` property (non-standard, but widely depended upon).
 fn install_error_stack(vm: &mut Vm, o: &JsObject) {
     let name = vm
-        .get_prop(&Value::Object(o.clone()), &PropertyKey::str("name"))
+        .get_prop(&Value::Object(*o), &PropertyKey::str("name"))
         .map(|v| vm.to_string_lossy(&v))
         .unwrap_or_else(|_| "Error".into());
     let m = o
@@ -2800,7 +2785,7 @@ fn install_error_stack(vm: &mut Vm, o: &JsObject) {
 
 /// AggregateError(errors, message [, options]).
 fn install_aggregate_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
-    let proto = vm.alloc_ordinary(Some(vm.realm.error_proto.clone()));
+    let proto = vm.alloc_ordinary(Some(vm.realm.error_proto));
     proto.borrow_mut().own_insert(
         PropertyKey::str("name"),
         Property::builtin(Value::str("AggregateError")),
@@ -2811,12 +2796,9 @@ fn install_aggregate_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
     );
     vm.define_method(&proto, "toString", 0, error_to_string);
 
-    let proto_for_ctor = proto.clone();
+    let proto_for_ctor = crate::gc::Rooted::new(proto);
     let build = move |vm: &mut Vm, _t: Value, args: &[Value]| -> Result<Value, Value> {
-        let o = vm.alloc(ObjectData::new(
-            Some(proto_for_ctor.clone()),
-            Internal::Error,
-        ));
+        let o = vm.alloc(ObjectData::new(Some(*proto_for_ctor), Internal::Error));
         // 2nd argument is the message.
         let msg = arg(args, 1);
         if !msg.is_undefined() {
@@ -2837,6 +2819,8 @@ fn install_aggregate_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
         install_error_stack(vm, &o);
         Ok(Value::Object(o))
     };
+    // The closure's only capture is the rooted prototype.
+    let build = crate::gc::NoGc(std::rc::Rc::new(build));
     let build_call = build.clone();
     let ctor = vm.new_native_ctor(
         "AggregateError",
@@ -2845,19 +2829,19 @@ fn install_aggregate_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
         move |vm, t, args| build(vm, t, args),
     );
     if let Some(ec) = error_ctor {
-        ctor.borrow_mut().proto = Some(ec.clone());
+        ctor.borrow_mut().proto = Some(*ec);
     }
     vm.install_ctor("AggregateError", &ctor, &proto);
 }
 
 fn error_proto(vm: &Vm, kind: ErrorKind) -> JsObject {
     match kind {
-        ErrorKind::Error => vm.realm.error_proto.clone(),
-        ErrorKind::Type => vm.realm.type_error_proto.clone(),
-        ErrorKind::Range => vm.realm.range_error_proto.clone(),
-        ErrorKind::Reference => vm.realm.reference_error_proto.clone(),
-        ErrorKind::Syntax => vm.realm.syntax_error_proto.clone(),
-        ErrorKind::Uri => vm.realm.uri_error_proto.clone(),
+        ErrorKind::Error => vm.realm.error_proto,
+        ErrorKind::Type => vm.realm.type_error_proto,
+        ErrorKind::Range => vm.realm.range_error_proto,
+        ErrorKind::Reference => vm.realm.reference_error_proto,
+        ErrorKind::Syntax => vm.realm.syntax_error_proto,
+        ErrorKind::Uri => vm.realm.uri_error_proto,
     }
 }
 
@@ -2865,18 +2849,18 @@ impl Vm {
     /// OrdinaryHasInstance, used by `Function.prototype[Symbol.hasInstance]`.
     pub fn instance_of_ordinary(&mut self, obj: &Value, ctor: &Value) -> Result<bool, Value> {
         let cobj = match ctor {
-            Value::Object(o) if o.borrow().is_callable() => o.clone(),
+            Value::Object(o) if o.borrow().is_callable() => *o,
             _ => return Ok(false),
         };
         // Bound function: use target.
         if let Internal::Function(FunctionInner::Bound(b)) = &cobj.borrow().internal {
-            let t = Value::Object(b.target.clone());
+            let t = Value::Object(b.target);
             return self.instance_of_ordinary(obj, &t);
         }
         // A primitive left operand is false BEFORE `prototype` is read (its
         // getter must not run, and a primitive `prototype` must not throw).
         let mut cur = match obj {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Ok(false),
         };
         let target_proto = self.get_prop(ctor, &PropertyKey::str("prototype"))?;

@@ -2511,7 +2511,7 @@ impl Vm {
         }
         let source = if pattern.is_empty() { "(?:)" } else { pattern };
         let o = self.alloc(ObjectData::new(
-            Some(self.realm.regexp_proto.clone()),
+            Some(self.realm.regexp_proto),
             Internal::Ordinary,
         ));
         {

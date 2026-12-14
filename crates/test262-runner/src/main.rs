@@ -915,7 +915,7 @@ fn evaluate_rust_module(
                 };
                 vm.eval_script(&src)
             });
-            let g = engine.vm.realm.global.clone();
+            let g = engine.vm.realm.global;
             engine
                 .vm
                 .define_value(&g, "__t262_detachArrayBuffer", JsValue::Object(detach));
@@ -1158,7 +1158,7 @@ fn evaluate_rust(
                 };
                 vm.eval_script(&src)
             });
-            let g = engine.vm.realm.global.clone();
+            let g = engine.vm.realm.global;
             engine
                 .vm
                 .define_value(&g, "__t262_detachArrayBuffer", JsValue::Object(detach));
@@ -1217,8 +1217,7 @@ fn evaluate_rust(
         }
     };
 
-    // Break the realm's Rc cycles before dropping the engine, so a long run does
-    // not leak ~0.4 MB per test (the reference-counting GC cannot free cycles).
+    // Return the VM's heap now rather than at the end of scope.
     engine.vm.dispose();
     outcome
 }
@@ -1227,7 +1226,7 @@ fn evaluate_rust(
 /// engine as a list of strings.
 fn read_rust_print(engine: &mut chidori_js::Engine) -> Vec<String> {
     use chidori_js::value::PropertyKey;
-    let global = engine.vm.realm.global.clone();
+    let global = engine.vm.realm.global;
     let arr = match engine.vm.get_prop(
         &chidori_js::Value::Object(global),
         &PropertyKey::str("__t262_print"),

@@ -28,7 +28,8 @@
 //! a [`std::rc::Weak`] back-reference; the embedder's [`DomHandle`] holds the one
 //! strong [`std::rc::Rc`]. The VM/realm therefore never keeps the document
 //! alive: when the handle drops, the arena and all wrappers drop deterministically
-//! (no leak, no reliance on the cycle collector).
+//! (the collector still sees the wrappers the arena caches: the arena is
+//! registered as a root while it is alive).
 
 use crate::value::{JsObject, Property, PropertyKey, PropertyKind, Value};
 use crate::vm::{ErrorKind, Vm};
@@ -256,6 +257,19 @@ pub struct Dom {
     measure_seq: HashMap<(usize, String), u32>,
     measurements: Vec<MeasureRecord>,
     replay_measure: HashMap<(usize, String, u32), serde_json::Value>,
+}
+
+impl crate::gc::Trace for Dom {
+    fn trace(&self, t: &mut crate::gc::Tracer) {
+        for node in &self.nodes {
+            for l in &node.listeners {
+                t.value(&l.handler);
+            }
+            if let Some(w) = &node.wrapper {
+                t.value(w);
+            }
+        }
+    }
 }
 
 impl Dom {
@@ -1533,17 +1547,17 @@ fn make_event(
         vm.define_value(&obj, "currentTarget", tw);
     }
 
-    let f = flags.clone();
+    let f = crate::gc::NoGc(flags.clone());
     vm.define_method(&obj, "preventDefault", 0, move |_, _, _| {
         f.borrow_mut().default_prevented = true;
         Ok(Value::Undefined)
     });
-    let f = flags.clone();
+    let f = crate::gc::NoGc(flags.clone());
     vm.define_method(&obj, "stopPropagation", 0, move |_, _, _| {
         f.borrow_mut().stop_propagation = true;
         Ok(Value::Undefined)
     });
-    let f = flags.clone();
+    let f = crate::gc::NoGc(flags.clone());
     vm.define_method(&obj, "stopImmediatePropagation", 0, move |_, _, _| {
         let mut fl = f.borrow_mut();
         fl.stop_propagation = true;
@@ -1551,7 +1565,7 @@ fn make_event(
         Ok(Value::Undefined)
     });
     // defaultPrevented getter reflects the live flag.
-    let f = flags.clone();
+    let f = crate::gc::NoGc(flags.clone());
     let get_dp = vm.new_native("get defaultPrevented", 0, move |_, _, _| {
         Ok(Value::Bool(f.borrow().default_prevented))
     });
@@ -1565,7 +1579,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
     let weak = Rc::downgrade(dom);
 
     // ---- structural mutation ----
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "appendChild", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let parent = nid_of(vm, &this).ok_or_else(|| type_err(vm, "appendChild: not a node"))?;
@@ -1577,7 +1591,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(node_wrapper(vm, &dom, child))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "insertBefore", 2, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let parent = nid_of(vm, &this).ok_or_else(|| type_err(vm, "insertBefore: not a node"))?;
@@ -1596,7 +1610,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(node_wrapper(vm, &dom, child))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "removeChild", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let parent = nid_of(vm, &this).ok_or_else(|| type_err(vm, "removeChild: not a node"))?;
@@ -1609,7 +1623,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(node_wrapper(vm, &dom, child))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "replaceChild", 2, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let parent = nid_of(vm, &this).ok_or_else(|| type_err(vm, "replaceChild: not a node"))?;
@@ -1626,7 +1640,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(node_wrapper(vm, &dom, old_c))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "remove", 0, move |vm, this, _args| {
         let dom = dom_or_return!(d);
         if let Some(id) = nid_of(vm, &this) {
@@ -1635,7 +1649,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Undefined)
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "cloneNode", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "cloneNode: not a node"))?;
@@ -1644,7 +1658,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(node_wrapper(vm, &dom, new_id))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "hasChildNodes", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "hasChildNodes: not a node"))?;
@@ -1653,7 +1667,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
     });
 
     // ---- attributes ----
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "setAttribute", 2, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "setAttribute: not a node"))?;
@@ -1663,7 +1677,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Undefined)
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "getAttribute", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "getAttribute: not a node"))?;
@@ -1675,7 +1689,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         })
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "hasAttribute", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "hasAttribute: not a node"))?;
@@ -1684,7 +1698,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Bool(has))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "removeAttribute", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "removeAttribute: not a node"))?;
@@ -1694,7 +1708,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
     });
 
     // ---- events ----
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "insertAdjacentHTML", 2, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "insertAdjacentHTML: not a node"))?;
@@ -1704,7 +1718,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Undefined)
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "normalize", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "normalize: not a node"))?;
@@ -1712,7 +1726,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Undefined)
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "addEventListener", 3, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "addEventListener: not a node"))?;
@@ -1739,7 +1753,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Undefined)
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "removeEventListener", 3, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id =
@@ -1751,7 +1765,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Ok(Value::Undefined)
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "dispatchEvent", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "dispatchEvent: not a node"))?;
@@ -1772,7 +1786,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
     });
 
     // ---- measurement (captured reads) ----
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "getBoundingClientRect", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id =
@@ -1788,7 +1802,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         "scrollWidth",
         "scrollHeight",
     ] {
-        let d = weak.clone();
+        let d = crate::gc::NoGc(weak.clone());
         let getter = vm.new_native(&format!("get {prop}"), 0, move |vm, this, _| {
             let dom = match d.upgrade() {
                 Some(x) => x,
@@ -1820,7 +1834,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
     install_query(vm, &weak, obj);
 
     // ---- innerHTML / outerHTML (getters) ----
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_inner = vm.new_native("get innerHTML", 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1830,7 +1844,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         let html = dom.borrow().render_children(id, 0);
         Ok(Value::str(html))
     });
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let set_inner = vm.new_native("set innerHTML", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "innerHTML: not a node"))?;
@@ -1844,7 +1858,7 @@ fn install_node_api(vm: &mut Vm, dom: &Rc<RefCell<Dom>>, obj: &JsObject) {
         Value::Object(get_inner),
         Some(Value::Object(set_inner)),
     );
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_outer = vm.new_native("get outerHTML", 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1877,7 +1891,7 @@ fn parse_listener_opts(vm: &mut Vm, arg: Option<&Value>) -> (bool, bool) {
 }
 
 fn install_text_accessor(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get = vm.new_native("get textContent", 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1887,7 +1901,7 @@ fn install_text_accessor(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject)
         let text = dom.borrow().text_content(id);
         Ok(Value::str(text))
     });
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let set = vm.new_native("set textContent", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "textContent: not a node"))?;
@@ -1910,7 +1924,7 @@ fn install_reflected_attr(
     prop: &'static str,
     attr: &'static str,
 ) {
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get = vm.new_native(&format!("get {prop}"), 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1920,7 +1934,7 @@ fn install_reflected_attr(
         let v = dom.borrow().get_attribute(id, attr).unwrap_or_default();
         Ok(Value::str(v))
     });
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let set = vm.new_native(&format!("set {prop}"), 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "reflect: not a node"))?;
@@ -1932,7 +1946,7 @@ fn install_reflected_attr(
 }
 
 fn install_tag_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_tag = vm.new_native("get tagName", 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1945,10 +1959,10 @@ fn install_tag_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject)
             _ => Value::Undefined,
         })
     });
-    define_accessor(obj, "tagName", Value::Object(get_tag.clone()), None);
+    define_accessor(obj, "tagName", Value::Object(get_tag), None);
     define_accessor(obj, "nodeName", Value::Object(get_tag), None);
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_type = vm.new_native("get nodeType", 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1967,7 +1981,7 @@ fn install_tag_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject)
 
 fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
     // parentNode
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_parent = vm.new_native("get parentNode", 0, move |vm, this, _| {
         let dom = match d.upgrade() {
             Some(x) => x,
@@ -1983,11 +1997,11 @@ fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject
             None => Value::Null,
         })
     });
-    define_accessor(obj, "parentNode", Value::Object(get_parent.clone()), None);
+    define_accessor(obj, "parentNode", Value::Object(get_parent), None);
     define_accessor(obj, "parentElement", Value::Object(get_parent), None);
 
     // childNodes (all) and children (elements only)
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_child_nodes = vm.new_native("get childNodes", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "childNodes: not a node"))?;
@@ -2000,7 +2014,7 @@ fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject
     });
     define_accessor(obj, "childNodes", Value::Object(get_child_nodes), None);
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_children = vm.new_native("get children", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "children: not a node"))?;
@@ -2022,7 +2036,7 @@ fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject
     define_accessor(obj, "children", Value::Object(get_children), None);
 
     // firstChild / lastChild
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_first = vm.new_native("get firstChild", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "firstChild: not a node"))?;
@@ -2034,7 +2048,7 @@ fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject
     });
     define_accessor(obj, "firstChild", Value::Object(get_first), None);
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_last = vm.new_native("get lastChild", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "lastChild: not a node"))?;
@@ -2047,7 +2061,7 @@ fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject
     define_accessor(obj, "lastChild", Value::Object(get_last), None);
 
     // nextSibling / previousSibling
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_next = vm.new_native("get nextSibling", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "nextSibling: not a node"))?;
@@ -2059,7 +2073,7 @@ fn install_tree_accessors(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject
     });
     define_accessor(obj, "nextSibling", Value::Object(get_next), None);
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_prev = vm.new_native("get previousSibling", 0, move |vm, this, _| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "previousSibling: not a node"))?;
@@ -2084,7 +2098,7 @@ fn sibling(dom: &Dom, id: usize, delta: i64) -> Option<usize> {
 }
 
 fn install_classlist(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get = vm.new_native("get classList", 0, move |vm, this, _| {
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "classList: not a node"))?;
         let list = vm.new_object();
@@ -2144,7 +2158,7 @@ fn install_classlist(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
 }
 
 fn install_query(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "querySelector", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "querySelector: not a node"))?;
@@ -2156,7 +2170,7 @@ fn install_query(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
             None => Value::Null,
         })
     });
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "querySelectorAll", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id = nid_of(vm, &this).ok_or_else(|| type_err(vm, "querySelectorAll: not a node"))?;
@@ -2169,7 +2183,7 @@ fn install_query(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
             .collect();
         Ok(Value::Object(vm.new_array(vals)))
     });
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "getElementsByTagName", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id =
@@ -2189,7 +2203,7 @@ fn install_query(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
             .collect();
         Ok(Value::Object(vm.new_array(vals)))
     });
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(obj, "getElementsByClassName", 1, move |vm, this, args| {
         let dom = dom_or_return!(d);
         let id =
@@ -2219,10 +2233,13 @@ fn install_query(vm: &mut Vm, weak: &Weak<RefCell<Dom>>, obj: &JsObject) {
 /// return the strong [`DomHandle`] the embedder drives. Call once per VM.
 pub fn install(vm: &mut Vm) -> DomHandle {
     let dom = Rc::new(RefCell::new(Dom::new()));
+    // The arena holds listener callbacks and node wrappers: it is a root for
+    // as long as it is alive. The wrapper closures keep only a `Weak` to it.
+    crate::gc::register_root(&dom);
     let weak = Rc::downgrade(&dom);
     let document = vm.new_object();
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(&document, "createElement", 1, move |vm, _this, args| {
         let dom = dom_or_return!(d);
         let tag = vm.to_string_lossy(args.first().unwrap_or(&Value::Undefined));
@@ -2230,7 +2247,7 @@ pub fn install(vm: &mut Vm) -> DomHandle {
         Ok(node_wrapper(vm, &dom, id))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(&document, "createTextNode", 1, move |vm, _this, args| {
         let dom = dom_or_return!(d);
         let data = vm.to_string_lossy(args.first().unwrap_or(&Value::Undefined));
@@ -2238,7 +2255,7 @@ pub fn install(vm: &mut Vm) -> DomHandle {
         Ok(node_wrapper(vm, &dom, id))
     });
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     vm.define_method(&document, "getElementById", 1, move |vm, _this, args| {
         let dom = dom_or_return!(d);
         let dom_id = vm.to_string_lossy(args.first().unwrap_or(&Value::Undefined));
@@ -2252,7 +2269,7 @@ pub fn install(vm: &mut Vm) -> DomHandle {
     // document.querySelector(All) / getElementsBy* operate from <html>.
     install_query(vm, &weak, &document);
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_body = vm.new_native("get body", 0, move |vm, _this, _| {
         let dom = dom_or_return!(d);
         let body = dom.borrow().body;
@@ -2260,7 +2277,7 @@ pub fn install(vm: &mut Vm) -> DomHandle {
     });
     define_accessor(&document, "body", Value::Object(get_body), None);
 
-    let d = weak.clone();
+    let d = crate::gc::NoGc(weak.clone());
     let get_doc_el = vm.new_native("get documentElement", 0, move |vm, _this, _| {
         let dom = dom_or_return!(d);
         let html = dom.borrow().html;
@@ -2279,8 +2296,8 @@ pub fn install(vm: &mut Vm) -> DomHandle {
         vm.define_value(&document, "__nid", Value::Number(html as f64));
     }
 
-    let global = vm.realm.global.clone();
-    vm.define_value(&global, "document", Value::Object(document.clone()));
+    let global = vm.realm.global;
+    vm.define_value(&global, "document", Value::Object(document));
 
     let window = vm.new_object();
     vm.define_value(&window, "document", Value::Object(document));

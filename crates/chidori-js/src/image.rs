@@ -271,6 +271,15 @@ pub struct Baseline {
     digest: u64,
 }
 
+impl crate::gc::Trace for Baseline {
+    fn trace(&self, t: &mut crate::gc::Tracer) {
+        // The baseline's id tables are keyed by object address, so the
+        // objects themselves are kept alive for as long as it exists.
+        self.objs.trace(t);
+        self.cells.trace(t);
+    }
+}
+
 impl Baseline {
     pub fn digest(&self) -> u64 {
         self.digest
@@ -316,7 +325,7 @@ pub(crate) fn build_baseline(vm: &Vm) -> Baseline {
         let data = obj.borrow();
         let push = |o: &JsObject, b: &mut Baseline, q: &mut VecDeque<JsObject>| {
             if intern_object(b, o) {
-                q.push_back(o.clone());
+                q.push_back(*o);
             }
         };
         if let Some(p) = &data.proto {
@@ -389,7 +398,7 @@ fn intern_object(b: &mut Baseline, o: &JsObject) -> bool {
         return false;
     }
     b.obj_ids.insert(id, b.objs.len() as u32);
-    b.objs.push(o.clone());
+    b.objs.push(*o);
     true
 }
 
@@ -451,7 +460,7 @@ fn walk_value(v: &Value, b: &mut Baseline, q: &mut VecDeque<JsObject>) {
     match v {
         Value::Object(o) => {
             if intern_object(b, o) {
-                q.push_back(o.clone());
+                q.push_back(*o);
             }
         }
         Value::Symbol(s) => {
@@ -507,12 +516,12 @@ fn walk_frame(f: &Frame, b: &mut Baseline, q: &mut VecDeque<JsObject>) {
         .chain(f.enumerators.iter().filter_map(|(_, _, t, _)| t.as_ref()))
     {
         if intern_object(b, o) {
-            q.push_back(o.clone());
+            q.push_back(*o);
         }
     }
     if let Some(o) = &f.func_obj {
         if intern_object(b, o) {
-            q.push_back(o.clone());
+            q.push_back(*o);
         }
     }
 }
@@ -523,12 +532,12 @@ fn walk_bytecode_fn(bf: &Rc<BytecodeFunction>, b: &mut Baseline, q: &mut VecDequ
     }
     if let Some(h) = &bf.home_object {
         if intern_object(b, h) {
-            q.push_back(h.clone());
+            q.push_back(*h);
         }
     }
     for w in &bf.captured_with {
         if intern_object(b, w) {
-            q.push_back(w.clone());
+            q.push_back(*w);
         }
     }
 }
@@ -559,7 +568,7 @@ fn walk_internal(internal: &Internal, b: &mut Baseline, q: &mut VecDeque<JsObjec
         Internal::Function(FunctionInner::Bytecode(bf)) => walk_bytecode_fn(bf, b, q),
         Internal::Function(FunctionInner::Bound(bound)) => {
             if intern_object(b, &bound.target) {
-                q.push_back(bound.target.clone());
+                q.push_back(bound.target);
             }
             walk_value(&bound.bound_this, b, q);
             for v in &bound.bound_args {
@@ -583,14 +592,14 @@ fn walk_internal(internal: &Internal, b: &mut Baseline, q: &mut VecDeque<JsObjec
                             walk_value(h, b, q);
                         }
                         if intern_object(b, result_capability) {
-                            q.push_back(result_capability.clone());
+                            q.push_back(*result_capability);
                         }
                     }
                     Reaction::AsyncResume {
                         frame, own_promise, ..
                     } => {
                         if intern_object(b, own_promise) {
-                            q.push_back(own_promise.clone());
+                            q.push_back(*own_promise);
                         }
                         if let Some(f) = frame.borrow().as_ref() {
                             walk_frame(f, b, q);
@@ -609,32 +618,32 @@ fn walk_internal(internal: &Internal, b: &mut Baseline, q: &mut VecDeque<JsObjec
             for req in &g.queue {
                 walk_value(&req.value, b, q);
                 if intern_object(b, &req.result) {
-                    q.push_back(req.result.clone());
+                    q.push_back(req.result);
                 }
             }
         }
         Internal::TypedArray(t) => {
             if intern_object(b, &t.buffer) {
-                q.push_back(t.buffer.clone());
+                q.push_back(t.buffer);
             }
         }
         Internal::DataView(d) => {
             if intern_object(b, &d.buffer) {
-                q.push_back(d.buffer.clone());
+                q.push_back(d.buffer);
             }
         }
         Internal::Proxy(p) => {
             if intern_object(b, &p.target) {
-                q.push_back(p.target.clone());
+                q.push_back(p.target);
             }
             if intern_object(b, &p.handler) {
-                q.push_back(p.handler.clone());
+                q.push_back(p.handler);
             }
         }
         Internal::Iterator(it) => {
             if let Some(t) = &it.target {
                 if intern_object(b, t) {
-                    q.push_back(t.clone());
+                    q.push_back(*t);
                 }
             }
         }
@@ -1163,7 +1172,7 @@ impl<'a> Encoder<'a> {
         let id = self.objects.len() as u32;
         self.obj_ids.insert(ptr, id);
         self.objects.push(None);
-        self.obj_order.push(o.clone());
+        self.obj_order.push(*o);
         ORef::Img(id)
     }
 
@@ -1700,7 +1709,7 @@ impl<'a> Encoder<'a> {
             let mut progress = false;
             for i in 0..self.objects.len() {
                 if self.objects[i].is_none() {
-                    let o = self.obj_order[i].clone();
+                    let o = self.obj_order[i];
                     let img = self.object(&o)?;
                     self.objects[i] = Some(img);
                     progress = true;
@@ -1741,7 +1750,7 @@ impl<'a> Encoder<'a> {
     fn overlays(&mut self) -> R<Vec<Overlay>> {
         let mut out = Vec::new();
         for i in 0..self.base.objs.len() {
-            let o = self.base.objs[i].clone();
+            let o = self.base.objs[i];
             if fingerprint(self.base, &o) == self.base.prints[i] {
                 continue;
             }
@@ -2671,7 +2680,7 @@ pub(crate) fn decode(vm: &mut Vm, img: &VmImage) -> R<()> {
         for (k, p) in &o.props {
             props.push((dec.key(k)?, dec.prop(p)?));
         }
-        let target = dec.objs[i].clone();
+        let target = dec.objs[i];
         let mut data = target.borrow_mut();
         data.proto = proto;
         data.extensible = o.extensible;

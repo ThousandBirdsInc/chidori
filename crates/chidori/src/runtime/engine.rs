@@ -1140,11 +1140,9 @@ impl Engine {
             let rust_result =
                 crate::runtime::rust_engine::run_agent(path, &source, inputs, &backend);
             // Release the streaming event sender now that the run is over.
-            // The chidori-js VM can leak its heap on drop (Rc cycles), which
-            // would keep `backend` — and through it this ctx and the sender —
-            // alive, hanging a `--stream` drain loop that waits for the
-            // channel to close. Dropping our own `backend` handle plus
-            // clearing the ctx-held sender closes the channel regardless.
+            // A `--stream` drain loop waits for the channel to close, so do
+            // not rely on every clone of `backend` being gone: drop our own
+            // handle and clear the ctx-held sender explicitly.
             ctx.clear_event_sender();
             drop(backend);
             return match rust_result {

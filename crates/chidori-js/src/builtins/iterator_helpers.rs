@@ -15,7 +15,7 @@ use crate::value::*;
 use crate::vm::Vm;
 
 pub fn install(vm: &mut Vm) {
-    let iter_proto = vm.realm.iterator_proto.clone();
+    let iter_proto = vm.realm.iterator_proto;
 
     // ---- the abstract Iterator constructor ----
     let ctor = vm.new_native_ctor(
@@ -40,7 +40,7 @@ pub fn install(vm: &mut Vm) {
             // new.target's prototype (taking the stash marks the prototype as
             // handled here, so construct_inner leaves it alone).
             let nt = vm.native_new_target.take();
-            let mut proto = vm.realm.iterator_proto.clone();
+            let mut proto = vm.realm.iterator_proto;
             if let Some(nt) = &nt {
                 let p = vm.get_prop(nt, &PropertyKey::str("prototype"))?;
                 if let Value::Object(po) = p {
@@ -62,18 +62,14 @@ pub fn install(vm: &mut Vm) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(iter_proto.clone()),
+                value: Value::Object(iter_proto),
                 writable: false,
             },
             enumerable: false,
             configurable: false,
         },
     );
-    vm.define_value(
-        &vm.realm.global.clone(),
-        "Iterator",
-        Value::Object(ctor.clone()),
-    );
+    vm.define_value(&vm.realm.global.clone(), "Iterator", Value::Object(ctor));
 
     // Iterator.from(O): wrap anything iterable (or a bare iterator) into a
     // proper Iterator instance.
@@ -116,7 +112,7 @@ pub fn install(vm: &mut Vm) {
     );
 
     // ---- %IteratorHelperPrototype% ----
-    let helper_proto = vm.realm.iterator_helper_proto.clone();
+    let helper_proto = vm.realm.iterator_helper_proto;
     vm.define_method(&helper_proto, "next", 0, |vm, this, _a| {
         helper_next(vm, &this)
     });
@@ -136,7 +132,7 @@ pub fn install(vm: &mut Vm) {
     );
 
     // ---- %WrapForValidIteratorPrototype% ----
-    let wrap_proto = vm.realm.wrap_valid_iterator_proto.clone();
+    let wrap_proto = vm.realm.wrap_valid_iterator_proto;
     vm.define_method(&wrap_proto, "next", 0, |vm, this, _a| {
         let (iter, next) = wrap_record(vm, &this)?;
         // Spec forwards verbatim: no iterator-result validation here.
@@ -284,7 +280,7 @@ fn create_data_property(o: &JsObject, key: PropertyKey, v: Value) -> bool {
 }
 
 fn proto_chain_contains(o: &JsObject, target: &JsObject) -> bool {
-    let mut cur = o.borrow().proto.clone();
+    let mut cur = o.borrow().proto;
     let mut hops = 0;
     while let Some(p) = cur {
         if p.ptr_eq(target) {
@@ -294,7 +290,7 @@ fn proto_chain_contains(o: &JsObject, target: &JsObject) -> bool {
         if hops > 10_000 {
             return false; // cyclic proto chains are rejected elsewhere
         }
-        cur = p.borrow().proto.clone();
+        cur = p.borrow().proto;
     }
     false
 }
@@ -412,7 +408,7 @@ fn get_iterator_flattenable(
 /// Allocate a helper object with the given prototype and state.
 fn new_helper(vm: &Vm, proto: &JsObject, iter: Value, next: Value, kind: HelperKind) -> Value {
     Value::Object(vm.alloc(ObjectData::new(
-        Some(proto.clone()),
+        Some(*proto),
         Internal::IteratorHelper(Box::new(IteratorHelperData {
             iter,
             next,
@@ -771,17 +767,17 @@ fn install_ignoring_accessor(
     value: Value,
 ) {
     let getter = {
-        let value = value.clone();
+        let value = crate::gc::Rooted::new(value.clone());
         vm.new_native(&format!("get {name}"), 0, move |_vm, _t, _a| {
             Ok(value.clone())
         })
     };
     let setter = {
-        let home = home.clone();
+        let home = crate::gc::Rooted::new(*home);
         let key = key.clone();
         vm.new_native(&format!("set {name}"), 1, move |vm, this, a| {
             let o = match &this {
-                Value::Object(o) => o.clone(),
+                Value::Object(o) => *o,
                 _ => return Err(vm.throw_type("Cannot assign to property of primitive")),
             };
             if o.ptr_eq(&home) {

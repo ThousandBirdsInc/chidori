@@ -167,6 +167,36 @@ pub struct ModuleRegistry {
     pub modules: HashMap<String, Rc<RefCell<ModuleRecord>>>,
 }
 
+impl crate::gc::Trace for ModuleRegistry {
+    fn trace(&self, t: &mut crate::gc::Tracer) {
+        let ModuleRegistry { modules } = self;
+        modules.trace(t);
+    }
+}
+
+impl crate::gc::Trace for ModuleRecord {
+    fn trace(&self, t: &mut crate::gc::Tracer) {
+        let ModuleRecord {
+            compiled: _,
+            resolved: _,
+            cells,
+            status: _,
+            namespace,
+            eval_error,
+            pending_async_deps: _,
+            async_order: _,
+            waiters: _,
+            completion_promises,
+            dfs_ancestor: _,
+            cycle_root: _,
+        } = self;
+        cells.trace(t);
+        namespace.trace(t);
+        eval_error.trace(t);
+        completion_promises.trace(t);
+    }
+}
+
 use crate::value::{BytecodeFunction, Property, PropertyKey};
 use crate::vm::{Flow, PromiseState, Vm};
 use std::collections::HashSet;
@@ -194,7 +224,7 @@ impl Vm {
             let p = self.new_promise();
             rec.borrow_mut()
                 .completion_promises
-                .push((p.clone(), entry_key.to_string()));
+                .push((p, entry_key.to_string()));
             let _ = self.run_jobs_until_blocked();
             if let PromiseState::Rejected(e) = self.promise_state(&p) {
                 return Err(e);
@@ -213,6 +243,13 @@ impl Vm {
         registry: &ModuleRegistry,
         entry_key: &str,
     ) -> Result<(), Value> {
+        // The registry lives in the embedder; keep every record's cells,
+        // namespace and promises traced from here on.
+        for rec in registry.modules.values() {
+            if !self.host_module_roots.iter().any(|r| Rc::ptr_eq(r, rec)) {
+                self.host_module_roots.push(rec.clone());
+            }
+        }
         // Phase 1: allocate cells for every reachable module.
         let mut order: Vec<String> = Vec::new();
         let mut seen = HashSet::new();
@@ -331,7 +368,7 @@ impl Vm {
                 };
                 park.borrow_mut()
                     .completion_promises
-                    .push((p.clone(), key.to_string()));
+                    .push((p, key.to_string()));
             }
             _ => {
                 let err = rec.borrow().eval_error.clone();
@@ -598,7 +635,11 @@ impl Vm {
     /// bindings live.
     fn run_module_body(&mut self, rec: &Rc<RefCell<ModuleRecord>>) -> Result<(), Value> {
         let frame = self.module_frame(rec);
-        match self.run_frame(frame) {
+        // A module body is top-level code: it may collect when evaluation
+        // was started by the embedder. Every record of the graph is rooted
+        // (`link_module_graph`), and the evaluation drivers above hold
+        // nothing but records and keys.
+        match self.run_frame_entry(frame) {
             Flow::Return(_) => Ok(()),
             Flow::Throw(e) => Err(e),
             Flow::Suspend(_) => {
@@ -675,7 +716,7 @@ impl Vm {
             Value::Object(p) => p,
             _ => return,
         };
-        let snap = registry.clone();
+        let snap = crate::gc::Rooted::new(registry.clone());
         let k = key.to_string();
         let on_f = self.new_native("", 0, move |vm: &mut Vm, _t, _a: &[Value]| {
             let reg = match vm.module_registry.as_ref() {
@@ -685,7 +726,7 @@ impl Vm {
             vm.async_module_fulfilled(&reg, &k);
             Ok(Value::Undefined)
         });
-        let snap2 = registry.clone();
+        let snap2 = crate::gc::Rooted::new(registry.clone());
         let k2 = key.to_string();
         let on_r = self.new_native("", 1, move |vm: &mut Vm, _t, args: &[Value]| {
             let e = args.first().cloned().unwrap_or(Value::Undefined);
@@ -1023,7 +1064,7 @@ impl Vm {
                 exports: indexmap::IndexMap::new(),
             })),
         ));
-        module.borrow_mut().namespace = Some(Value::Object(obj.clone()));
+        module.borrow_mut().namespace = Some(Value::Object(obj));
         let mut names = self.exported_names(registry, module, &mut HashSet::new())?;
         names.sort();
         // Module Namespace exotic object: null prototype, non-extensible,

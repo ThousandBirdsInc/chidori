@@ -82,7 +82,7 @@ fn timing_repeated_graph_runs() {
                 .map(|(k, s)| (k.clone(), s.clone()))
                 .ok_or_else(|| format!("unknown {spec}"))
         };
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let slot = chidori_js::gc::Rooted::new(std::cell::RefCell::new(None));
         engine
             .run_entrypoint_graph(
                 "/proj/entry.ts",

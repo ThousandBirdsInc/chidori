@@ -32,7 +32,7 @@ pub fn install(vm: &mut Vm) {
 fn define_species_getter(vm: &mut Vm, ctor: &JsObject, species: &JsSymbol) {
     let getter = vm.new_native("get [Symbol.species]", 0, |_vm, this, _a| Ok(this));
     vm.define_accessor_with(
-        &Value::Object(ctor.clone()),
+        &Value::Object(*ctor),
         PropertyKey::Sym(species.clone()),
         Some(Value::Object(getter)),
         None,
@@ -59,7 +59,7 @@ fn ab_receiver(
         if matches!(o.borrow().internal, Internal::ArrayBuffer(_))
             && vm.is_shared_buffer(o) == want_shared
         {
-            return Ok(o.clone());
+            return Ok(*o);
         }
     }
     let proto = if want_shared {
@@ -152,7 +152,7 @@ fn ab_transfer(
 }
 
 fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
-    let proto = vm.realm.array_buffer_proto.clone();
+    let proto = vm.realm.array_buffer_proto;
 
     let construct = |vm: &mut Vm, _this: Value, args: &[Value]| -> Result<Value, Value> {
         let len = to_index_arg(vm, &arg(args, 0))?;
@@ -178,7 +178,7 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         // AllocateArrayBuffer: OrdinaryCreateFromConstructor runs BEFORE the
         // data block is allocated — a throwing `new.target.prototype` getter
         // wins over an allocation-size RangeError.
-        let proto = resolve_ctor_proto(vm, vm.realm.array_buffer_proto.clone())?;
+        let proto = resolve_ctor_proto(vm, vm.realm.array_buffer_proto)?;
         if len > crate::value::MAX_DENSE_ARRAY
             || max.is_some_and(|m| m > crate::value::MAX_DENSE_ARRAY)
         {
@@ -231,7 +231,7 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Ok(Value::Number(buffer_byte_length(&o) as f64))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("byteLength"),
         Some(Value::Object(bl_getter)),
         None,
@@ -247,7 +247,7 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         ))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("maxByteLength"),
         Some(Value::Object(mbl_getter)),
         None,
@@ -259,7 +259,7 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Ok(Value::Bool(ab_max_byte_length(&o).is_some()))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("resizable"),
         Some(Value::Object(rsz_getter)),
         None,
@@ -272,7 +272,7 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Ok(Value::Bool(detached))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("detached"),
         Some(Value::Object(det_getter)),
         None,
@@ -324,15 +324,13 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         // SpeciesConstructor(O, %ArrayBuffer%), then Construct(ctor, «newLen»),
         // validating the result (spec 25.1.5.3 steps 14–20).
         let default_ctor = vm.get_prop(
-            &Value::Object(vm.realm.global.clone()),
+            &Value::Object(vm.realm.global),
             &PropertyKey::str("ArrayBuffer"),
         )?;
         let ctor = ta_species_constructor(vm, &o, &default_ctor)?;
         let new_obj = vm.construct(&ctor, &[Value::Number(new_len as f64)], &ctor)?;
         let new_buf = match &new_obj {
-            Value::Object(b) if matches!(b.borrow().internal, Internal::ArrayBuffer(_)) => {
-                b.clone()
-            }
+            Value::Object(b) if matches!(b.borrow().internal, Internal::ArrayBuffer(_)) => *b,
             _ => {
                 return Err(vm.throw_type(
                     "ArrayBuffer.prototype.slice: species did not return an ArrayBuffer",
@@ -408,10 +406,7 @@ fn max_byte_length_option(
     let Value::Object(opts) = options else {
         return Ok(None);
     };
-    let mbl = vm.get_prop(
-        &Value::Object(opts.clone()),
-        &PropertyKey::str("maxByteLength"),
-    )?;
+    let mbl = vm.get_prop(&Value::Object(*opts), &PropertyKey::str("maxByteLength"))?;
     if mbl.is_undefined() {
         return Ok(None);
     }
@@ -423,7 +418,7 @@ fn max_byte_length_option(
 }
 
 fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
-    let proto = vm.realm.shared_array_buffer_proto.clone();
+    let proto = vm.realm.shared_array_buffer_proto;
 
     let construct = |vm: &mut Vm, _this: Value, args: &[Value]| -> Result<Value, Value> {
         let len = to_index_arg(vm, &arg(args, 0))?;
@@ -431,7 +426,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         let max = max_byte_length_option(vm, &arg(args, 1), len)?;
         // OrdinaryCreateFromConstructor runs before the data block is
         // allocated (see the ArrayBuffer constructor).
-        let proto = resolve_ctor_proto(vm, vm.realm.shared_array_buffer_proto.clone())?;
+        let proto = resolve_ctor_proto(vm, vm.realm.shared_array_buffer_proto)?;
         if len > crate::value::MAX_DENSE_ARRAY {
             return Err(vm.throw_range("SharedArrayBuffer allocation exceeds engine limit"));
         }
@@ -456,7 +451,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Ok(Value::Number(buffer_byte_length(&o) as f64))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("byteLength"),
         Some(Value::Object(bl_getter)),
         None,
@@ -472,7 +467,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         ))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("maxByteLength"),
         Some(Value::Object(mbl_getter)),
         None,
@@ -484,7 +479,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Ok(Value::Bool(ab_max_byte_length(&o).is_some()))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("growable"),
         Some(Value::Object(grw_getter)),
         None,
@@ -526,7 +521,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         let new_len = (end - start).max(0) as usize;
         // SpeciesConstructor(O, %SharedArrayBuffer%), then Construct(ctor, «newLen»).
         let default_ctor = vm.get_prop(
-            &Value::Object(vm.realm.global.clone()),
+            &Value::Object(vm.realm.global),
             &PropertyKey::str("SharedArrayBuffer"),
         )?;
         let ctor = ta_species_constructor(vm, &o, &default_ctor)?;
@@ -537,7 +532,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
                     if matches!(b.borrow().internal, Internal::ArrayBuffer(_))
                         && vm.is_shared_buffer(b) =>
                 {
-                    b.clone()
+                    *b
                 }
                 _ => return Err(vm.throw_type(
                     "SharedArrayBuffer.prototype.slice: species did not return a SharedArrayBuffer",
@@ -641,7 +636,7 @@ fn resolve_ctor_proto(vm: &mut Vm, fallback: JsObject) -> Result<JsObject, Value
 fn ta_fields(o: &JsObject) -> Option<(JsObject, usize, usize, TAKind)> {
     match &o.borrow().internal {
         Internal::TypedArray(t) => Some((
-            t.buffer.clone(),
+            t.buffer,
             t.byte_offset,
             crate::typed_array::ta_eff_length(t),
             t.kind,
@@ -662,7 +657,7 @@ fn ta_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
                     vm.throw_type("Cannot operate on a detached or out-of-bounds TypedArray")
                 );
             }
-            Ok(o.clone())
+            Ok(*o)
         }
         _ => Err(vm.throw_type("Method %TypedArray%.prototype called on incompatible receiver")),
     }
@@ -722,7 +717,7 @@ fn ta_revalidate(vm: &Vm, o: &JsObject) -> Result<usize, Value> {
 
 /// `SpeciesConstructor(O, defaultConstructor)` (spec 7.3.23) for typed arrays.
 fn ta_species_constructor(vm: &mut Vm, o: &JsObject, default: &Value) -> Result<Value, Value> {
-    let c = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("constructor"))?;
+    let c = vm.get_prop(&Value::Object(*o), &PropertyKey::str("constructor"))?;
     if c.is_undefined() {
         return Ok(default.clone());
     }
@@ -772,7 +767,7 @@ fn ta_species_create(vm: &mut Vm, exemplar: &JsObject, args: &[Value]) -> Result
     };
     // The default is the INTRINSIC per-kind constructor (stashed at install
     // time), not whatever `prototype.constructor` currently holds.
-    let base = vm.realm.typed_array_proto.clone();
+    let base = vm.realm.typed_array_proto;
     let ckey = PropertyKey::str(format!("__ctor_{}", kind.name()));
     let default_ctor = match base.borrow().own_get(&ckey).and_then(|p| p.value()) {
         Some(v) => v.clone(),
@@ -797,7 +792,7 @@ fn new_same_kind(vm: &mut Vm, kind: TAKind, len: usize) -> Result<JsObject, Valu
 }
 
 fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
-    let proto = vm.realm.typed_array_proto.clone();
+    let proto = vm.realm.typed_array_proto;
 
     // The abstract %TypedArray% constructor is not directly callable/constructable
     // by user code (per spec it throws), but it carries the shared statics
@@ -813,7 +808,7 @@ fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -822,7 +817,7 @@ fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ta_ctor.clone())),
+        Property::builtin(Value::Object(ta_ctor)),
     );
     define_species_getter(vm, &ta_ctor, species);
 
@@ -854,17 +849,14 @@ fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
             vm.iterate_to_vec(&src)?
         } else {
             let o = vm.to_object(&src)?;
-            let len_v = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("length"))?;
+            let len_v = vm.get_prop(&Value::Object(o), &PropertyKey::str("length"))?;
             let len = vm.to_length(&len_v)?;
             if len > crate::value::MAX_DENSE_ARRAY {
                 return Err(vm.throw_range("TypedArray allocation exceeds engine limit"));
             }
             let mut v = Vec::with_capacity(len.min(1 << 16));
             for i in 0..len {
-                v.push(vm.get_prop(
-                    &Value::Object(o.clone()),
-                    &PropertyKey::from_index(i as u32),
-                )?);
+                v.push(vm.get_prop(&Value::Object(o), &PropertyKey::from_index(i as u32))?);
             }
             v
         };
@@ -897,7 +889,7 @@ fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
         _ => Ok(Value::Undefined),
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::Sym(tag),
         Some(Value::Object(tag_getter)),
         None,
@@ -924,10 +916,10 @@ fn install_ta_accessors(vm: &mut Vm, proto: &JsObject) {
     // Pin the canonical getter so the loop-kernel `LoadLen` entry guard can
     // identity-check that a typed-array base still resolves `.length` to it.
     if let Value::Object(gobj) = &g {
-        vm.realm.ta_length_getter = Some(gobj.clone());
+        vm.realm.ta_length_getter = Some(*gobj);
     }
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str("length"),
         Some(g),
         None,
@@ -940,7 +932,7 @@ fn install_ta_accessors(vm: &mut Vm, proto: &JsObject) {
         Value::Number(ta_fields(o).map(|(_, _, l, k)| l * k.bytes()).unwrap_or(0) as f64)
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str("byteLength"),
         Some(g),
         None,
@@ -953,7 +945,7 @@ fn install_ta_accessors(vm: &mut Vm, proto: &JsObject) {
         Value::Number(ta_fields(o).map(|(_, off, _, _)| off).unwrap_or(0) as f64)
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str("byteOffset"),
         Some(g),
         None,
@@ -965,7 +957,7 @@ fn install_ta_accessors(vm: &mut Vm, proto: &JsObject) {
             .unwrap_or(Value::Undefined)
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str("buffer"),
         Some(g),
         None,
@@ -1044,7 +1036,7 @@ fn install_ta_methods(vm: &mut Vm, proto: &JsObject) {
             matches!(&src, Value::Object(so) if matches!(so.borrow().internal, Internal::TypedArray(_)));
         if is_ta_src {
             let so = match &src {
-                Value::Object(so) => so.clone(),
+                Value::Object(so) => *so,
                 _ => unreachable!(),
             };
             let src_vals = ta_values_v(vm, &so);
@@ -1080,14 +1072,14 @@ fn install_ta_methods(vm: &mut Vm, proto: &JsObject) {
         let fields = match &this {
             Value::Object(o) => match &o.borrow().internal {
                 Internal::TypedArray(t) => {
-                    Some((t.buffer.clone(), t.byte_offset, t.kind, t.length_tracking))
+                    Some((t.buffer, t.byte_offset, t.kind, t.length_tracking))
                 }
                 _ => None,
             },
             _ => None,
         };
         let (o, (buffer, byte_offset, kind, tracking)) = match (&this, fields) {
-            (Value::Object(o), Some(f)) => (o.clone(), f),
+            (Value::Object(o), Some(f)) => (*o, f),
             _ => {
                 return Err(vm.throw_type(
                     "Method %TypedArray%.prototype.subarray called on incompatible receiver",
@@ -1696,7 +1688,7 @@ fn install_ta_methods(vm: &mut Vm, proto: &JsObject) {
     });
     // [Symbol.iterator] = values
     let values = vm
-        .get_prop(&Value::Object(proto.clone()), &PropertyKey::str("values"))
+        .get_prop(&Value::Object(*proto), &PropertyKey::str("values"))
         .unwrap();
     let sym = vm.realm.symbol_iterator.clone();
     vm.define_value_sym(proto, sym, values);
@@ -1948,29 +1940,29 @@ fn default_numeric_compare(a: f64, b: f64) -> i32 {
 /// `Vm` alone (the helpers `new_same_kind`/`subarray` need them).
 fn per_kind_proto(vm: &mut Vm, kind: TAKind) -> JsObject {
     let key = PropertyKey::str(format!("__proto_{}", kind.name()));
-    let base = vm.realm.typed_array_proto.clone();
+    let base = vm.realm.typed_array_proto;
     if let Some(p) = base.borrow().own_get(&key) {
         if let Some(Value::Object(o)) = p.value() {
-            return o.clone();
+            return *o;
         }
     }
     // Should have been installed by install_kind_ctors; create a bare fallback.
-    let proto = vm.alloc_ordinary(Some(base.clone()));
+    let proto = vm.alloc_ordinary(Some(base));
     base.borrow_mut()
-        .own_insert(key, Property::builtin(Value::Object(proto.clone())));
+        .own_insert(key, Property::builtin(Value::Object(proto)));
     proto
 }
 
 fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
-    let ta_proto = vm.realm.typed_array_proto.clone();
+    let ta_proto = vm.realm.typed_array_proto;
     for kind in TAKind::all() {
         // Per-kind prototype chained to %TypedArray%.prototype.
-        let proto = vm.alloc_ordinary(Some(ta_proto.clone()));
+        let proto = vm.alloc_ordinary(Some(ta_proto));
         // Record it on the base so per_kind_proto can recover it from the Vm.
         let key = PropertyKey::str(format!("__proto_{}", kind.name()));
         ta_proto
             .borrow_mut()
-            .own_insert(key, Property::builtin(Value::Object(proto.clone())));
+            .own_insert(key, Property::builtin(Value::Object(proto)));
 
         let bytes_per = kind.bytes() as f64;
         let name = kind.name();
@@ -2014,7 +2006,7 @@ fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
             construct,
         );
         // Concrete ctor inherits from %TypedArray%.
-        ctor.borrow_mut().proto = Some(ta_ctor.clone());
+        ctor.borrow_mut().proto = Some(*ta_ctor);
         vm.install_ctor(name, &ctor, &proto);
         // Record the INTRINSIC ctor on the base proto so TypedArraySpeciesCreate
         // can use it as the default even after `prototype.constructor` is
@@ -2023,7 +2015,7 @@ fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
         let ckey = PropertyKey::str(format!("__ctor_{}", kind.name()));
         ta_proto
             .borrow_mut()
-            .own_insert(ckey, Property::builtin(Value::Object(ctor.clone())));
+            .own_insert(ckey, Property::builtin(Value::Object(ctor)));
 
         // BYTES_PER_ELEMENT on both ctor and prototype (non-writable,
         // non-enumerable, non-configurable).
@@ -2051,12 +2043,12 @@ fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
 /// constructor can initialize the derived instance in place.
 fn subclass_instance_of(vm: &mut Vm, obj: &JsObject, kind: TAKind) -> bool {
     let target = per_kind_proto(vm, kind);
-    let mut cur = obj.borrow().proto.clone();
+    let mut cur = obj.borrow().proto;
     while let Some(p) = cur {
         if p.same(&target) {
             return true;
         }
-        cur = p.borrow().proto.clone();
+        cur = p.borrow().proto;
     }
     false
 }
@@ -2070,7 +2062,7 @@ fn construct_typed_array(vm: &mut Vm, kind: TAKind, args: &[Value]) -> Result<Va
     match &first {
         // new T(buffer, byteOffset?, length?)
         Value::Object(o) if matches!(o.borrow().internal, Internal::ArrayBuffer(_)) => {
-            let buffer = o.clone();
+            let buffer = *o;
             let byte_offset = {
                 let off = to_integer_or_infinity(vm, &arg(args, 1))?;
                 if off < 0.0 || off.is_infinite() {
@@ -2131,7 +2123,7 @@ fn construct_typed_array(vm: &mut Vm, kind: TAKind, args: &[Value]) -> Result<Va
         }
         // new T(typedArray | arrayLike | iterable)
         Value::Object(o) if matches!(o.borrow().internal, Internal::TypedArray(_)) => {
-            let src = o.clone();
+            let src = *o;
             // A detached or out-of-bounds source TypedArray is a TypeError.
             if ta_out_of_bounds(&src) {
                 return Err(vm.throw_type("source TypedArray is detached or out of bounds"));
@@ -2204,7 +2196,7 @@ fn construct_typed_array(vm: &mut Vm, kind: TAKind, args: &[Value]) -> Result<Va
 // =========================================================================
 
 fn install_data_view(vm: &mut Vm) {
-    let proto = vm.realm.data_view_proto.clone();
+    let proto = vm.realm.data_view_proto;
 
     let construct = |vm: &mut Vm, _t: Value, args: &[Value]| -> Result<Value, Value> {
         let buffer = match arg(args, 0) {
@@ -2248,7 +2240,7 @@ fn install_data_view(vm: &mut Vm) {
         // OrdinaryCreateFromConstructor may run user code (a `prototype`
         // getter on new.target) that detaches or resizes the buffer — the
         // spec revalidates afterwards, before the instance escapes.
-        let proto = resolve_ctor_proto(vm, vm.realm.data_view_proto.clone())?;
+        let proto = resolve_ctor_proto(vm, vm.realm.data_view_proto)?;
         if matches!(buffer.borrow().internal, Internal::ArrayBuffer(None)) {
             return Err(vm.throw_type("Cannot construct a DataView on a detached ArrayBuffer"));
         }
@@ -2278,7 +2270,7 @@ fn install_data_view(vm: &mut Vm) {
     // Accessors: buffer / byteLength / byteOffset.
     let g = vm.new_native("get buffer", 0, |vm, this, _a| match &this {
         Value::Object(o) => match &o.borrow().internal {
-            Internal::DataView(d) => Ok(Value::Object(d.buffer.clone())),
+            Internal::DataView(d) => Ok(Value::Object(d.buffer)),
             _ => {
                 Err(vm.throw_type("get DataView.prototype.buffer called on incompatible receiver"))
             }
@@ -2286,7 +2278,7 @@ fn install_data_view(vm: &mut Vm) {
         _ => Err(vm.throw_type("get DataView.prototype.buffer called on incompatible receiver")),
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("buffer"),
         Some(Value::Object(g)),
         None,
@@ -2302,7 +2294,7 @@ fn install_data_view(vm: &mut Vm) {
         }
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("byteLength"),
         Some(Value::Object(g)),
         None,
@@ -2323,7 +2315,7 @@ fn install_data_view(vm: &mut Vm) {
         }
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("byteOffset"),
         Some(Value::Object(g)),
         None,
@@ -2399,7 +2391,7 @@ impl DvKind {
 /// Snapshot DataView fields without holding a borrow across vm.* calls.
 fn dv_fields(o: &JsObject) -> Option<(JsObject, usize, usize)> {
     match &o.borrow().internal {
-        Internal::DataView(d) => Some((d.buffer.clone(), d.byte_offset, d.byte_length)),
+        Internal::DataView(d) => Some((d.buffer, d.byte_offset, d.byte_length)),
         _ => None,
     }
 }
@@ -2436,7 +2428,7 @@ fn dv_live_len(vm: &Vm, o: &JsObject) -> Result<usize, Value> {
 fn define_dv_get(vm: &mut Vm, proto: &JsObject, name: &str, kind: DvKind) {
     vm.define_method(proto, name, 1, move |vm, this, args| {
         let o = match &this {
-            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => o.clone(),
+            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => *o,
             _ => {
                 return Err(
                     vm.throw_type("DataView.prototype method called on incompatible receiver")
@@ -2475,7 +2467,7 @@ fn define_dv_get(vm: &mut Vm, proto: &JsObject, name: &str, kind: DvKind) {
 fn define_dv_set(vm: &mut Vm, proto: &JsObject, name: &str, kind: DvKind) {
     vm.define_method(proto, name, 2, move |vm, this, args| {
         let o = match &this {
-            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => o.clone(),
+            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => *o,
             _ => {
                 return Err(
                     vm.throw_type("DataView.prototype method called on incompatible receiver")
@@ -2517,7 +2509,7 @@ fn define_dv_set(vm: &mut Vm, proto: &JsObject, name: &str, kind: DvKind) {
 fn define_dv_get_big(vm: &mut Vm, proto: &JsObject, name: &str, kind: TAKind) {
     vm.define_method(proto, name, 1, move |vm, this, args| {
         let o = match &this {
-            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => o.clone(),
+            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => *o,
             _ => {
                 return Err(
                     vm.throw_type("DataView.prototype method called on incompatible receiver")
@@ -2569,7 +2561,7 @@ fn define_dv_get_big(vm: &mut Vm, proto: &JsObject, name: &str, kind: TAKind) {
 fn define_dv_set_big(vm: &mut Vm, proto: &JsObject, name: &str, kind: TAKind) {
     vm.define_method(proto, name, 2, move |vm, this, args| {
         let o = match &this {
-            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => o.clone(),
+            Value::Object(o) if matches!(o.borrow().internal, Internal::DataView(_)) => *o,
             _ => {
                 return Err(
                     vm.throw_type("DataView.prototype method called on incompatible receiver")
@@ -2836,7 +2828,7 @@ fn to_index(vm: &mut Vm, v: &Value) -> Result<usize, Value> {
 /// that to `Int32Array` / `BigInt64Array` (the only types `wait`/`notify` accept).
 fn atomic_ta(vm: &mut Vm, value: &Value, waitable: bool) -> Result<(JsObject, TAKind), Value> {
     let o = match value {
-        Value::Object(o) if matches!(o.borrow().internal, Internal::TypedArray(_)) => o.clone(),
+        Value::Object(o) if matches!(o.borrow().internal, Internal::TypedArray(_)) => *o,
         _ => return Err(vm.throw_type("Atomics: argument is not an integer TypedArray")),
     };
     if ta_out_of_bounds(&o) {
@@ -2901,7 +2893,7 @@ fn atomic_revalidate(
 /// The backing buffer of a (validated) typed array.
 fn ta_buffer(o: &JsObject) -> JsObject {
     match &o.borrow().internal {
-        Internal::TypedArray(t) => t.buffer.clone(),
+        Internal::TypedArray(t) => t.buffer,
         _ => unreachable!(),
     }
 }
@@ -3194,7 +3186,7 @@ fn is_iterable(vm: &mut Vm, v: &Value) -> Result<bool, Value> {
 /// Install `Uint8Array.fromBase64/fromHex` and
 /// `Uint8Array.prototype.toBase64/toHex/setFromBase64/setFromHex`.
 fn install_base64_hex(vm: &mut Vm) {
-    let global = vm.realm.global.clone();
+    let global = vm.realm.global;
     let ctor = match vm
         .get_prop(&Value::Object(global), &PropertyKey::str("Uint8Array"))
         .ok()
@@ -3203,7 +3195,7 @@ fn install_base64_hex(vm: &mut Vm) {
         _ => return,
     };
     let proto = match vm
-        .get_prop(&Value::Object(ctor.clone()), &PropertyKey::str("prototype"))
+        .get_prop(&Value::Object(ctor), &PropertyKey::str("prototype"))
         .ok()
     {
         Some(Value::Object(o)) => o,
@@ -3346,7 +3338,7 @@ fn validate_uint8(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     if let Value::Object(o) = this {
         if let Internal::TypedArray(t) = &o.borrow().internal {
             if matches!(t.kind, TAKind::U8) {
-                return Ok(o.clone());
+                return Ok(*o);
             }
         }
     }
@@ -3398,20 +3390,20 @@ fn write_uint8(o: &JsObject, bytes: &[u8]) {
 fn new_u8_array(vm: &mut Vm, bytes: Vec<u8>) -> Value {
     let len = bytes.len();
     let buf = vm.alloc(ObjectData::new(
-        Some(vm.realm.array_buffer_proto.clone()),
+        Some(vm.realm.array_buffer_proto),
         Internal::ArrayBuffer(Some(bytes)),
     ));
     let proto = match vm.get_prop(
-        &Value::Object(vm.realm.global.clone()),
+        &Value::Object(vm.realm.global),
         &PropertyKey::str("Uint8Array"),
     ) {
         Ok(Value::Object(c)) => {
             match vm.get_prop(&Value::Object(c), &PropertyKey::str("prototype")) {
                 Ok(Value::Object(p)) => p,
-                _ => vm.realm.typed_array_proto.clone(),
+                _ => vm.realm.typed_array_proto,
             }
         }
-        _ => vm.realm.typed_array_proto.clone(),
+        _ => vm.realm.typed_array_proto,
     };
     Value::Object(vm.new_typed_array(TAKind::U8, buf, 0, len, proto))
 }

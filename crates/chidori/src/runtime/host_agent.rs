@@ -372,18 +372,15 @@ impl DetachedAgentHub {
             &entry.factory(),
             &entry.state.lock().unwrap().descriptor.clone(),
         );
-        let name = entry.name.clone();
-        std::thread::Builder::new()
-            .name(format!("chidori-agent-{name}"))
-            .stack_size(AGENT_THREAD_STACK_BYTES)
-            .spawn(move || {
-                supervise_detached(hub(), &entry);
-                let mut state = entry.state.lock().unwrap();
-                state.thread_live = false;
-                state.live_ctx = None;
-                entry.signal.notify_all();
-            })
-            .map_err(|err| format!("chidori.agents.spawn: spawning agent thread: {err}"))?;
+        // A pooled VM thread (see `chidori_js::threads`).
+        chidori_js::threads::spawn(AGENT_THREAD_STACK_BYTES, move || {
+            supervise_detached(hub(), &entry);
+            let mut state = entry.state.lock().unwrap();
+            state.thread_live = false;
+            state.live_ctx = None;
+            entry.signal.notify_all();
+        })
+        .map_err(|err| format!("chidori.agents.spawn: spawning agent thread: {err}"))?;
         Ok(())
     }
 

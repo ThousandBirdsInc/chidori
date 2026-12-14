@@ -127,13 +127,13 @@ fn install_typedarray_lazy(vm: &mut Vm) {
 fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn(&mut Vm)) {
     use std::cell::Cell;
     use std::rc::Rc;
-    let done: Rc<Cell<bool>> = Rc::new(Cell::new(false));
+    let done: crate::gc::NoGc<Rc<Cell<bool>>> = crate::gc::NoGc(Rc::new(Cell::new(false)));
     vm.realm.lazy_sections.push(crate::realm::LazySection {
         names,
         install,
-        done: done.clone(),
+        done: done.0.clone(),
     });
-    let global = vm.realm.global.clone();
+    let global = vm.realm.global;
     for name in names {
         let getter = {
             let done = done.clone();
@@ -143,7 +143,7 @@ fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn
                 }
                 // Read the own slot directly (not a generic [[Get]]) so a
                 // stale getter reference can never re-enter itself.
-                let g = vm.realm.global.clone();
+                let g = vm.realm.global;
                 let v = g
                     .borrow()
                     .own_get(&PropertyKey::str(name))
@@ -160,7 +160,7 @@ fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn
                 if !done.replace(true) {
                     install(vm);
                 }
-                let g = vm.realm.global.clone();
+                let g = vm.realm.global;
                 g.borrow_mut()
                     .own_insert(PropertyKey::str(name), Property::builtin(arg(args, 0)));
                 Ok(Value::Undefined)
@@ -251,7 +251,7 @@ fn install_restricted_properties(vm: &mut Vm) {
         construct: None,
     };
     let tte = vm.alloc(ObjectData::new(
-        Some(vm.realm.function_proto.clone()),
+        Some(vm.realm.function_proto),
         Internal::Function(FunctionInner::Native(nf)),
     ));
     {
@@ -260,17 +260,17 @@ fn install_restricted_properties(vm: &mut Vm) {
         b.own_insert(PropertyKey::str("name"), frozen(Value::str("")));
         b.extensible = false;
     }
-    vm.realm.throw_type_error = tte.clone();
+    vm.realm.throw_type_error = tte;
 
     let poison = Property {
         kind: PropertyKind::Accessor {
-            get: Some(Value::Object(tte.clone())),
+            get: Some(Value::Object(tte)),
             set: Some(Value::Object(tte)),
         },
         enumerable: false,
         configurable: true,
     };
-    let fp = vm.realm.function_proto.clone();
+    let fp = vm.realm.function_proto;
     let mut b = fp.borrow_mut();
     b.own_insert(PropertyKey::str("caller"), poison.clone());
     b.own_insert(PropertyKey::str("arguments"), poison);
@@ -337,13 +337,13 @@ fn install_kind_function(
         move |vm, _t, args| compile_kind_function(vm, src_prefix, args),
     );
     // [[Prototype]] of the constructor is %Function% (the Function constructor).
-    ctor.borrow_mut().proto = Some(function_ctor.clone());
+    ctor.borrow_mut().proto = Some(*function_ctor);
     // Constructor.prototype = func_proto (non-writable, non-enumerable, non-config).
     ctor.borrow_mut().own_insert(
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(func_proto.clone()),
+                value: Value::Object(func_proto),
                 writable: false,
             },
             enumerable: false,
@@ -355,10 +355,7 @@ fn install_kind_function(
         fp.own_insert(PropertyKey::str("constructor"), ro_c(Value::Object(ctor)));
         fp.own_insert(tag_key.clone(), ro_c(Value::str(ctor_name)));
         if let Some((ip, _)) = &instance {
-            fp.own_insert(
-                PropertyKey::str("prototype"),
-                ro_c(Value::Object(ip.clone())),
-            );
+            fp.own_insert(PropertyKey::str("prototype"), ro_c(Value::Object(*ip)));
         }
     }
     if let Some((ip, instance_tag)) = instance {
@@ -423,12 +420,12 @@ fn inspect_object(vm: &mut Vm, o: &JsObject, depth: usize, seen: &mut Vec<usize>
             Internal::Error => {
                 drop(b);
                 let name = vm
-                    .get_prop(&Value::Object(o.clone()), &PropertyKey::str("name"))
+                    .get_prop(&Value::Object(*o), &PropertyKey::str("name"))
                     .ok()
                     .map(|v| vm.to_string_lossy(&v))
                     .unwrap_or_else(|| "Error".into());
                 let msg = vm
-                    .get_prop(&Value::Object(o.clone()), &PropertyKey::str("message"))
+                    .get_prop(&Value::Object(*o), &PropertyKey::str("message"))
                     .ok()
                     .map(|v| vm.to_string_lossy(&v))
                     .unwrap_or_default();
@@ -461,7 +458,7 @@ fn inspect_object(vm: &mut Vm, o: &JsObject, depth: usize, seen: &mut Vec<usize>
             let mut parts = Vec::new();
             for k in keys {
                 let val = vm
-                    .get_prop(&Value::Object(o.clone()), &PropertyKey::Str(k.clone()))
+                    .get_prop(&Value::Object(*o), &PropertyKey::Str(k.clone()))
                     .unwrap_or(Value::Undefined);
                 let vs = inspect(vm, &val, depth + 1, seen);
                 let key_disp = if is_ident(k.as_str()) {
@@ -492,10 +489,10 @@ fn is_ident(s: &str) -> bool {
 }
 
 fn install_globals(vm: &mut Vm) {
-    let global = vm.realm.global.clone();
+    let global = vm.realm.global;
 
     // Value globals.
-    vm.define_value(&global, "globalThis", Value::Object(global.clone()));
+    vm.define_value(&global, "globalThis", Value::Object(global));
     // undefined / NaN / Infinity are non-writable, non-enumerable, non-configurable.
     vm.define_constant(&global, "undefined", Value::Undefined);
     vm.define_constant(&global, "NaN", Value::Number(f64::NAN));
@@ -521,7 +518,7 @@ fn install_globals(vm: &mut Vm) {
     // Number.parseFloat (installed by the numbers section), per spec.
     for name in ["parseInt", "parseFloat"] {
         let f = vm
-            .get_prop(&Value::Object(global.clone()), &PropertyKey::str("Number"))
+            .get_prop(&Value::Object(global), &PropertyKey::str("Number"))
             .ok()
             .and_then(|n| vm.get_prop(&n, &PropertyKey::str(name)).ok())
             .unwrap_or(Value::Undefined);
@@ -595,9 +592,7 @@ fn install_globals(vm: &mut Vm) {
     });
     // Remember the %eval% intrinsic's identity: `Op::DirectEval` performs
     // direct-eval semantics only when the callee IS this object.
-    if let Ok(Value::Object(ef)) =
-        vm.get_prop(&Value::Object(global.clone()), &PropertyKey::str("eval"))
-    {
+    if let Ok(Value::Object(ef)) = vm.get_prop(&Value::Object(global), &PropertyKey::str("eval")) {
         vm.realm.eval_fn = Some(ef);
     }
 
@@ -629,7 +624,7 @@ fn install_globals(vm: &mut Vm) {
         }
     };
     let function_ctor = vm.new_native_ctor("Function", 1, make_function, make_function);
-    let function_proto = vm.realm.function_proto.clone();
+    let function_proto = vm.realm.function_proto;
     vm.install_ctor("Function", &function_ctor, &function_proto);
 
     // %GeneratorFunction%, %AsyncFunction%, %AsyncGeneratorFunction% — the dynamic
@@ -641,15 +636,15 @@ fn install_globals(vm: &mut Vm) {
         &function_ctor,
         "function* anonymous",
         "GeneratorFunction",
-        vm.realm.generator_function_proto.clone(),
-        Some((vm.realm.generator_proto.clone(), "Generator")),
+        vm.realm.generator_function_proto,
+        Some((vm.realm.generator_proto, "Generator")),
     );
     install_kind_function(
         vm,
         &function_ctor,
         "async function anonymous",
         "AsyncFunction",
-        vm.realm.async_function_proto.clone(),
+        vm.realm.async_function_proto,
         None,
     );
     install_kind_function(
@@ -657,8 +652,8 @@ fn install_globals(vm: &mut Vm) {
         &function_ctor,
         "async function* anonymous",
         "AsyncGeneratorFunction",
-        vm.realm.async_generator_function_proto.clone(),
-        Some((vm.realm.async_generator_proto.clone(), "AsyncGenerator")),
+        vm.realm.async_generator_function_proto,
+        Some((vm.realm.async_generator_proto, "AsyncGenerator")),
     );
 
     // queueMicrotask.
@@ -667,10 +662,11 @@ fn install_globals(vm: &mut Vm) {
         if !vm.is_callable(&cb) {
             return Err(vm.throw_type("queueMicrotask requires a function"));
         }
+        let cb = crate::gc::Rooted::new(cb);
         vm.microtasks
-            .push_back(crate::vm::Microtask::Job(Box::new(move |vm: &mut Vm| {
-                vm.call(cb, Value::Undefined, &[]).map(|_| ())
-            })));
+            .push_back(crate::vm::Microtask::job(move |vm: &mut Vm| {
+                vm.call(cb.clone(), Value::Undefined, &[]).map(|_| ())
+            }));
         Ok(Value::Undefined)
     });
 }

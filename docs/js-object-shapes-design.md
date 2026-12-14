@@ -218,7 +218,7 @@ workload allocates a record per iteration) and colder property access.
   dictionary path IS today's battle-tested code; shapes only ever serve the
   append-only common case.
 - **Memory**: transition trees can retain dead shapes. Per-`Vm` rooting +
-  the existing cycle collector's registry covers reclamation at quiescence;
+  the collector reclaims the objects that pin them;
   shapes hold no `Value`s, only keys.
 - **`u128` liveness / slot bounds**: slot vecs cap at the same bound as
   dictionary properties today (no new limit).

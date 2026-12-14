@@ -73,10 +73,10 @@
 //! children never outlive their supervisor and registered names are released
 //! for the restarted attempt to re-claim.
 
+use chidori_js::threads::JoinHandle;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Condvar, Mutex};
-use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use chrono::Utc;
@@ -858,60 +858,59 @@ fn start_actor(
         let range = range.clone();
         let anchor_vfs = ctx.vfs_snapshot();
         let owner_for_down = owner.clone();
-        std::thread::Builder::new()
-            .name(format!("chidori-{pid}"))
-            .stack_size(ACTOR_THREAD_STACK_BYTES)
-            .spawn(move || {
-                let outcome = supervise(
-                    &backend,
-                    &parent_ctx,
-                    &hub,
-                    &shared,
-                    &pid,
-                    &source,
-                    &input,
-                    &options,
-                    &range,
-                    &anchor_vfs,
-                );
-                // Children must not outlive their supervisor: reap any this
-                // actor spawned and never settled, BEFORE going terminal, so
-                // whoever joins this actor observes a fully-settled subtree.
-                hub.stop_owned_subtree(&pid);
-                // A settle the owner isn't necessarily watching for — failed
-                // (restart budget spent) or paused (parked on something the
-                // runtime can't answer) — delivers a monitor message to the
-                // owner's mailbox, so a fan-in `receive` loop can observe
-                // worker death instead of waiting out its timeout. Completed
-                // and stopped settles are the owner's own join/stop flow.
-                // Delivered BEFORE the terminal transition so a receive that
-                // fails fast on "all actors settled" can never miss it.
-                if matches!(outcome.status, "failed" | "paused") {
-                    let payload = json!({
-                        "pid": pid,
-                        "name": options.name,
-                        "status": outcome.status,
-                        "error": outcome.error.clone(),
-                        "pendingPrompt": outcome.pending_prompt.clone(),
-                        "restarts": outcome.restarts,
-                    });
-                    let from = json!({ "kind": "agent", "id": pid });
-                    match owner_for_down {
-                        Some(ref owner_pid) => {
-                            if let Some(owner_shared) = hub.shared_of(owner_pid) {
-                                owner_shared.deliver(DOWN_MESSAGE, payload, from);
-                            }
+        // A pooled VM thread: its object-slot pool is reused by the next
+        // actor instead of being stranded when this one settles.
+        chidori_js::threads::spawn(ACTOR_THREAD_STACK_BYTES, move || {
+            let outcome = supervise(
+                &backend,
+                &parent_ctx,
+                &hub,
+                &shared,
+                &pid,
+                &source,
+                &input,
+                &options,
+                &range,
+                &anchor_vfs,
+            );
+            // Children must not outlive their supervisor: reap any this
+            // actor spawned and never settled, BEFORE going terminal, so
+            // whoever joins this actor observes a fully-settled subtree.
+            hub.stop_owned_subtree(&pid);
+            // A settle the owner isn't necessarily watching for — failed
+            // (restart budget spent) or paused (parked on something the
+            // runtime can't answer) — delivers a monitor message to the
+            // owner's mailbox, so a fan-in `receive` loop can observe
+            // worker death instead of waiting out its timeout. Completed
+            // and stopped settles are the owner's own join/stop flow.
+            // Delivered BEFORE the terminal transition so a receive that
+            // fails fast on "all actors settled" can never miss it.
+            if matches!(outcome.status, "failed" | "paused") {
+                let payload = json!({
+                    "pid": pid,
+                    "name": options.name,
+                    "status": outcome.status,
+                    "error": outcome.error.clone(),
+                    "pendingPrompt": outcome.pending_prompt.clone(),
+                    "restarts": outcome.restarts,
+                });
+                let from = json!({ "kind": "agent", "id": pid });
+                match owner_for_down {
+                    Some(ref owner_pid) => {
+                        if let Some(owner_shared) = hub.shared_of(owner_pid) {
+                            owner_shared.deliver(DOWN_MESSAGE, payload, from);
                         }
-                        None => hub.deliver_to_parent(DOWN_MESSAGE, payload, from),
                     }
+                    None => hub.deliver_to_parent(DOWN_MESSAGE, payload, from),
                 }
-                shared.set_lifecycle(Lifecycle::Terminal(outcome.status.to_string()));
-                // Wake a parent blocked in `receive` so it can re-check
-                // whether anything can still send to it.
-                hub.parent_notify.notify_all();
-                outcome
-            })
-            .map_err(|err| format!("chidori.actors.spawn: spawning actor thread: {err}"))?
+            }
+            shared.set_lifecycle(Lifecycle::Terminal(outcome.status.to_string()));
+            // Wake a parent blocked in `receive` so it can re-check
+            // whether anything can still send to it.
+            hub.parent_notify.notify_all();
+            outcome
+        })
+        .map_err(|err| format!("chidori.actors.spawn: spawning actor thread: {err}"))?
     };
 
     hub.inner.lock().unwrap().actors.insert(

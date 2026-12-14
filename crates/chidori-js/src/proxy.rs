@@ -50,7 +50,7 @@ impl Vm {
                 if p.revoked {
                     Err(self.throw_type("Cannot perform operation on a revoked proxy"))
                 } else {
-                    Ok((p.target.clone(), p.handler.clone()))
+                    Ok((p.target, p.handler))
                 }
             }
             _ => Err(self.throw_type("not a Proxy")),
@@ -66,7 +66,7 @@ impl Vm {
     /// object with the default prototype.
     pub fn get_function_realm_check(&mut self, v: &Value) -> Result<(), Value> {
         let mut cur = match v {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Ok(()),
         };
         // Bound/proxy chains are finite (each link wraps an already-existing
@@ -74,8 +74,8 @@ impl Vm {
         for _ in 0..1000 {
             let next = match &cur.borrow().internal {
                 Internal::Proxy(p) if p.revoked => None,
-                Internal::Proxy(p) => Some(p.target.clone()),
-                Internal::Function(FunctionInner::Bound(b)) => Some(b.target.clone()),
+                Internal::Proxy(p) => Some(p.target),
+                Internal::Function(FunctionInner::Bound(b)) => Some(b.target),
                 _ => return Ok(()),
             };
             match next {
@@ -89,7 +89,7 @@ impl Vm {
     /// Look up a trap on the handler: `None` if absent/undefined/null, `Some(fn)`
     /// if callable, else a TypeError.
     fn proxy_trap(&mut self, handler: &JsObject, name: &str) -> Result<Option<Value>, Value> {
-        let t = self.get_prop(&Value::Object(handler.clone()), &PropertyKey::str(name))?;
+        let t = self.get_prop(&Value::Object(*handler), &PropertyKey::str(name))?;
         if t.is_undefined() || t.is_null() {
             Ok(None)
         } else if self.is_callable(&t) {
@@ -114,7 +114,7 @@ impl Vm {
                 let result = self.call(
                     trap,
                     Value::Object(handler),
-                    &[Value::Object(target.clone()), key_to_value(key), receiver],
+                    &[Value::Object(target), key_to_value(key), receiver],
                 )?;
                 // Invariant: a non-configurable, non-writable own data property
                 // must report its exact value; a non-configurable accessor with no
@@ -163,7 +163,7 @@ impl Vm {
                     trap,
                     Value::Object(handler),
                     &[
-                        Value::Object(target.clone()),
+                        Value::Object(target),
                         key_to_value(key),
                         value.clone(),
                         receiver,
@@ -210,7 +210,7 @@ impl Vm {
                 let r = self.call(
                     trap,
                     Value::Object(handler),
-                    &[Value::Object(target.clone()), key_to_value(key)],
+                    &[Value::Object(target), key_to_value(key)],
                 )?;
                 let b = self.to_boolean(&r);
                 if !b {
@@ -243,7 +243,7 @@ impl Vm {
                 let r = self.call(
                     trap,
                     Value::Object(handler),
-                    &[Value::Object(target.clone()), key_to_value(key)],
+                    &[Value::Object(target), key_to_value(key)],
                 )?;
                 let b = self.to_boolean(&r);
                 if b {
@@ -276,11 +276,7 @@ impl Vm {
                 Ok(self.own_keys(&target))
             }
             Some(trap) => {
-                let r = self.call(
-                    trap,
-                    Value::Object(handler),
-                    &[Value::Object(target.clone())],
-                )?;
+                let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
                 // The trap must return an array-like of strings/symbols. Build the
                 // key list, rejecting non-key entries and duplicates.
                 let arr = match &r {
@@ -423,16 +419,11 @@ impl Vm {
                 Ok(target
                     .borrow()
                     .proto
-                    .clone()
                     .map(Value::Object)
                     .unwrap_or(Value::Null))
             }
             Some(trap) => {
-                let r = self.call(
-                    trap,
-                    Value::Object(handler),
-                    &[Value::Object(target.clone())],
-                )?;
+                let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
                 if !matches!(r, Value::Object(_) | Value::Null) {
                     return Err(
                         self.throw_type("proxy getPrototypeOf trap must return an object or null")
@@ -444,7 +435,6 @@ impl Vm {
                     let current = target
                         .borrow()
                         .proto
-                        .clone()
                         .map(Value::Object)
                         .unwrap_or(Value::Null);
                     if !same_value(&r, &current) {
@@ -469,7 +459,7 @@ impl Vm {
                 // extensibility, immutable-prototype exotics, and the
                 // prototype-chain cycle check all apply.
                 let p = match &proto {
-                    Value::Object(po) => Some(po.clone()),
+                    Value::Object(po) => Some(*po),
                     _ => None,
                 };
                 Ok(crate::builtins::fundamental::ordinary_set_prototype_of(
@@ -480,7 +470,7 @@ impl Vm {
                 let r = self.call(
                     trap,
                     Value::Object(handler),
-                    &[Value::Object(target.clone()), proto.clone()],
+                    &[Value::Object(target), proto.clone()],
                 )?;
                 if !self.to_boolean(&r) {
                     return Ok(false);
@@ -513,11 +503,7 @@ impl Vm {
                 Ok(target.borrow().extensible)
             }
             Some(trap) => {
-                let r = self.call(
-                    trap,
-                    Value::Object(handler),
-                    &[Value::Object(target.clone())],
-                )?;
+                let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
                 let b = self.to_boolean(&r);
                 if b != target.borrow().extensible {
                     return Err(
@@ -541,11 +527,7 @@ impl Vm {
                 ))
             }
             Some(trap) => {
-                let r = self.call(
-                    trap,
-                    Value::Object(handler),
-                    &[Value::Object(target.clone())],
-                )?;
+                let r = self.call(trap, Value::Object(handler), &[Value::Object(target)])?;
                 let b = self.to_boolean(&r);
                 if b && target.borrow().extensible {
                     return Err(self.throw_type(
@@ -582,7 +564,7 @@ impl Vm {
                 let r = self.call(
                     trap,
                     Value::Object(handler),
-                    &[Value::Object(target.clone()), key_to_value(key)],
+                    &[Value::Object(target), key_to_value(key)],
                 )?;
                 if !matches!(r, Value::Object(_) | Value::Undefined) {
                     return Err(self.throw_type(
@@ -757,11 +739,7 @@ impl Vm {
         if matches!(o.borrow().internal, Internal::Proxy(_)) {
             self.proxy_get_prototype_of(o)
         } else {
-            Ok(o.borrow()
-                .proto
-                .clone()
-                .map(Value::Object)
-                .unwrap_or(Value::Null))
+            Ok(o.borrow().proto.map(Value::Object).unwrap_or(Value::Null))
         }
     }
 
@@ -783,7 +761,7 @@ impl Vm {
         // determines whether the write succeeds (accessor with/without setter,
         // writable/non-writable data property). A proxy encountered on the chain
         // re-dispatches its own `[[Set]]`.
-        let mut cur = target.clone();
+        let mut cur = *target;
         loop {
             if matches!(cur.borrow().internal, Internal::Proxy(_)) {
                 return self.proxy_set(&cur, key, value, receiver);
@@ -810,7 +788,7 @@ impl Vm {
                     }
                 },
                 None => {
-                    let proto = cur.borrow().proto.clone();
+                    let proto = cur.borrow().proto;
                     match proto {
                         Some(p) => cur = p,
                         None => break,
@@ -853,7 +831,7 @@ impl Vm {
                 }
                 // Reuse the engine's ordinary (sloppy) set, which honours
                 // array/exotic handling and writability.
-                self.set_prop(&Value::Object(r.clone()), key, value)?;
+                self.set_prop(&Value::Object(*r), key, value)?;
                 Ok(true)
             }
             _ => Ok(false),
@@ -881,11 +859,7 @@ impl Vm {
                 let r = self.call(
                     trap,
                     Value::Object(handler),
-                    &[
-                        Value::Object(target.clone()),
-                        key_to_value(key),
-                        desc.clone(),
-                    ],
+                    &[Value::Object(target), key_to_value(key), desc.clone()],
                 )?;
                 if !self.to_boolean(&r) {
                     return Ok(false);
@@ -954,7 +928,7 @@ impl Vm {
 pub fn install(vm: &mut Vm) {
     fn obj_arg(vm: &mut Vm, args: &[Value], i: usize, what: &str) -> Result<JsObject, Value> {
         match args.get(i) {
-            Some(Value::Object(o)) => Ok(o.clone()),
+            Some(Value::Object(o)) => Ok(*o),
             _ => Err(vm.throw_type(&format!("Cannot create proxy with a non-object as {what}"))),
         }
     }
@@ -976,7 +950,7 @@ pub fn install(vm: &mut Vm) {
         let handler = obj_arg(vm, args, 1, "handler")?;
         let proxy = vm.new_proxy(target, handler);
         let revoke = {
-            let p = proxy.clone();
+            let p = crate::gc::Rooted::new(proxy);
             vm.new_native("", 0, move |_vm, _t, _a| {
                 if let Internal::Proxy(pd) = &mut p.borrow_mut().internal {
                     pd.revoked = true;
@@ -1006,7 +980,7 @@ pub fn install(vm: &mut Vm) {
     // Proxies are transparent to script by design, so `util.types.isProxy`
     // cannot be written in JS; expose the engine's brand check the way V8 does
     // for Node. Revoked proxies still answer true, matching V8's `IsProxy`.
-    let global = vm.realm.global.clone();
+    let global = vm.realm.global;
     vm.define_method(&global, "__chidori_is_proxy", 1, |vm, _t, args| {
         Ok(Value::Bool(match args.first() {
             Some(Value::Object(o)) => vm.is_proxy(o),

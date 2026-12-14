@@ -755,16 +755,14 @@ fn a_legacy_blob_with_a_byte_array_journal_still_restores() {
 
 #[test]
 fn dropping_a_runtime_releases_its_realm() {
-    // The realm graph is full of Rc cycles reference counting cannot reclaim;
-    // ReplayRuntime's Drop breaks them via Vm::dispose. Hold a weak handle to
-    // the global object across the drop: if the realm leaked, the cycle keeps
-    // the global alive and the upgrade succeeds.
+    // Dropping a runtime returns its whole heap. Hold a handle to the global
+    // object across the drop: if the heap leaked, the slot is still live.
     let (rt, _op, journal) = record_until_suspended(ASYNC_BUNDLE, &["fetchValue", "report"]);
     let blob = rt.to_blob(&["fetchValue", "report"]);
-    let weak_recorder = std::rc::Rc::downgrade(&rt.vm.realm.global.0);
+    let weak_recorder = rt.vm.realm.global;
     drop(rt);
     assert!(
-        weak_recorder.upgrade().is_none(),
+        weak_recorder.is_collected(),
         "the recording runtime leaked its realm"
     );
     let _ = journal;
@@ -772,10 +770,10 @@ fn dropping_a_runtime_releases_its_realm() {
     // Same check for the image-restore path — the restored heap is grafted
     // onto the realm, so a leak here would also pin every restored object.
     let (rt2, _) = ReplayRuntime::from_blob_reporting(&blob).unwrap();
-    let weak_restored = std::rc::Rc::downgrade(&rt2.vm.realm.global.0);
+    let weak_restored = rt2.vm.realm.global;
     drop(rt2);
     assert!(
-        weak_restored.upgrade().is_none(),
+        weak_restored.is_collected(),
         "the image-restored runtime leaked its realm"
     );
 }

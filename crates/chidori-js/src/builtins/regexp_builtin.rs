@@ -24,7 +24,7 @@ use crate::value::*;
 use crate::vm::Vm;
 
 pub fn install(vm: &mut Vm) {
-    let proto = vm.realm.regexp_proto.clone();
+    let proto = vm.realm.regexp_proto;
     install_regexp_string_iterator_proto(vm);
 
     // RegExp(pattern, flags?) / RegExp(regexpObj[, flags]).
@@ -32,9 +32,9 @@ pub fn install(vm: &mut Vm) {
     // `RegExp(x)` with no flags returns `x` unchanged when x is regexp-like
     // and `x.constructor` is %RegExp% itself. The cell is filled with the
     // constructor object right after creation.
-    let ctor_cell: std::rc::Rc<std::cell::OnceCell<JsObject>> =
-        std::rc::Rc::new(std::cell::OnceCell::new());
-    let cc = ctor_cell.clone();
+    let ctor_cell: crate::gc::Rooted<std::cell::OnceCell<JsObject>> =
+        crate::gc::Rooted::new(std::cell::OnceCell::new());
+    let cc = ctor_cell.share();
     let ctor = vm.new_native_ctor(
         "RegExp",
         2,
@@ -57,7 +57,7 @@ pub fn install(vm: &mut Vm) {
             construct_regexp(vm, args, pattern_is_regexp)
         },
     );
-    let _ = ctor_cell.set(ctor.clone());
+    let _ = ctor_cell.set(ctor);
     vm.install_ctor("RegExp", &ctor, &proto);
     vm.install_species(&ctor);
 
@@ -93,11 +93,11 @@ pub fn install(vm: &mut Vm) {
     // RegExp.prototype.toString -> "/source/flags"
     vm.define_method(&proto, "toString", 0, |vm, this, _a| {
         let o = match &this {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Err(vm.throw_type("RegExp.prototype.toString called on non-object")),
         };
-        let source = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("source"))?;
-        let flags = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("flags"))?;
+        let source = vm.get_prop(&Value::Object(o), &PropertyKey::str("source"))?;
+        let flags = vm.get_prop(&Value::Object(o), &PropertyKey::str("flags"))?;
         let src = vm.to_string_lossy(&source);
         let fl = vm.to_string_lossy(&flags);
         Ok(Value::str(format!("/{src}/{fl}")))
@@ -117,7 +117,7 @@ pub fn install(vm: &mut Vm) {
     // the receiver (any object) and assembles the string in canonical order.
     let flags_getter = vm.new_native("get flags", 0, |vm, this, _a| {
         let o = match &this {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Err(vm.throw_type("RegExp.prototype.flags getter called on non-object")),
         };
         let ov = Value::Object(o);
@@ -198,7 +198,7 @@ fn install_symbol_protocol(vm: &mut Vm, proto: &JsObject) {
         require_object(vm, &this, "Symbol.split")?;
         let s = vm.to_js_string(&arg(args, 0))?;
         let default_ctor = vm.get_prop(
-            &Value::Object(vm.realm.regexp_proto.clone()),
+            &Value::Object(vm.realm.regexp_proto),
             &PropertyKey::str("constructor"),
         )?;
         let c = species_constructor(vm, &this, &default_ctor)?;
@@ -463,9 +463,7 @@ fn encode_for_regexp_escape(c: char) -> String {
 
 fn regexp_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => {
-            Ok(o.clone())
-        }
+        Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => Ok(*o),
         _ => Err(vm.throw_type("Method RegExp.prototype called on incompatible receiver")),
     }
 }
@@ -483,7 +481,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
 
     // Read lastIndex via Get (it is a writable data property), then ToLength.
     let last_index = {
-        let li = vm.get_prop(&Value::Object(re.clone()), &PropertyKey::str("lastIndex"))?;
+        let li = vm.get_prop(&Value::Object(*re), &PropertyKey::str("lastIndex"))?;
         vm.to_length(&li)?
     };
 
@@ -493,7 +491,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
     if start > units.len() {
         if global || sticky {
             vm.set_prop_strict(
-                &Value::Object(re.clone()),
+                &Value::Object(*re),
                 &PropertyKey::str("lastIndex"),
                 Value::Number(0.0),
             )?;
@@ -509,7 +507,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
         None => {
             if global || sticky {
                 vm.set_prop_strict(
-                    &Value::Object(re.clone()),
+                    &Value::Object(*re),
                     &PropertyKey::str("lastIndex"),
                     Value::Number(0.0),
                 )?;
@@ -519,7 +517,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
         Some(mat) => {
             if global || sticky {
                 vm.set_prop_strict(
-                    &Value::Object(re.clone()),
+                    &Value::Object(*re),
                     &PropertyKey::str("lastIndex"),
                     Value::Number(mat.end as f64),
                 )?;
@@ -552,9 +550,7 @@ fn regexp_exec_abstract(vm: &mut Vm, rx: &Value, s: &JsString) -> Result<Value, 
         return Ok(result);
     }
     let o = match rx {
-        Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => {
-            o.clone()
-        }
+        Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => *o,
         _ => return Err(vm.throw_type("Method RegExp.prototype called on incompatible receiver")),
     };
     regexp_exec_impl(vm, &o, s)
@@ -665,7 +661,7 @@ fn species_constructor(vm: &mut Vm, o: &Value, default_ctor: &Value) -> Result<V
 /// RegExpStringIterator over it.
 pub fn sym_match_all_generic(vm: &mut Vm, rx: &Value, s: &JsString) -> Result<Value, Value> {
     let default_ctor = vm.get_prop(
-        &Value::Object(vm.realm.regexp_proto.clone()),
+        &Value::Object(vm.realm.regexp_proto),
         &PropertyKey::str("constructor"),
     )?;
     let c = species_constructor(vm, rx, &default_ctor)?;
@@ -693,7 +689,7 @@ fn make_regexp_string_iterator(
     global: bool,
     unicode: bool,
 ) -> Value {
-    let proto = vm.realm.regexp_string_iterator_proto.clone();
+    let proto = vm.realm.regexp_string_iterator_proto;
     let iter = vm.new_object_proto(Some(proto));
     iter.borrow_mut().internal =
         Internal::RegExpStringIterator(Box::new(crate::value::RegExpStringIterData {
@@ -710,13 +706,13 @@ fn make_regexp_string_iterator(
 /// spec-mandated Symbol.toStringTag, chaining to %IteratorPrototype%
 /// (wired in realm setup).
 fn install_regexp_string_iterator_proto(vm: &mut Vm) {
-    let proto = vm.realm.regexp_string_iterator_proto.clone();
+    let proto = vm.realm.regexp_string_iterator_proto;
     vm.define_method(&proto, "next", 0, |vm, this, _a| {
         let it = match &this {
             Value::Object(o)
                 if matches!(o.borrow().internal, Internal::RegExpStringIterator(_)) =>
             {
-                o.clone()
+                *o
             }
             _ => {
                 return Err(vm.throw_type(
@@ -1160,9 +1156,7 @@ fn define_string_getter(
 ) {
     let getter = vm.new_native(&format!("get {name}"), 0, move |vm, this, _a| {
         let o = match &this {
-            Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => {
-                o.clone()
-            }
+            Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => *o,
             // RegExp.prototype itself reports the canonical empty source/flags.
             Value::Object(o) if o.same(&vm.realm.regexp_proto) => {
                 return Ok(f(vm, "(?:)".to_string(), String::new()));
@@ -1181,9 +1175,7 @@ fn define_string_getter(
 fn define_flag_getter(vm: &mut Vm, proto: &JsObject, name: &str, flag: char) {
     let getter = vm.new_native(&format!("get {name}"), 0, move |vm, this, _a| {
         let o = match &this {
-            Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => {
-                o.clone()
-            }
+            Value::Object(o) if o.borrow().own_contains_key(&PropertyKey::str(REGEXP_MARK)) => *o,
             // RegExp.prototype itself is not a real RegExp: report undefined.
             Value::Object(o) if o.same(&vm.realm.regexp_proto) => {
                 return Ok(Value::Undefined);

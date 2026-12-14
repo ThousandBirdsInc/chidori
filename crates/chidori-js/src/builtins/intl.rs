@@ -161,7 +161,7 @@ fn locale_of(vm: &mut Vm, this: &Value) -> Result<Locale, Value> {
 /// Allocate a fresh Intl.Locale object with prototype `proto`, branded with the
 /// canonical `tag` string.
 fn new_locale_object(vm: &Vm, tag: String, proto: &JsObject) -> Value {
-    let o = vm.alloc(ObjectData::new(Some(proto.clone()), Internal::Ordinary));
+    let o = vm.alloc(ObjectData::new(Some(*proto), Internal::Ordinary));
     o.borrow_mut().own_insert(
         PropertyKey::Sym(vm.realm.symbol_intl_locale.clone()),
         Property {
@@ -322,7 +322,7 @@ fn construct_locale(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Result<Val
 
 fn install_locale(vm: &mut Vm, intl: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "Locale",
         1,
@@ -336,7 +336,7 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -345,7 +345,7 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     // Accessors.
@@ -392,7 +392,7 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
     });
 
     // Methods.
-    let proto_max = proto.clone();
+    let proto_max = crate::gc::Rooted::new(proto);
     vm.define_method(&proto, "maximize", 0, move |vm, this, _a| {
         let mut loc = locale_of(vm, &this)?;
         EXPANDER.with(|e| {
@@ -401,7 +401,7 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
         CANONICALIZER.with(|c| c.canonicalize(&mut loc));
         Ok(new_locale_object(vm, loc.to_string(), &proto_max))
     });
-    let proto_min = proto.clone();
+    let proto_min = crate::gc::Rooted::new(proto);
     vm.define_method(&proto, "minimize", 0, move |vm, this, _a| {
         let mut loc = locale_of(vm, &this)?;
         EXPANDER.with(|e| {
@@ -455,7 +455,7 @@ fn define_locale_getter(
         Ok(project(vm, &loc).unwrap_or(Value::Undefined))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -630,7 +630,7 @@ fn plural_record(vm: &Vm, this: &Value) -> Option<JsObject> {
                     ..
                 },
             ..
-        }) => Some(rec.clone()),
+        }) => Some(*rec),
         _ => None,
     }
 }
@@ -794,7 +794,7 @@ fn construct_plural_rules(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Resu
         }
     }
 
-    let o = vm.alloc(ObjectData::new(Some(proto.clone()), Internal::Ordinary));
+    let o = vm.alloc(ObjectData::new(Some(*proto), Internal::Ordinary));
     o.borrow_mut().own_insert(
         PropertyKey::Sym(vm.realm.symbol_intl_plural_rules.clone()),
         Property {
@@ -811,7 +811,7 @@ fn construct_plural_rules(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Resu
 
 fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "PluralRules",
         0,
@@ -822,7 +822,7 @@ fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -831,7 +831,7 @@ fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     // Intl.PluralRules.supportedLocalesOf(locales) — the canonicalized requested
@@ -986,7 +986,7 @@ fn nf_record(vm: &Vm, this: &Value) -> Option<JsObject> {
                     ..
                 },
             ..
-        }) => Some(rec.clone()),
+        }) => Some(*rec),
         _ => None,
     }
 }
@@ -1455,7 +1455,7 @@ fn construct_number_format(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Res
         put("roundingMode", Value::str(rounding_mode));
     }
 
-    let o = vm.alloc(ObjectData::new(Some(proto.clone()), Internal::Ordinary));
+    let o = vm.alloc(ObjectData::new(Some(*proto), Internal::Ordinary));
     o.borrow_mut().own_insert(
         PropertyKey::Sym(vm.realm.symbol_intl_number_format.clone()),
         Property {
@@ -1500,8 +1500,8 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
     let proto = vm.new_object();
     // Intl.NumberFormat is one of the legacy constructors: callable with or
     // without `new` (the [[Call]] path constructs an instance too).
-    let call_proto = proto.clone();
-    let ctor_proto = proto.clone();
+    let call_proto = crate::gc::Rooted::new(proto);
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "NumberFormat",
         0,
@@ -1512,7 +1512,7 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -1521,7 +1521,7 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     vm.define_method(&ctor, "supportedLocalesOf", 1, |vm, _t, args| {
@@ -1546,19 +1546,19 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
         if let Some(v) = cached {
             return Ok(v);
         }
-        let bound_rec = rec.clone();
+        let bound_rec = crate::gc::Rooted::new(rec);
         let bound = vm.new_native("", 1, move |vm, _t, args| {
             let n = nf_input(vm, &arg(args, 0))?;
             Ok(Value::str(nf_format(&bound_rec, n)))
         });
         rec.borrow_mut().own_insert(
             PropertyKey::str("boundFormat"),
-            Property::builtin(Value::Object(bound.clone())),
+            Property::builtin(Value::Object(bound)),
         );
         Ok(Value::Object(bound))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("format"),
         Some(Value::Object(format_getter)),
         None,

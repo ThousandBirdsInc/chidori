@@ -72,9 +72,7 @@ fn level_ok(level: &ChainLevel, obj: &JsObject, b: &ObjectData) -> bool {
         ChainLevel::Shape(s) => {
             b.own_shape().is_some_and(|c| Rc::ptr_eq(c, s)) && !exotic_lookup(b)
         }
-        ChainLevel::Dict(w) => {
-            std::ptr::eq(w.as_ptr(), Rc::as_ptr(&obj.0)) && b.own_shape().is_none()
-        }
+        ChainLevel::Dict(w) => w.ptr_eq(obj) && b.own_shape().is_none(),
     }
 }
 
@@ -125,7 +123,7 @@ pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
                 }
             }
             match &b.proto {
-                Some(p) => p.clone(),
+                Some(p) => *p,
                 None => continue,
             }
         };
@@ -142,7 +140,7 @@ pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
                     }
                 }
                 match &b.proto {
-                    Some(p) => p.clone(),
+                    Some(p) => *p,
                     None => continue 'entries,
                 }
             };
@@ -164,7 +162,7 @@ fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
             if !level_ok(level, &c, &b) {
                 return false;
             }
-            b.proto.clone()
+            b.proto
         };
         cur = next;
     }
@@ -280,8 +278,8 @@ fn record_level(
     match b.own_shape() {
         Some(s) => levels.push(ChainLevel::Shape(s.clone())),
         None => {
-            levels.push(ChainLevel::Dict(Rc::downgrade(&obj.0)));
-            dicts.push(obj.clone());
+            levels.push(ChainLevel::Dict(*obj));
+            dicts.push(*obj);
         }
     }
 }
@@ -293,10 +291,10 @@ impl Vm {
     #[inline]
     pub(crate) fn lookup_start(&self, base: &Value) -> Option<JsObject> {
         Some(match base {
-            Value::Object(o) => o.clone(),
-            Value::String(_) => self.realm.string_proto.clone(),
-            Value::Number(_) => self.realm.number_proto.clone(),
-            Value::Bool(_) => self.realm.boolean_proto.clone(),
+            Value::Object(o) => *o,
+            Value::String(_) => self.realm.string_proto,
+            Value::Number(_) => self.realm.number_proto,
+            Value::Bool(_) => self.realm.boolean_proto,
             _ => return None,
         })
     }
@@ -318,7 +316,7 @@ impl Vm {
         }
         let mut levels = Vec::new();
         let mut dicts = Vec::new();
-        let mut cur = start.clone();
+        let mut cur = *start;
         let (slot, hit) = loop {
             let next = {
                 let b = cur.borrow();
@@ -346,7 +344,7 @@ impl Vm {
                     break (idx as u32, hit);
                 }
                 match &b.proto {
-                    Some(p) => p.clone(),
+                    Some(p) => *p,
                     None => break (ChainIc::ABSENT, ChainHit::Value(Value::Undefined)),
                 }
             };
@@ -398,7 +396,7 @@ impl Vm {
         ic: &IcEntry,
     ) -> Result<(), Value> {
         let key = PropertyKey::Str(name.clone());
-        let base = Value::Object(o.clone());
+        let base = Value::Object(*o);
         let plan = self.set_add_plan(o, &key, ic);
         if strict {
             self.set_prop_strict(&base, &key, value)?;
@@ -451,7 +449,7 @@ impl Vm {
             if from.lookup(key).is_some() {
                 return None;
             }
-            (from, b.proto.clone())
+            (from, b.proto)
         };
         let mut levels = Vec::new();
         let mut dicts = Vec::new();
@@ -462,7 +460,7 @@ impl Vm {
                     return None;
                 }
                 record_level(&c, &b, &mut levels, &mut dicts);
-                b.proto.clone()
+                b.proto
             };
             cur = next;
         }

@@ -225,8 +225,8 @@ pub(super) fn install(vm: &mut Vm) {
     // programs never touch). The instantiated closure is memoized per realm
     // in the cell below; behavior is indistinguishable because nothing about
     // the body is observable until the first call.
-    let body_cell: std::rc::Rc<std::cell::RefCell<Option<Value>>> =
-        std::rc::Rc::new(std::cell::RefCell::new(None));
+    let body_cell: crate::gc::Rooted<std::cell::RefCell<Option<Value>>> =
+        crate::gc::Rooted::new(std::cell::RefCell::new(None));
     let f = vm.new_native("fromAsync", 1, move |vm, this, args| {
         let cached = body_cell.borrow().clone();
         let body = match cached {

@@ -164,12 +164,9 @@ pub struct ReplayRuntime {
 
 impl Drop for ReplayRuntime {
     fn drop(&mut self) {
-        // Break the realm's Rc cycles on the way out. Reference counting
-        // cannot reclaim the realm graph (ctor↔prototype, closure↔cell), so
-        // without this every runtime this process ever built leaks its realm —
-        // ~0.7 MB per restore, which the repeated-restore pattern the pool
-        // exists for turns into an unbounded accumulation. Mirrors the
-        // explicit dispose `run_module` does for the mainline engine.
+        // Return the heap on the way out, so the repeated-restore pattern
+        // the pool exists for reuses the same memory. Mirrors the explicit
+        // dispose `run_module` does for the mainline engine.
         self.vm.dispose();
     }
 }
@@ -493,10 +490,10 @@ impl ReplayRuntime {
     /// bare VM, and `ReplayRuntime` now has a `Drop`, so its fields cannot be
     /// moved out to build one after the fact.
     fn install_effects_on(target: &mut Vm, st: &Rc<RefCell<JournalState>>, effects: &[&str]) {
-        let global = target.realm.global.clone();
+        let global = target.realm.global;
         for name in effects {
             let nm = name.to_string();
-            let state = st.clone();
+            let state = crate::gc::NoGc(st.clone());
             target.define_method(&global, name, 1, move |vm, _this, args| {
                 let args_json = Json::Array(args.iter().map(|a| vm.value_to_json(a)).collect());
                 // Allocate the deterministic key.
@@ -609,8 +606,8 @@ impl ReplayRuntime {
 
     /// As [`Self::install_effects_on`], for the `durableStep` helper.
     fn install_memo_on(target: &mut Vm, st: &Rc<RefCell<JournalState>>) {
-        let global = target.realm.global.clone();
-        let state = st.clone();
+        let global = target.realm.global;
+        let state = crate::gc::NoGc(st.clone());
         target.define_method(&global, "durableStep", 1, move |vm, _this, args| {
             let f = args.first().cloned().unwrap_or(Value::Undefined);
             let site = "durableStep".to_string();
@@ -717,7 +714,10 @@ impl ReplayRuntime {
                 .register_image_unit(self.bundle_hash.clone(), proto.clone());
         }
         let func = self.vm.make_closure(proto, Vec::new());
-        match self.vm.call(Value::Object(func), Value::Undefined, &[]) {
+        match self
+            .vm
+            .call_entry(Value::Object(func), Value::Undefined, &[])
+        {
             Ok(_) => Ok(()),
             Err(e) => Err(self.vm.error_to_string(&e)),
         }

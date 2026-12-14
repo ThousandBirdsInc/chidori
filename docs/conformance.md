@@ -134,13 +134,11 @@ the committed baseline is reproducible no matter what the compiled-in default is
 
 ## Why the run is chunked
 
-`chidori-js` uses reference-counting (`Rc<RefCell<…>>`); cycles are reclaimed
-by the engine's cycle collector (`crates/chidori-js/src/gc.rs`): every
-allocation is registered per-VM, `Vm::dispose()` breaks the outgoing edges of
-**every** object the VM ever allocated (including orphaned cycles disconnected
-from the realm roots), and `Vm::collect_cycles()` offers mark-sweep for
-long-lived VMs. Since the runner disposes a fresh VM per test, memory across a
-single-process run stays flat (~20 MB RSS over the 21k `language/` tests).
+`chidori-js` objects live on a traced heap (`crates/chidori-js/src/gc.rs`):
+a mark-sweep collector reclaims unreachable objects while a script runs, and
+`Vm::dispose()` (or dropping the VM) returns the whole heap to a per-thread
+pool that the next VM reuses. Since the runner disposes a fresh VM per test,
+memory across a single-process run stays flat.
 
 Both `scripts/test262.sh --gate` and `--update-baseline` run the suite
 **one second-level directory at a time, in a fresh process each**, for crash

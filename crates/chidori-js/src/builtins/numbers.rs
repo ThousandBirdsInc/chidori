@@ -50,7 +50,7 @@ fn to_integer_or_infinity(vm: &mut Vm, v: &Value) -> Result<f64, Value> {
 }
 
 fn install_number(vm: &mut Vm) {
-    let proto = vm.realm.number_proto.clone();
+    let proto = vm.realm.number_proto;
     proto.borrow_mut().internal = Internal::Number(0.0);
 
     let ctor = vm.new_native_ctor(
@@ -70,7 +70,7 @@ fn install_number(vm: &mut Vm) {
                 number_from_value(vm, &arg(args, 0))?
             };
             Ok(Value::Object(vm.alloc(ObjectData::new(
-                Some(vm.realm.number_proto.clone()),
+                Some(vm.realm.number_proto),
                 Internal::Number(n),
             ))))
         },
@@ -175,7 +175,7 @@ fn install_number(vm: &mut Vm) {
 // ---- additional Number.prototype methods (installed below) ----
 
 fn install_number_extra(vm: &mut Vm) {
-    let proto = vm.realm.number_proto.clone();
+    let proto = vm.realm.number_proto;
 
     // Number.prototype.toLocaleString — without an Intl implementation this is
     // spec-permitted to behave like toString.
@@ -770,7 +770,7 @@ fn install_math(vm: &mut Vm) {
     // the typed loop kernels (`kernel.rs`) can identity-check them at entry:
     // a kernel using `Math.max` runs only while the global `Math` binding and
     // the method are still these exact objects (methods are writable).
-    vm.realm.math_object = Some(math.clone());
+    vm.realm.math_object = Some(math);
     vm.realm.math_kernel = crate::bytecode::KMath::ALL
         .iter()
         .map(|k| {
@@ -1152,7 +1152,7 @@ fn json_indent(vm: &mut Vm, v: &Value) -> Result<String, Value> {
 /// CreateDataProperty — proxy traps fire and their abrupt completions
 /// propagate; a CreateDataProperty/Delete that merely FAILS is ignored.
 fn json_revive(vm: &mut Vm, holder: &JsObject, key: &str, reviver: &Value) -> Result<Value, Value> {
-    let val = vm.get_prop(&Value::Object(holder.clone()), &PropertyKey::str(key))?;
+    let val = vm.get_prop(&Value::Object(*holder), &PropertyKey::str(key))?;
     if let Value::Object(o) = &val {
         // IsArray pierces proxies (a revoked proxy is a TypeError).
         let is_array = super::fundamental::is_array_exotic(vm, o)?;
@@ -1203,7 +1203,7 @@ fn json_revive(vm: &mut Vm, holder: &JsObject, key: &str, reviver: &Value) -> Re
     }
     vm.call(
         reviver.clone(),
-        Value::Object(holder.clone()),
+        Value::Object(*holder),
         &[Value::str(key), val],
     )
 }
@@ -1605,7 +1605,7 @@ impl<'a> JsonParser<'a> {
                 _ => return Err(vm.throw_syntax("Expected ',' or '}' in JSON object")),
             }
         }
-        let proto = Some(vm.realm.object_proto.clone());
+        let proto = Some(vm.realm.object_proto);
         let obj = match dict {
             Some(map) => {
                 let mut data = ObjectData::new(proto, Internal::Ordinary);
@@ -1852,7 +1852,7 @@ fn json_fast_value(
 /// performs the real [[Get]]; the skip is sound exactly because a miss on
 /// such a chain has no observable effect.
 fn chain_lacks_to_json(o: &JsObject) -> bool {
-    let mut cur = o.clone();
+    let mut cur = *o;
     for _ in 0..8 {
         let b = cur.borrow();
         if !matches!(b.internal, Internal::Ordinary | Internal::Array(_)) {
@@ -1864,7 +1864,7 @@ fn chain_lacks_to_json(o: &JsObject) -> bool {
         match &b.proto {
             None => return true,
             Some(p) => {
-                let p = p.clone();
+                let p = *p;
                 drop(b);
                 cur = p;
             }

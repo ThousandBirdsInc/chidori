@@ -245,48 +245,48 @@ impl Realm {
     /// reference-counting cannot reclaim on drop.
     pub fn object_roots(&self) -> Vec<JsObject> {
         vec![
-            self.global.clone(),
-            self.object_proto.clone(),
-            self.function_proto.clone(),
-            self.array_proto.clone(),
-            self.string_proto.clone(),
-            self.number_proto.clone(),
-            self.boolean_proto.clone(),
-            self.symbol_proto.clone(),
-            self.bigint_proto.clone(),
-            self.error_proto.clone(),
-            self.type_error_proto.clone(),
-            self.range_error_proto.clone(),
-            self.reference_error_proto.clone(),
-            self.syntax_error_proto.clone(),
-            self.uri_error_proto.clone(),
-            self.promise_proto.clone(),
-            self.iterator_proto.clone(),
-            self.async_iterator_proto.clone(),
-            self.async_from_sync_iterator_proto.clone(),
-            self.array_iterator_proto.clone(),
-            self.string_iterator_proto.clone(),
-            self.map_iterator_proto.clone(),
-            self.set_iterator_proto.clone(),
-            self.regexp_string_iterator_proto.clone(),
-            self.iterator_helper_proto.clone(),
-            self.wrap_valid_iterator_proto.clone(),
-            self.generator_proto.clone(),
-            self.async_generator_proto.clone(),
-            self.generator_function_proto.clone(),
-            self.async_function_proto.clone(),
-            self.async_generator_function_proto.clone(),
-            self.map_proto.clone(),
-            self.set_proto.clone(),
-            self.weak_map_proto.clone(),
-            self.weak_set_proto.clone(),
-            self.regexp_proto.clone(),
-            self.date_proto.clone(),
-            self.array_buffer_proto.clone(),
-            self.shared_array_buffer_proto.clone(),
-            self.data_view_proto.clone(),
-            self.typed_array_proto.clone(),
-            self.throw_type_error.clone(),
+            self.global,
+            self.object_proto,
+            self.function_proto,
+            self.array_proto,
+            self.string_proto,
+            self.number_proto,
+            self.boolean_proto,
+            self.symbol_proto,
+            self.bigint_proto,
+            self.error_proto,
+            self.type_error_proto,
+            self.range_error_proto,
+            self.reference_error_proto,
+            self.syntax_error_proto,
+            self.uri_error_proto,
+            self.promise_proto,
+            self.iterator_proto,
+            self.async_iterator_proto,
+            self.async_from_sync_iterator_proto,
+            self.array_iterator_proto,
+            self.string_iterator_proto,
+            self.map_iterator_proto,
+            self.set_iterator_proto,
+            self.regexp_string_iterator_proto,
+            self.iterator_helper_proto,
+            self.wrap_valid_iterator_proto,
+            self.generator_proto,
+            self.async_generator_proto,
+            self.generator_function_proto,
+            self.async_function_proto,
+            self.async_generator_function_proto,
+            self.map_proto,
+            self.set_proto,
+            self.weak_map_proto,
+            self.weak_set_proto,
+            self.regexp_proto,
+            self.date_proto,
+            self.array_buffer_proto,
+            self.shared_array_buffer_proto,
+            self.data_view_proto,
+            self.typed_array_proto,
+            self.throw_type_error,
         ]
     }
 }
@@ -392,13 +392,13 @@ impl Realm {
 
 /// Set the `[[Prototype]]` link of `obj`.
 fn set_proto(obj: &JsObject, proto: &JsObject) {
-    obj.borrow_mut().proto = Some(proto.clone());
+    obj.borrow_mut().proto = Some(*proto);
 }
 
 pub fn init_realm(vm: &mut Vm) {
     // Prototype chain wiring. object_proto has null proto; everything else
     // ultimately chains to it.
-    let op = vm.realm.object_proto.clone();
+    let op = vm.realm.object_proto;
     for p in [
         &vm.realm.function_proto,
         &vm.realm.array_proto,
@@ -425,7 +425,7 @@ pub fn init_realm(vm: &mut Vm) {
         set_proto(p, &op);
     }
     // Error subtype prototypes chain to error_proto.
-    let ep = vm.realm.error_proto.clone();
+    let ep = vm.realm.error_proto;
     for p in [
         &vm.realm.type_error_proto,
         &vm.realm.range_error_proto,
@@ -438,7 +438,7 @@ pub fn init_realm(vm: &mut Vm) {
     // Sync-iterator-derived prototypes chain to %IteratorPrototype%; the async
     // generator prototype chains to %AsyncIteratorPrototype% instead, so a
     // sync iterator never inherits `[Symbol.asyncIterator]` (and vice versa).
-    let ip = vm.realm.iterator_proto.clone();
+    let ip = vm.realm.iterator_proto;
     for p in [
         &vm.realm.array_iterator_proto,
         &vm.realm.string_iterator_proto,
@@ -452,7 +452,7 @@ pub fn init_realm(vm: &mut Vm) {
         set_proto(p, &ip);
     }
     // The ASYNC iterator prototypes chain to %AsyncIteratorPrototype% instead.
-    let aip = vm.realm.async_iterator_proto.clone();
+    let aip = vm.realm.async_iterator_proto;
     for p in [
         &vm.realm.async_generator_proto,
         &vm.realm.async_from_sync_iterator_proto,
@@ -460,7 +460,7 @@ pub fn init_realm(vm: &mut Vm) {
         set_proto(p, &aip);
     }
     // The generator/async function-kind prototypes chain to %Function.prototype%.
-    let fp = vm.realm.function_proto.clone();
+    let fp = vm.realm.function_proto;
     for p in [
         &vm.realm.generator_function_proto,
         &vm.realm.async_function_proto,

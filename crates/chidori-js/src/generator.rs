@@ -28,7 +28,7 @@ impl Vm {
         let mut frame = self.make_frame(bf, this, args, new_target);
         // `func_obj` only feeds `arguments.callee` (see `call_bytecode_vec`).
         if uses_arguments {
-            frame.func_obj = Some(func_obj.clone());
+            frame.func_obj = Some(*func_obj);
         }
         let token = self.trace_enter(&frame.func.proto);
         frame.trace_token = token;
@@ -72,13 +72,13 @@ impl Vm {
                             ..
                         },
                     ..
-                }) => p.clone(),
+                }) => *p,
                 _ => {
                     drop(own);
                     if is_async {
-                        self.realm.async_generator_proto.clone()
+                        self.realm.async_generator_proto
                     } else {
-                        self.realm.generator_proto.clone()
+                        self.realm.generator_proto
                     }
                 }
             }
@@ -107,7 +107,7 @@ impl Vm {
             // Must be an *async* generator; a sync generator (or anything else)
             // rejects the returned promise (spec 27.6.1.2/.3/.4 brand check).
             Value::Object(o) if matches!(&o.borrow().internal, Internal::Generator(g) if g.is_async) => {
-                o.clone()
+                *o
             }
             _ => {
                 let p = self.new_promise();
@@ -126,7 +126,7 @@ impl Vm {
                 g.queue.push_back(AsyncGenRequest {
                     kind,
                     value,
-                    result: result.clone(),
+                    result,
                 });
             }
         }
@@ -155,7 +155,7 @@ impl Vm {
                     return; // a step is in flight; it re-drains on completion
                 }
                 let front = match g.queue.front() {
-                    Some(r) => (r.kind, r.value.clone(), r.result.clone()),
+                    Some(r) => (r.kind, r.value.clone(), r.result),
                     None => return,
                 };
                 match std::mem::replace(&mut g.state, GeneratorState::Executing) {
@@ -219,10 +219,10 @@ impl Vm {
                                 return;
                             }
                         };
-                        let cell = std::rc::Rc::new(std::cell::RefCell::new(Some(frame)));
-                        let gen_f = gobj.clone();
-                        let res_f = result.clone();
-                        let cell_f = cell.clone();
+                        let cell = crate::gc::Rooted::new(std::cell::RefCell::new(Some(frame)));
+                        let gen_f = crate::gc::Rooted::new(*gobj);
+                        let res_f = crate::gc::Rooted::new(result);
+                        let cell_f = cell.share();
                         let on_f = self.new_native("", 1, move |vm, _t, args| {
                             if let Some(fr) = cell_f.borrow_mut().take() {
                                 let token = fr.trace_token;
@@ -233,8 +233,8 @@ impl Vm {
                             }
                             Ok(Value::Undefined)
                         });
-                        let gen_r = gobj.clone();
-                        let res_r = result.clone();
+                        let gen_r = crate::gc::Rooted::new(*gobj);
+                        let res_r = crate::gc::Rooted::new(result);
                         let on_r = self.new_native("", 1, move |vm, _t, args| {
                             if let Some(fr) = cell.borrow_mut().take() {
                                 let token = fr.trace_token;
@@ -278,8 +278,8 @@ impl Vm {
                 return;
             }
         };
-        let gen_f = gobj.clone();
-        let res_f = result.clone();
+        let gen_f = crate::gc::Rooted::new(*gobj);
+        let res_f = crate::gc::Rooted::new(*result);
         let on_f = self.new_native("", 1, move |vm, _t, args| {
             let v = args.first().cloned().unwrap_or(Value::Undefined);
             let r = vm.make_iter_result(v, true);
@@ -287,8 +287,8 @@ impl Vm {
             vm.agen_complete_step(&gen_f);
             Ok(Value::Undefined)
         });
-        let gen_r = gobj.clone();
-        let res_r = result.clone();
+        let gen_r = crate::gc::Rooted::new(*gobj);
+        let res_r = crate::gc::Rooted::new(*result);
         let on_r = self.new_native("", 1, move |vm, _t, args| {
             let e = args.first().cloned().unwrap_or(Value::Undefined);
             vm.reject_promise(&res_r, e);
@@ -351,10 +351,10 @@ impl Vm {
                             return;
                         }
                     };
-                    let cell = std::rc::Rc::new(std::cell::RefCell::new(Some(frame)));
-                    let gen_f = gobj.clone();
-                    let res_f = result.clone();
-                    let cell_f = cell.clone();
+                    let cell = crate::gc::Rooted::new(std::cell::RefCell::new(Some(frame)));
+                    let gen_f = crate::gc::Rooted::new(*gobj);
+                    let res_f = crate::gc::Rooted::new(*result);
+                    let cell_f = cell.share();
                     let on_f = self.new_native("", 1, move |vm, _t, args| {
                         if let Some(fr) = cell_f.borrow_mut().take() {
                             let awaited = args.first().cloned().unwrap_or(Value::Undefined);
@@ -367,8 +367,8 @@ impl Vm {
                         }
                         Ok(Value::Undefined)
                     });
-                    let gen_r = gobj.clone();
-                    let res_r = result.clone();
+                    let gen_r = crate::gc::Rooted::new(*gobj);
+                    let res_r = crate::gc::Rooted::new(*result);
                     let on_r = self.new_native("", 1, move |vm, _t, args| {
                         if let Some(mut fr) = cell.borrow_mut().take() {
                             let token = fr.trace_token;
@@ -412,10 +412,10 @@ impl Vm {
                             return;
                         }
                     };
-                    let cell = std::rc::Rc::new(std::cell::RefCell::new(Some(frame)));
-                    let gen_f = gobj.clone();
-                    let res_f = result.clone();
-                    let cell_f = cell.clone();
+                    let cell = crate::gc::Rooted::new(std::cell::RefCell::new(Some(frame)));
+                    let gen_f = crate::gc::Rooted::new(*gobj);
+                    let res_f = crate::gc::Rooted::new(*result);
+                    let cell_f = cell.share();
                     let on_f = self.new_native("", 1, move |vm, _t, args| {
                         if let Some(fr) = cell_f.borrow_mut().take() {
                             let token = fr.trace_token;
@@ -426,8 +426,8 @@ impl Vm {
                         }
                         Ok(Value::Undefined)
                     });
-                    let gen_r = gobj.clone();
-                    let res_r = result.clone();
+                    let gen_r = crate::gc::Rooted::new(*gobj);
+                    let res_r = crate::gc::Rooted::new(*result);
                     let on_r = self.new_native("", 1, move |vm, _t, args| {
                         if let Some(fr) = cell.borrow_mut().take() {
                             let token = fr.trace_token;
@@ -461,7 +461,7 @@ impl Vm {
             // Must be a *sync* generator; an async generator (or anything else)
             // throws a TypeError (spec 27.5.1.2/.3/.4 brand check).
             Value::Object(o) if matches!(&o.borrow().internal, Internal::Generator(g) if !g.is_async) => {
-                o.clone()
+                *o
             }
             _ => return Err(self.throw_type("not a generator")),
         };

@@ -10,7 +10,16 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     let mut e = Engine::new();
-    match e.eval(&src) {
+    let result = e.eval(&src);
+    if std::env::var_os("CHIDORI_GC_STATS").is_some() {
+        eprintln!(
+            "gc: {} collections, {} abandoned, {} objects tracked",
+            e.vm.gc_collection_count(),
+            e.vm.gc_aborted_count(),
+            e.vm.gc_tracked_live()
+        );
+    }
+    match result {
         Ok(v) => {
             for l in e.console() {
                 println!("{l}");

@@ -23,7 +23,7 @@ pub fn install(vm: &mut Vm) {
         let receiver = if args.len() > 2 {
             arg(args, 2)
         } else {
-            Value::Object(target.clone())
+            Value::Object(target)
         };
         reflect_get(vm, &target, &key, receiver)
     });
@@ -36,7 +36,7 @@ pub fn install(vm: &mut Vm) {
         let receiver = if args.len() > 3 {
             arg(args, 3)
         } else {
-            Value::Object(target.clone())
+            Value::Object(target)
         };
         let ok = reflect_set(vm, &target, &key, value, receiver)?;
         Ok(Value::Bool(ok))
@@ -78,7 +78,7 @@ pub fn install(vm: &mut Vm) {
         if vm.is_proxy(&target) {
             return vm.proxy_get_prototype_of(&target);
         }
-        let proto = target.borrow().proto.clone();
+        let proto = target.borrow().proto;
         Ok(match proto {
             Some(p) => Value::Object(p),
             None => Value::Null,
@@ -208,7 +208,7 @@ pub fn install(vm: &mut Vm) {
     );
 
     // Install as the (non-enumerable, writable, configurable) global `Reflect`.
-    let global = vm.realm.global.clone();
+    let global = vm.realm.global;
     vm.define_value(&global, "Reflect", Value::Object(reflect));
 }
 
@@ -216,7 +216,7 @@ pub fn install(vm: &mut Vm) {
 /// `TypeError`. Used by every Reflect method that operates on a target object.
 fn require_object(vm: &mut Vm, v: &Value) -> Result<JsObject, Value> {
     match v {
-        Value::Object(o) => Ok(o.clone()),
+        Value::Object(o) => Ok(*o),
         _ => Err(vm.throw_type("Reflect target must be an object")),
     }
 }
@@ -224,17 +224,14 @@ fn require_object(vm: &mut Vm, v: &Value) -> Result<JsObject, Value> {
 /// `CreateListFromArrayLike`: read `length`, then elements `0..length`.
 fn create_list_from_array_like(vm: &mut Vm, v: &Value) -> Result<Vec<Value>, Value> {
     let o = match v {
-        Value::Object(o) => o.clone(),
+        Value::Object(o) => *o,
         _ => return Err(vm.throw_type("Reflect arguments list must be an object")),
     };
-    let len_v = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("length"))?;
+    let len_v = vm.get_prop(&Value::Object(o), &PropertyKey::str("length"))?;
     let len = vm.to_length(&len_v)?;
     let mut out = Vec::with_capacity(len);
     for i in 0..len {
-        out.push(vm.get_prop(
-            &Value::Object(o.clone()),
-            &PropertyKey::from_index(i as u32),
-        )?);
+        out.push(vm.get_prop(&Value::Object(o), &PropertyKey::from_index(i as u32))?);
     }
     Ok(out)
 }
@@ -254,10 +251,10 @@ fn reflect_get(
     // Fast path: no distinct receiver -> ordinary get.
     if let Value::Object(r) = &receiver {
         if r.same(target) {
-            return vm.get_prop(&Value::Object(target.clone()), key);
+            return vm.get_prop(&Value::Object(*target), key);
         }
     }
-    let mut cur = target.clone();
+    let mut cur = *target;
     loop {
         let found = {
             let b = cur.borrow();
@@ -301,7 +298,7 @@ fn reflect_get(
                 }
             },
             None => {
-                let proto = cur.borrow().proto.clone();
+                let proto = cur.borrow().proto;
                 match proto {
                     Some(p) => cur = p,
                     None => return Ok(Value::Undefined),
@@ -335,11 +332,11 @@ pub(crate) fn reflect_set(
     // Fast path: receiver === target -> ordinary set (engine semantics).
     if let Value::Object(r) = &receiver {
         if r.same(target) {
-            return set_ordinary(vm, &Value::Object(target.clone()), key, value);
+            return set_ordinary(vm, &Value::Object(*target), key, value);
         }
     }
     // Walk the chain looking for an accessor or a data property.
-    let mut cur = target.clone();
+    let mut cur = *target;
     loop {
         // TypedArray integer-indexed exotic [[Set]] (10.4.5.5): a canonical
         // numeric key is handled by the typed array wherever it sits on the
@@ -396,7 +393,7 @@ pub(crate) fn reflect_set(
                 break;
             }
             None => {
-                let proto = cur.borrow().proto.clone();
+                let proto = cur.borrow().proto;
                 match proto {
                     Some(p) => cur = p,
                     None => break,
@@ -409,7 +406,7 @@ pub(crate) fn reflect_set(
     // which would loop forever when a proxy receiver's `set` trap itself
     // calls `Reflect.set(target, key, value, receiver)`.
     let robj = match &receiver {
-        Value::Object(o) => o.clone(),
+        Value::Object(o) => *o,
         // Primitive receivers are not writable targets.
         _ => return Ok(false),
     };
@@ -482,7 +479,7 @@ fn set_ordinary(
     value: Value,
 ) -> Result<bool, Value> {
     let obj = match receiver {
-        Value::Object(o) => o.clone(),
+        Value::Object(o) => *o,
         // Primitives are not writable targets.
         _ => return Ok(false),
     };

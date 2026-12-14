@@ -182,7 +182,7 @@ pub fn install(vm: &mut Vm) {
 /// Allocate a `Temporal.*` instance with prototype `proto` wrapping `slot`.
 fn new_temporal(vm: &Vm, slot: TemporalSlot, proto: &JsObject) -> Value {
     Value::Object(vm.alloc(ObjectData::new(
-        Some(proto.clone()),
+        Some(*proto),
         Internal::Temporal(Box::new(slot)),
     )))
 }
@@ -320,7 +320,7 @@ fn construct_duration(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Result<V
 
 fn install_duration(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "Duration",
         0,
@@ -331,7 +331,7 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -340,11 +340,11 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     // Temporal.Duration.from(item)
-    let from_proto = proto.clone();
+    let from_proto = crate::gc::Rooted::new(proto);
     vm.define_method(&ctor, "from", 1, move |vm, _t, args| {
         let d = to_temporal_duration(vm, &arg(args, 0))?;
         Ok(new_temporal(vm, TemporalSlot::Duration(d), &from_proto))
@@ -415,7 +415,7 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
     );
 
     // with(partialDuration): override only the provided fields.
-    let with_proto = proto.clone();
+    let with_proto = crate::gc::Rooted::new(proto);
     vm.define_method(&proto, "with", 1, move |vm, this, args| {
         let d = this_duration(vm, &this)?;
         let item = arg(args, 0);
@@ -453,7 +453,7 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
     // round(roundTo): roundTo is a smallestUnit string or an options object.
     // relativeTo is not yet supported, so calendar-unit rounding that needs it
     // surfaces the underlying RangeError.
-    let round_proto = proto.clone();
+    let round_proto = crate::gc::Rooted::new(proto);
     vm.define_method(&proto, "round", 1, move |vm, this, args| {
         let d = this_duration(vm, &this)?;
         let opt = arg(args, 0);
@@ -593,7 +593,7 @@ fn dur_method(
 /// The `[[Prototype]]` of a Temporal.Duration receiver (for result construction).
 fn duration_proto(this: &Value) -> Option<JsObject> {
     if let Value::Object(o) = this {
-        return o.borrow().proto.clone();
+        return o.borrow().proto;
     }
     None
 }
@@ -611,7 +611,7 @@ fn define_duration_getter(
         Ok(project(&d))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -626,7 +626,7 @@ fn define_duration_getter(
 /// results, including cross-type ones like `until` → Duration).
 fn intrinsic_proto(vm: &mut Vm, name: &str) -> Result<JsObject, Value> {
     let temporal = vm.get_prop(
-        &Value::Object(vm.realm.global.clone()),
+        &Value::Object(vm.realm.global),
         &PropertyKey::str("Temporal"),
     )?;
     let ctor = vm.get_prop(&temporal, &PropertyKey::str(name))?;
@@ -765,7 +765,7 @@ fn construct_plain_time(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Result
 
 fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "PlainTime",
         0,
@@ -776,7 +776,7 @@ fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -785,7 +785,7 @@ fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     // Temporal.PlainTime.from(item[, options])
@@ -922,7 +922,7 @@ fn define_time_getter(vm: &mut Vm, proto: &JsObject, name: &str, project: fn(&Pl
         Ok(Value::Number(project(&t)))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -1058,7 +1058,7 @@ fn construct_plain_date(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Result
 
 fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "PlainDate",
         0,
@@ -1069,7 +1069,7 @@ fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -1078,7 +1078,7 @@ fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     vm.define_method(&ctor, "from", 1, |vm, _t, args| {
@@ -1254,7 +1254,7 @@ fn define_date_getter(vm: &mut Vm, proto: &JsObject, name: &str, project: fn(&Pl
         Ok(project(&d))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -1312,7 +1312,7 @@ fn construct_instant(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Result<Va
 
 fn install_instant(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "Instant",
         0,
@@ -1323,7 +1323,7 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -1332,7 +1332,7 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     vm.define_method(&ctor, "from", 1, |vm, _t, args| {
@@ -1370,7 +1370,7 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
         Ok(Value::Number(i.epoch_milliseconds() as f64))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("epochMilliseconds"),
         Some(Value::Object(epoch_ms)),
         None,
@@ -1380,7 +1380,7 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
         Ok(Value::bigint(num_bigint::BigInt::from(i.as_i128())))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("epochNanoseconds"),
         Some(Value::Object(epoch_ns)),
         None,
@@ -1576,7 +1576,7 @@ fn construct_plain_date_time(
 
 fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "PlainDateTime",
         0,
@@ -1587,7 +1587,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(proto),
                 writable: false,
             },
             enumerable: false,
@@ -1596,7 +1596,7 @@ fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(ctor)),
     );
 
     vm.define_method(&ctor, "from", 1, |vm, _t, args| {
@@ -1818,7 +1818,7 @@ fn define_dt_getter(
         Ok(project(&d))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -1957,7 +1957,7 @@ fn empty_calendar_fields() -> CalendarFields {
 
 fn install_year_month(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "PlainYearMonth",
         0,
@@ -2129,7 +2129,7 @@ fn install_year_month(vm: &mut Vm, temporal: &JsObject) {
 
 fn install_month_day(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "PlainMonthDay",
         0,
@@ -2249,7 +2249,7 @@ fn install_ctor_proto(vm: &Vm, ctor: &JsObject, proto: &JsObject) {
         PropertyKey::str("prototype"),
         Property {
             kind: PropertyKind::Data {
-                value: Value::Object(proto.clone()),
+                value: Value::Object(*proto),
                 writable: false,
             },
             enumerable: false,
@@ -2258,7 +2258,7 @@ fn install_ctor_proto(vm: &Vm, ctor: &JsObject, proto: &JsObject) {
     );
     proto.borrow_mut().own_insert(
         PropertyKey::str("constructor"),
-        Property::builtin(Value::Object(ctor.clone())),
+        Property::builtin(Value::Object(*ctor)),
     );
 }
 
@@ -2289,7 +2289,7 @@ fn define_ym_getter(
         Ok(project(&d))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -2307,7 +2307,7 @@ fn define_md_getter(
         Ok(project(&d))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,
@@ -2366,7 +2366,7 @@ fn to_temporal_zdt(vm: &mut Vm, v: &Value) -> Result<ZonedDateTime, Value> {
 
 fn install_zoned_date_time(vm: &mut Vm, temporal: &JsObject) {
     let proto = vm.new_object();
-    let ctor_proto = proto.clone();
+    let ctor_proto = crate::gc::Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         "ZonedDateTime",
         0,
@@ -2470,7 +2470,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: &JsObject) {
         Ok(Value::str(id))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("timeZoneId"),
         Some(Value::Object(tzid)),
         None,
@@ -2482,7 +2482,7 @@ fn install_zoned_date_time(vm: &mut Vm, temporal: &JsObject) {
         ))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("hoursInDay"),
         Some(Value::Object(hid)),
         None,
@@ -2637,7 +2637,7 @@ fn define_zdt_getter(
         Ok(project(&d))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str(name),
         Some(Value::Object(getter)),
         None,

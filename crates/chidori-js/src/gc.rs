@@ -1,744 +1,1369 @@
-//! Cycle collection for the reference-counted object heap.
+//! Tracing garbage collection for the object heap.
 //!
-//! The engine's objects are `Rc<RefCell<ObjectData>>`; plain reference
-//! counting cannot reclaim cycles, and JavaScript creates them constantly:
-//! constructor ↔ prototype, closure → upvalue cell → closure, promise →
-//! reaction → suspended frame → promise, object → proto → method → scope.
-//! Historically the only mitigation was [`Vm::dispose`]'s end-of-life graph
-//! walk, which (a) only helps once the VM is finished and (b) only reaches
-//! objects still connected to the realm roots — orphaned cycles leaked, which
-//! is why long conformance runs had to be chunked across processes.
+//! Every JS object lives in a heap slot ([`GcBox`]) owned by one VM. A
+//! [`JsObject`] is a plain copyable reference to its slot: passing objects
+//! around does no reference counting, and nothing is freed when a handle goes
+//! away. Instead the collector periodically *traces* the heap — it starts
+//! from the VM's roots, marks every object reachable from them, and reclaims
+//! every slot it did not reach, cycles included.
 //!
-//! This module adds the standard refcount-accounting collector (the same
-//! family as CPython's `gc`):
+//! # Memory safety
 //!
-//! 1. every allocation is registered as a `Weak` in `Vm::all_objects`
-//!    (see [`Vm::alloc`]); the registry never extends lifetimes;
-//! 2. [`Vm::collect_cycles`] snapshots the live registered objects, sets
-//!    `gc_refs(o) = strong_count(o)`, then subtracts one for every reference
-//!    *traced between registered objects* (props, prototype, and every
-//!    internal-slot edge — arrays, maps, closures' upvalue cells, generator
-//!    frames, promise reactions, proxies, typed-array buffers, …);
-//! 3. an object left with `gc_refs > 0` has a reference we cannot see — a
-//!    host-held handle, a value on a native frame, a capture inside a native
-//!    closure — and is therefore treated as a ROOT. Everything reachable from
-//!    roots (through the same traced edges) is kept;
-//! 4. what remains is unreachable garbage cycles: each such object's outgoing
-//!    edges (props / proto / internal) are cleared, which collapses the cycle
-//!    and lets plain `Rc` reclamation free the memory.
+//! The collector is written entirely in safe Rust. Slots are allocated in
+//! chunks that are intentionally never returned to the allocator
+//! (`Box::leak`), which is what lets a handle be an ordinary `&'static`
+//! reference; a reclaimed slot has its contents dropped and replaced by an
+//! empty object, and goes onto a free list for reuse. So no handle can ever
+//! point at freed memory, whatever the collector does. Free slots are kept
+//! per thread and reused by every later VM on that thread.
 //!
-//! Soundness leans on one invariant: **an edge kind is either subtracted in
-//! step 2 AND traversed in step 3, or neither.** Untraceable references
-//! (native-closure captures, host handles) are never subtracted, so their
-//! targets always look externally referenced and survive. The one genuinely
-//! shared interior type — a `Rc<RefCell<Value>>` binding cell, which holds a
-//! single strong ref to its inner object no matter how many closures share
-//! the cell — is deduplicated by pointer so its inner edge is counted exactly
-//! once. Cells the HOST also holds (module export cells) must be registered
-//! in `Vm::gc_cell_roots`; their contents are then rooted unconditionally.
+//! What the collector must still get right is *liveness*: reclaiming an
+//! object some live handle still refers to would not corrupt memory, but the
+//! handle would then observe an empty (or reused) object. That is ruled out
+//! by collecting only when every live handle is visible:
 //!
-//! WeakMap/WeakSet edges are the deliberate exception to the invariant: they
-//! are subtracted in step 2 (their `Rc`s are strong and must be explained, or
-//! a weakly-held object would masquerade as a root forever) but NOT traversed
-//! in step 3 — that is what makes them weak. WeakMap values get ephemeron
-//! treatment instead (marked iff their key is marked, iterated to fixpoint),
-//! and the sweep prunes entries whose key died, so a live WeakMap never
-//! retains a dead key's entry.
+//! * **Roots.** VM state (realm, microtask queue, module registry, pools,
+//!   caches), every interpreter frame, values pinned in
+//!   `Vm::gc_temp_roots`, and every [`Rooted`] value are traced. The
+//!   destructuring in [`Vm::trace_roots`], [`Frame`]'s tracer and the
+//!   object tracer is exhaustive, so adding a field without deciding how it
+//!   is traced does not compile.
+//! * **Frames.** An interpreter frame is a Rust local while it runs. A frame
+//!   that makes a collectable call first *parks* itself in
+//!   `Vm::gc_parked`; the collector only runs when every running frame is
+//!   either parked or is the frame asking for the collection
+//!   (`gc_parked.len() + 1 == gc_running_frames`).
+//! * **Native code.** Rust builtins keep handles in locals the collector
+//!   cannot see, so anything a native function calls runs with collection
+//!   blocked (`Vm::gc_block`). The same holds for every call into the
+//!   interpreter that is not one of the audited collectable paths:
+//!   [`Vm::run_frame`] blocks, `Vm::run_frame_gc` does not.
+//! * **Captures.** A native closure must not capture a bare handle: the
+//!   constructors require `UnwindSafe`, which handles (and `Rc<RefCell<_>>`
+//!   state) do not satisfy. A capture is held through [`Rooted`] (traced) or
+//!   asserted handle-free with [`NoGc`].
+//! * **Hosts.** Objects a host allocates, and values an entry point returns
+//!   to it, while no VM code is running are pinned in `Vm::host_roots`
+//!   until [`Vm::release_host_roots`].
 //!
-//! `collect_cycles` only runs at quiescence (no JS frames on the Rust stack,
-//! empty microtask queue): queued `Microtask::Job` closures capture objects
-//! invisibly, and an executing frame lives on the native stack where we
-//! cannot see its operand stack.
+//! WeakMap/WeakSet entries are not traced through their keys: a WeakMap
+//! value is marked only once its key is (ephemeron semantics, iterated to a
+//! fixpoint), and the sweep drops every entry whose key died.
 
-use std::cell::RefCell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::panic::{RefUnwindSafe, UnwindSafe};
+use std::rc::{Rc, Weak};
 
+use crate::realm::Realm;
 use crate::value::{
-    FunctionInner, HelperKind, Internal, JsObject, ObjectData, Property, PropertyKind, Value,
+    BoundFunction, BytecodeFunction, DataViewData, FunctionInner, HelperKind, Internal, IterState,
+    IteratorHelperData, JsObject, NamespaceData, NativeFunction, ObjectData, PrivateElement,
+    Property, PropertyKind, ProxyData, RegExpStringIterData, TypedArrayData, Value,
 };
-use crate::vm::{Completion, Frame, GeneratorState, PromiseState, Reaction, Vm};
+use crate::vm::{
+    AsyncGenRequest, Completion, Frame, GeneratorData, GeneratorState, GlobalLexical, Microtask,
+    PromiseData, PromiseState, Reaction, Vm,
+};
 
-/// Hasher for the collector's address-keyed tables. Every key is one
-/// `usize` (an allocation address), so a single multiply does the job; the
-/// default SipHash cost a fifth of all instructions on allocation-heavy
-/// runs. The halves are swapped because heap addresses are aligned: the
-/// product's well-mixed high bits must land where the table takes its
-/// bucket index from.
-#[derive(Default)]
-struct AddrHasher(u64);
-
-impl std::hash::Hasher for AddrHasher {
-    #[inline]
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 ^ u64::from(b)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        }
-    }
-    #[inline]
-    fn write_usize(&mut self, n: usize) {
-        self.0 = (n as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    }
-    #[inline]
-    fn finish(&self) -> u64 {
-        self.0.rotate_left(32)
-    }
-}
-
-type AddrBuild = std::hash::BuildHasherDefault<AddrHasher>;
-type HashMap<K, V> = std::collections::HashMap<K, V, AddrBuild>;
-type HashSet<K> = std::collections::HashSet<K, AddrBuild>;
-
-/// Minimum allocations between automatic collections. The auto threshold is
-/// re-armed to `max(GC_AUTO_FLOOR, live)` after every collection, so a scan
+/// Minimum allocations between automatic collections. The trigger is re-armed
+/// to `max(GC_AUTO_FLOOR, live)` after every collection, so a collection
 /// (which is O(live)) happens at most once per that many allocations —
 /// amortized O(1) work per allocation regardless of heap size.
 pub(crate) const GC_AUTO_FLOOR: usize = 8192;
 
+/// Slots allocated at a time when the free lists are empty.
+const CHUNK: usize = 256;
+
+/// `GcBox::heap` of a slot on a free list.
+const HEAP_FREE: u32 = 0;
+/// `GcBox::heap` of an object allocated outside any VM ([`JsObject::new`]).
+const HEAP_UNOWNED: u32 = u32::MAX;
+
+/// One heap slot: an object's data, the epoch of the collection that last
+/// marked it, and the id of the heap that owns it.
+pub struct GcBox {
+    pub(crate) cell: RefCell<ObjectData>,
+    mark: Cell<u32>,
+    heap: Cell<u32>,
+}
+
+impl GcBox {
+    /// Whether the slot currently holds an object (it is not on a free list).
+    #[inline]
+    pub(crate) fn is_live(&self) -> bool {
+        self.heap.get() != HEAP_FREE
+    }
+}
+
+#[derive(Default)]
+struct RootTable {
+    roots: Vec<Weak<dyn Trace>>,
+    compact_at: usize,
+}
+
+thread_local! {
+    /// Free slots not currently assigned to a VM. Chunks are never freed, so
+    /// slots released by a finished VM are reused by the next one.
+    static POOL: RefCell<Vec<&'static GcBox>> = const { RefCell::new(Vec::new()) };
+    static NEXT_HEAP: Cell<u32> = const { Cell::new(1) };
+    /// Every live [`Rooted`] value on this thread.
+    static ROOTS: RefCell<RootTable> = RefCell::new(RootTable::default());
+}
+
+/// Move a batch of free slots into `into`, allocating a new chunk when the
+/// thread pool is empty.
+fn refill(into: &mut Vec<&'static GcBox>) {
+    POOL.with(|p| {
+        let mut p = p.borrow_mut();
+        let n = p.len().min(CHUNK);
+        let at = p.len() - n;
+        into.extend(p.drain(at..));
+    });
+    if into.is_empty() {
+        let chunk: Vec<GcBox> = (0..CHUNK)
+            .map(|_| GcBox {
+                cell: RefCell::new(ObjectData::dead()),
+                mark: Cell::new(0),
+                heap: Cell::new(HEAP_FREE),
+            })
+            .collect();
+        // Deliberately leaked: a slot's memory is never returned to the
+        // allocator, which is what makes `&'static GcBox` handles sound.
+        let chunk: &'static [GcBox] = Box::leak(chunk.into_boxed_slice());
+        into.extend(chunk.iter());
+    }
+}
+
+/// Allocate an object owned by no VM. See [`JsObject::new`].
+pub(crate) fn alloc_unowned(data: ObjectData) -> JsObject {
+    let slot = POOL.with(|p| p.borrow_mut().pop()).unwrap_or_else(|| {
+        let mut batch = Vec::new();
+        refill(&mut batch);
+        let slot = batch.pop().expect("refill yields at least one slot");
+        POOL.with(|p| p.borrow_mut().append(&mut batch));
+        slot
+    });
+    slot.cell.replace(data);
+    slot.heap.set(HEAP_UNOWNED);
+    slot.mark.set(0);
+    JsObject(slot)
+}
+
+fn next_heap_id() -> u32 {
+    NEXT_HEAP.with(|n| {
+        let id = n.get();
+        // Skip the two reserved ids if the counter ever wraps.
+        n.set(if id >= HEAP_UNOWNED - 1 { 1 } else { id + 1 });
+        id
+    })
+}
+
+/// The object lists of one VM's heap.
+#[derive(Default)]
+pub(crate) struct HeapLists {
+    /// Every object this VM owns.
+    objects: Vec<JsObject>,
+    /// Free slots ready for allocation.
+    free: Vec<&'static GcBox>,
+    /// Stress mode only: reclaimed slots that are never reused, so a stale
+    /// handle is caught by the liveness assertion instead of silently
+    /// observing a new object.
+    quarantine: Vec<&'static GcBox>,
+}
+
+// ---------------------------------------------------------------------------
+// Tracing
+// ---------------------------------------------------------------------------
+
+/// A value the collector can walk to find the objects it refers to.
+pub trait Trace {
+    fn trace(&self, t: &mut Tracer);
+}
+
+/// The mark phase's state: the grey worklist plus the weak collections seen
+/// so far.
+pub struct Tracer {
+    heap: u32,
+    epoch: u32,
+    work: Vec<JsObject>,
+    weak: Vec<JsObject>,
+    /// Set when something that had to be read was mutably borrowed. The
+    /// collection is then abandoned (nothing is swept).
+    aborted: bool,
+}
+
+impl Tracer {
+    /// Mark `o` and queue it for scanning. Objects of another heap, and free
+    /// slots, are ignored.
+    #[inline]
+    pub fn obj(&mut self, o: JsObject) {
+        let b = o.0;
+        if b.heap.get() == self.heap && b.mark.get() != self.epoch {
+            b.mark.set(self.epoch);
+            self.work.push(o);
+        }
+    }
+
+    #[inline]
+    pub fn value(&mut self, v: &Value) {
+        if let Value::Object(o) = v {
+            self.obj(*o);
+        }
+    }
+
+    #[inline]
+    fn marked(&self, o: JsObject) -> bool {
+        // An object of another heap is not ours to judge: treat it as live.
+        o.0.heap.get() != self.heap || o.0.mark.get() == self.epoch
+    }
+}
+
+impl Trace for JsObject {
+    #[inline]
+    fn trace(&self, t: &mut Tracer) {
+        t.obj(*self);
+    }
+}
+
+impl Trace for Value {
+    #[inline]
+    fn trace(&self, t: &mut Tracer) {
+        t.value(self);
+    }
+}
+
+impl<T: Trace> Trace for Option<T> {
+    fn trace(&self, t: &mut Tracer) {
+        if let Some(v) = self {
+            v.trace(t);
+        }
+    }
+}
+
+impl<T: Trace> Trace for [T] {
+    fn trace(&self, t: &mut Tracer) {
+        for v in self {
+            v.trace(t);
+        }
+    }
+}
+
+impl<T: Trace> Trace for Vec<T> {
+    fn trace(&self, t: &mut Tracer) {
+        self.as_slice().trace(t);
+    }
+}
+
+impl<T: Trace> Trace for std::collections::VecDeque<T> {
+    fn trace(&self, t: &mut Tracer) {
+        for v in self {
+            v.trace(t);
+        }
+    }
+}
+
+impl<T: Trace + ?Sized> Trace for Box<T> {
+    fn trace(&self, t: &mut Tracer) {
+        (**self).trace(t);
+    }
+}
+
+impl<T: Trace + ?Sized> Trace for Rc<T> {
+    fn trace(&self, t: &mut Tracer) {
+        (**self).trace(t);
+    }
+}
+
+impl<T: Trace + ?Sized> Trace for RefCell<T> {
+    fn trace(&self, t: &mut Tracer) {
+        match self.try_borrow() {
+            Ok(v) => v.trace(t),
+            Err(_) => t.aborted = true,
+        }
+    }
+}
+
+impl<T: Trace> Trace for std::cell::OnceCell<T> {
+    fn trace(&self, t: &mut Tracer) {
+        if let Some(v) = self.get() {
+            v.trace(t);
+        }
+    }
+}
+
+impl<T: Trace + Copy> Trace for Cell<T> {
+    fn trace(&self, t: &mut Tracer) {
+        self.get().trace(t);
+    }
+}
+
+impl<A: Trace, B: Trace> Trace for (A, B) {
+    fn trace(&self, t: &mut Tracer) {
+        self.0.trace(t);
+        self.1.trace(t);
+    }
+}
+
+impl<A: Trace, B: Trace, C: Trace> Trace for (A, B, C) {
+    fn trace(&self, t: &mut Tracer) {
+        self.0.trace(t);
+        self.1.trace(t);
+        self.2.trace(t);
+    }
+}
+
+impl<K, V: Trace, S> Trace for std::collections::HashMap<K, V, S> {
+    fn trace(&self, t: &mut Tracer) {
+        for v in self.values() {
+            v.trace(t);
+        }
+    }
+}
+
+impl<K, V: Trace, S> Trace for indexmap::IndexMap<K, V, S> {
+    fn trace(&self, t: &mut Tracer) {
+        for v in self.values() {
+            v.trace(t);
+        }
+    }
+}
+
+/// Types that never hold an object handle.
+macro_rules! trace_nothing {
+    ($($ty:ty),* $(,)?) => {
+        $(impl Trace for $ty {
+            #[inline]
+            fn trace(&self, _t: &mut Tracer) {}
+        })*
+    };
+}
+trace_nothing!(
+    (),
+    bool,
+    u8,
+    u16,
+    u32,
+    u64,
+    usize,
+    i32,
+    i64,
+    f64,
+    String,
+    str,
+    crate::value::JsString,
+    crate::value::JsSymbol,
+    crate::value::PropertyKey,
+    serde_json::Value,
+);
+
+// ---------------------------------------------------------------------------
+// Rooted / NoGc
+// ---------------------------------------------------------------------------
+
+/// A value kept alive, and traced, for as long as the handle exists.
+///
+/// This is how anything outside the heap holds on to objects: a native
+/// closure's captures, host state, a callback registry. `Rooted<T>` derefs to
+/// `T`, and `.clone()` on it clones the *inner* value (the handle itself is
+/// duplicated with [`Rooted::share`]), so most code using the capture does
+/// not change.
+///
+/// A rooted value is a root for every collection: an object that reaches the
+/// native function whose closure roots it forms a cycle the collector cannot
+/// reclaim. Keep rooted state small and prefer storing object references in
+/// the heap (properties, internal slots) where that is an option.
+pub struct Rooted<T: Trace + 'static>(Rc<T>);
+
+impl<T: Trace + 'static> Rooted<T> {
+    pub fn new(value: T) -> Rooted<T> {
+        let rc = Rc::new(value);
+        let weak: Weak<dyn Trace> = Rc::<T>::downgrade(&rc);
+        push_root(weak);
+        Rooted(rc)
+    }
+
+    /// Another handle to the same rooted value.
+    pub fn share(&self) -> Rooted<T> {
+        Rooted(self.0.clone())
+    }
+}
+
+/// Register a shared value as a root without changing how it is held: it is
+/// traced by every collection for as long as some `Rc` to it is alive. For
+/// state that already lives in an `Rc` with its own (weak) sharing
+/// discipline; everything else uses [`Rooted`].
+pub fn register_root<T: Trace + 'static>(rc: &Rc<T>) {
+    let weak: Weak<dyn Trace> = Rc::<T>::downgrade(rc);
+    push_root(weak);
+}
+
+fn push_root(weak: Weak<dyn Trace>) {
+    ROOTS.with(|r| {
+        let mut r = r.borrow_mut();
+        r.roots.push(weak);
+        // Amortized compaction of roots that have been dropped.
+        if r.roots.len() >= r.compact_at {
+            r.roots.retain(|w| w.strong_count() > 0);
+            r.compact_at = (r.roots.len() * 2).max(1 << 10);
+        }
+    });
+}
+
+impl<T: Trace + 'static> std::ops::Deref for Rooted<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T: Trace + 'static> UnwindSafe for Rooted<T> {}
+impl<T: Trace + 'static> RefUnwindSafe for Rooted<T> {}
+
+/// Asserts that the wrapped value holds no object handles (and never will),
+/// so a native closure may capture it without the collector tracing it.
+///
+/// The native-function constructors reject closures that capture handles or
+/// shared mutable state directly; state that genuinely contains no objects —
+/// counters, host resources, compiled code — is wrapped in `NoGc` to say so.
+/// Wrapping something that does hold a handle lets the collector reclaim an
+/// object still in use (it would then read as an empty object).
+#[derive(Clone, Copy, Default)]
+pub struct NoGc<T>(pub T);
+
+impl<T> std::ops::Deref for NoGc<T> {
+    type Target = T;
+    #[inline]
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+
+impl<T> std::ops::DerefMut for NoGc<T> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut T {
+        &mut self.0
+    }
+}
+
+impl<T> UnwindSafe for NoGc<T> {}
+impl<T> RefUnwindSafe for NoGc<T> {}
+
+impl<T> Trace for NoGc<T> {
+    #[inline]
+    fn trace(&self, _t: &mut Tracer) {}
+}
+
+// ---------------------------------------------------------------------------
+// Allocation and collection
+// ---------------------------------------------------------------------------
+
 impl Vm {
-    /// Allocate (and register) an object owned by this VM. All engine
-    /// allocation paths funnel here so `collect_cycles`/`dispose` see every
-    /// object; an unregistered object is never *unsafe*, it just can't be
-    /// cycle-collected.
+    pub(crate) fn new_heap_id() -> u32 {
+        next_heap_id()
+    }
+
+    /// Allocate an object on this VM's heap. All engine allocation paths
+    /// funnel here.
+    #[inline]
     pub fn alloc(&self, data: ObjectData) -> JsObject {
-        let o = JsObject::new(data);
-        self.track_object(&o);
+        let o = {
+            let mut lists = self.gc_lists.borrow_mut();
+            let slot = match lists.free.pop() {
+                Some(s) => s,
+                None => {
+                    refill(&mut lists.free);
+                    lists.free.pop().expect("refill yields at least one slot")
+                }
+            };
+            slot.cell.replace(data);
+            slot.heap.set(self.heap_id);
+            slot.mark.set(0);
+            let o = JsObject(slot);
+            lists.objects.push(o);
+            o
+        };
+        self.note_alloc(o);
         o
     }
 
-    /// Allocate (and register) a plain object with the given prototype.
-    /// Born SHAPED (docs/js-object-shapes-design.md §3): its key layout
-    /// lives in the realm's shared transition tree until a demoting edge
-    /// (delete, integer-key spam) reifies a private dictionary.
+    #[inline]
+    fn note_alloc(&self, o: JsObject) {
+        let n = self.gc_allocs_since_collect.get() + 1;
+        self.gc_allocs_since_collect.set(n);
+        if n >= self.gc_auto_threshold.get() {
+            self.gc_due.set(true);
+        }
+        if self.at_host_level() {
+            self.host_roots.borrow_mut().push(o);
+        }
+    }
+
+    /// Whether no VM code is running: the caller is the embedder itself,
+    /// whose locals the collector cannot see.
+    #[inline]
+    pub(crate) fn at_host_level(&self) -> bool {
+        self.gc_block == 0 && self.gc_running_frames == 0 && self.gc_entry_depth == 0
+    }
+
+    /// Allocate a plain object with the given prototype. Born SHAPED
+    /// (docs/js-object-shapes-design.md §3): its key layout lives in the
+    /// realm's shared transition tree until a demoting edge (delete,
+    /// integer-key spam) reifies a private dictionary.
     pub fn alloc_ordinary(&self, proto: Option<JsObject>) -> JsObject {
         self.alloc(ObjectData::new_shaped(proto, self.realm.shape_root.clone()))
     }
 
-    /// Register an externally-created object with this VM's collector.
+    /// Adopt an object created with [`JsObject::new`] into this VM's heap, so
+    /// the collector manages it. A no-op for an object that already belongs
+    /// to a heap.
     pub fn track_object(&self, o: &JsObject) {
-        self.gc_allocs_since_collect
-            .set(self.gc_allocs_since_collect.get() + 1);
-        let mut reg = self.all_objects.borrow_mut();
-        reg.push(Rc::downgrade(&o.0));
-        // Amortized compaction: prune dead weak entries when the registry
-        // doubles past the last high-water mark.
-        if reg.len() >= self.gc_compact_at.get() {
-            reg.retain(|w| w.strong_count() > 0);
-            self.gc_compact_at.set((reg.len() * 2).max(1 << 12));
+        if o.0.heap.get() != HEAP_UNOWNED {
+            return;
         }
+        o.0.heap.set(self.heap_id);
+        self.gc_lists.borrow_mut().objects.push(*o);
+        self.note_alloc(*o);
     }
 
-    /// Number of live objects currently registered (test/diagnostic aid).
+    /// Number of objects currently on this VM's heap (test/diagnostic aid).
+    /// Counts garbage that has not been collected yet.
     pub fn gc_tracked_live(&self) -> usize {
-        self.all_objects
-            .borrow()
-            .iter()
-            .filter(|w| w.strong_count() > 0)
-            .count()
+        self.gc_lists.borrow().objects.len()
     }
 
-    /// Run [`Vm::collect_cycles`] if automatic collection is enabled and
-    /// enough allocation has happened since the last collection. Hosts hit
-    /// this from the natural quiescence points (end of a job drain), so a
-    /// long-lived VM reclaims its garbage cycles without anyone remembering
-    /// to call `collect_cycles` by hand. Cheap when the trigger hasn't fired
-    /// (two `Cell` reads).
-    pub fn maybe_collect_cycles(&mut self) -> usize {
-        if !self.gc_auto || self.gc_allocs_since_collect.get() < self.gc_auto_threshold.get() {
-            return 0;
+    /// Pin a value for the embedder: it is traced until
+    /// [`Vm::release_host_roots`]. Values an entry point returns while no VM
+    /// code is running are pinned automatically.
+    pub fn pin_for_host(&self, v: &Value) {
+        if let Value::Object(o) = v {
+            self.host_roots.borrow_mut().push(*o);
         }
-        if self.call_depth > 0 || !self.microtasks.is_empty() {
-            return 0;
-        }
-        self.collect_cycles()
     }
 
-    /// Collect unreachable reference cycles. Returns the number of objects
-    /// whose edges were cleared (0 when not at quiescence — an executing
-    /// frame or a queued job makes collection unsound, so we refuse).
-    pub fn collect_cycles(&mut self) -> usize {
-        if self.call_depth > 0 || !self.microtasks.is_empty() {
+    /// Unpin everything pinned for the embedder. Call it when the embedder
+    /// holds no object handle it has not rooted itself ([`Rooted`]); a
+    /// long-lived VM whose host allocates objects should call it between
+    /// units of work so those objects can be reclaimed.
+    pub fn release_host_roots(&mut self) {
+        self.host_roots.borrow_mut().clear();
+        self.host_module_roots.clear();
+    }
+
+    /// How many collections this VM has completed.
+    pub fn gc_collection_count(&self) -> usize {
+        self.gc_collections.get() as usize
+    }
+
+    /// How many collections were abandoned because an object was mutably
+    /// borrowed when the collector reached it.
+    pub fn gc_aborted_count(&self) -> usize {
+        self.gc_aborted.get() as usize
+    }
+
+    /// Collect every `n` allocations instead of on the adaptive schedule, and
+    /// never reuse a reclaimed slot (so a missing root trips the liveness
+    /// assertion). `0` restores normal operation. A testing aid.
+    pub fn set_gc_stress(&mut self, n: usize) {
+        self.gc_stress = n;
+        if n > 0 {
+            self.gc_auto_threshold.set(n);
+        } else {
+            self.gc_auto_threshold.set(GC_AUTO_FLOOR);
+        }
+    }
+
+    /// Run a collection if automatic collection is enabled, enough
+    /// allocation has happened since the last one, and the VM is quiescent.
+    /// Cheap when the trigger hasn't fired.
+    pub fn maybe_collect_garbage(&mut self) -> usize {
+        if !self.gc_auto || !self.gc_due.get() {
             return 0;
         }
-        // Drop the for-in cursor hint: it holds a strong object ref the
-        // accounting below does not trace, which would make its target look
-        // externally rooted (safe, but retains garbage). At quiescence no
-        // for-in body is mid-step, so the hint has no value to keep.
+        self.collect_garbage()
+    }
+
+    /// Collect now, if the VM is quiescent: no interpreter frame is running
+    /// and no native code is on the Rust stack. Returns the number of
+    /// objects reclaimed (0 when the collection could not run).
+    pub fn collect_garbage(&mut self) -> usize {
+        if self.gc_block != 0 || self.gc_running_frames != 0 || !self.gc_parked.is_empty() {
+            return 0;
+        }
+        self.collect(None)
+    }
+
+    /// The interpreter's safepoint: called by a running frame (at entry and
+    /// on loop back-edges) once a collection is due. Collects only when
+    /// every other running frame is parked and no native code is on the
+    /// stack; otherwise it returns immediately and the trigger stays armed.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn gc_safepoint(&mut self, frame: &Frame) {
+        if !self.gc_auto || self.gc_block != 0 || self.gc_parked.len() + 1 != self.gc_running_frames
+        {
+            return;
+        }
+        self.collect(Some(frame));
+    }
+
+    /// Mark from the roots (plus `current`, the frame at the safepoint) and
+    /// sweep. The caller has established that every live handle is visible.
+    fn collect(&mut self, current: Option<&Frame>) -> usize {
+        self.gc_due.set(false);
+        // The for-in cursor hint is a cache; dropping it is cheaper than
+        // keeping its object alive.
         self.forin_hint.set(None);
-        // Snapshot the live registered objects. Each snapshot handle adds one
-        // strong count, which the accounting below subtracts back out.
-        let live: Vec<JsObject> = {
-            let mut reg = self.all_objects.borrow_mut();
-            reg.retain(|w| w.strong_count() > 0);
-            reg.iter()
-                .filter_map(|w| w.upgrade().map(JsObject))
-                .collect()
+
+        let epoch = self.gc_epoch.get().wrapping_add(1).max(1);
+        self.gc_epoch.set(epoch);
+        let mut t = Tracer {
+            heap: self.heap_id,
+            epoch,
+            work: Vec::new(),
+            weak: Vec::new(),
+            aborted: false,
         };
-        let index: HashMap<usize, usize> = live
-            .iter()
-            .enumerate()
-            .map(|(i, o)| (o.ptr_id(), i))
-            .collect();
 
-        // Pass 1+2: gc_refs = strong_count - 1 (our snapshot handle), minus
-        // one per traced edge between registered objects.
-        let mut gc_refs: Vec<isize> = live
-            .iter()
-            .map(|o| Rc::strong_count(&o.0) as isize - 1)
-            .collect();
-        let mut seen_cells: HashSet<usize> = HashSet::default();
-        let mut seen_frames: HashSet<usize> = HashSet::default();
-        // Host-shared cells: pre-seeding marks them "already counted", so the
-        // inner edge is never subtracted and the contents stay rooted.
-        let mut root_values: Vec<Value> = Vec::new();
-        for cell in &self.gc_cell_roots {
-            seen_cells.insert(Rc::as_ptr(cell) as usize);
-            root_values.push(cell.borrow().clone());
+        self.trace_roots(&mut t);
+        if let Some(fr) = current {
+            fr.trace(&mut t);
         }
-        if let Some(cells) = &self.module_capture {
-            for cell in cells {
-                seen_cells.insert(Rc::as_ptr(cell) as usize);
-                root_values.push(cell.borrow().clone());
-            }
-        }
-        for o in &live {
-            trace_object(
-                &o.borrow(),
-                &mut seen_cells,
-                &mut seen_frames,
-                // Weak edges ARE subtracted: a key/value held only by a
-                // WeakMap/WeakSet must not look externally referenced, or it
-                // could never be collected (weak refs would act strong).
-                true,
-                &mut |t: &JsObject| {
-                    if let Some(&i) = index.get(&t.ptr_id()) {
-                        gc_refs[i] -= 1;
-                    }
-                },
-            );
-        }
-
-        // Pass 3: mark everything reachable from the roots. Roots are (a)
-        // objects with unexplained strong counts — host handles, realm
-        // intrinsic fields, values on native frames, native-closure captures —
-        // and (b) the contents of host-registered cells. Traversal goes
-        // THROUGH untracked objects too (reachability must not stop at an
-        // object that happens not to be registered), with a pointer-keyed
-        // visited set and fresh cell/frame memoization (a memoized cell's
-        // contents are marked on its first visit, so sharing is safe here).
-        let mut visited: HashSet<usize> = HashSet::default();
-        let mut work: Vec<JsObject> = Vec::new();
-        for (i, o) in live.iter().enumerate() {
-            if gc_refs[i] > 0 {
-                work.push(o.clone());
-            }
-        }
-        for v in &root_values {
-            if let Value::Object(o) = v {
-                work.push(o.clone());
-            }
-        }
-        let mut mark_cells: HashSet<usize> = HashSet::default();
-        let mut mark_frames: HashSet<usize> = HashSet::default();
-        // Ephemeron worklist: `(key ptr, value)` for every entry of every
-        // LIVE WeakMap whose key is an object. The value is marked only once
-        // its key is marked (spec ephemeron semantics: a WeakMap entry keeps
-        // its value alive iff something else keeps the key alive). Weak edges
-        // are never traversed directly — that's what makes them weak.
-        let mut ephemerons: Vec<(usize, Value)> = Vec::new();
-        loop {
-            while let Some(o) = work.pop() {
-                if !visited.insert(o.ptr_id()) {
-                    continue;
+        ROOTS.with(|r| {
+            // A rooted value can't create or drop another one while it is
+            // being traced, so holding the table borrowed is fine.
+            let r = r.borrow();
+            for w in &r.roots {
+                if let Some(rc) = w.upgrade() {
+                    rc.trace(&mut t);
                 }
-                let mut found: Vec<JsObject> = Vec::new();
-                let b = o.borrow();
-                trace_object(
-                    &b,
-                    &mut mark_cells,
-                    &mut mark_frames,
-                    false,
-                    &mut |t: &JsObject| found.push(t.clone()),
-                );
+            }
+        });
+
+        // Mark to a fixpoint: drain the worklist, then give every weak
+        // map entry whose key got marked a chance to mark its value, and
+        // repeat until neither step finds anything new.
+        loop {
+            while let Some(o) = t.work.pop() {
+                let Ok(b) = o.0.cell.try_borrow() else {
+                    t.aborted = true;
+                    break;
+                };
+                if matches!(b.internal, Internal::WeakMap(_) | Internal::WeakSet(_)) {
+                    t.weak.push(o);
+                }
+                b.trace(&mut t);
+            }
+            if t.aborted {
+                break;
+            }
+            let weak = std::mem::take(&mut t.weak);
+            for o in &weak {
+                let Ok(b) = o.0.cell.try_borrow() else {
+                    t.aborted = true;
+                    break;
+                };
                 if let Internal::WeakMap(m) = &b.internal {
                     for (k, v) in m {
-                        match &k.0 {
-                            Value::Object(ko) => ephemerons.push((ko.ptr_id(), v.clone())),
-                            // Non-object keys (e.g. symbols) have no traced
-                            // liveness; treat the entry's value as strong.
-                            _ => {
-                                if let Value::Object(vo) = v {
-                                    found.push(vo.clone());
-                                }
-                            }
+                        let key_live = match &k.0 {
+                            Value::Object(ko) => t.marked(*ko),
+                            // Non-object keys (symbols) have no traced
+                            // liveness; the value is held strongly.
+                            _ => true,
+                        };
+                        if key_live {
+                            t.value(v);
                         }
                     }
                 }
-                work.extend(found);
             }
-            // Activate ephemerons whose keys got marked; loop until fixpoint
-            // (an activated value can mark another WeakMap, whose entries can
-            // activate further ephemerons).
-            let mut progressed = false;
-            ephemerons.retain(|(kp, v)| {
-                if visited.contains(kp) {
-                    if let Value::Object(vo) = v {
-                        work.push(vo.clone());
-                    }
-                    progressed = true;
-                    false
-                } else {
-                    true
-                }
-            });
-            if !progressed && work.is_empty() {
+            t.weak = weak;
+            if t.aborted || t.work.is_empty() {
                 break;
             }
         }
-        // The ephemeron worklist still holds strong `Value` clones of dead-key
-        // entry values; drop them so the verification pass below sees each
-        // candidate's true strong count. (The entries themselves are pruned
-        // from their WeakMaps by the sweep.)
-        drop(ephemerons);
-        let mut marked: Vec<bool> = live.iter().map(|o| visited.contains(&o.ptr_id())).collect();
 
-        // Pass 3.5: verify before destroying anything. The accounting above is
-        // only sound if every strong `Rc` edge between registered objects was
-        // subtracted exactly once — a shared interior container (binding cell,
-        // async frame slot, mapped-arguments slot) traced once per holder
-        // instead of once globally would over-subtract and can make a LIVE
-        // object look like garbage (a use-after-free-equivalent sweep; see the
-        // module doc). That invariant is maintained by hand, so check it here
-        // structurally: every sweep candidate's strong count must be exactly
-        // our snapshot handle plus the edges that can legitimately keep
-        // garbage alive — edges from other candidates, and weak-collection
-        // entries of surviving objects (subtracted in pass 2, deliberately
-        // never traversed in pass 3). Any other total means an unexplained (or
-        // over-explained) reference: sweeping would corrupt a live object, so
-        // rescue it — and everything reachable from it — instead. Rescue turns
-        // a memory-corruption bug into a bounded leak, and debug builds assert
-        // so the regression is caught in tests. Cost is one trace over the
-        // candidates only (plus live weak-collection entries), not the heap.
-        let mut in_edges: Vec<isize> = vec![0; live.len()];
+        if t.aborted {
+            // Something was mutably borrowed: leave the heap untouched and
+            // try again after a further half-threshold of allocation.
+            self.gc_allocs_since_collect
+                .set(self.gc_auto_threshold.get() / 2);
+            self.gc_aborted.set(self.gc_aborted.get() + 1);
+            return 0;
+        }
+
+        // Weak collections that survived drop every entry whose key died.
+        for o in &t.weak {
+            if let Ok(mut b) = o.0.cell.try_borrow_mut() {
+                let live = |v: &Value| match v {
+                    Value::Object(ko) => t.marked(*ko),
+                    _ => true,
+                };
+                match &mut b.internal {
+                    Internal::WeakMap(m) => m.retain(|k, _| live(&k.0)),
+                    Internal::WeakSet(s) => s.retain(|k, _| live(&k.0)),
+                    _ => {}
+                }
+            }
+        }
+
+        // Sweep. The dead objects' contents are moved out first and dropped
+        // only after every dead slot has been emptied, so a destructor never
+        // observes a half-swept heap.
+        let mut dead: Vec<ObjectData> = Vec::new();
+        let mut freed: Vec<&'static GcBox> = Vec::new();
         {
-            let mut vseen_cells: HashSet<usize> = HashSet::default();
-            let mut vseen_frames: HashSet<usize> = HashSet::default();
-            let marked_view = &marked;
-            let index_view = &index;
-            let mut count_edge = |t: &JsObject| {
-                if let Some(&j) = index_view.get(&t.ptr_id()) {
-                    if !marked_view[j] {
-                        in_edges[j] += 1;
-                    }
+            let mut lists = self.gc_lists.borrow_mut();
+            lists.objects.retain(|o| {
+                if o.0.mark.get() == epoch {
+                    return true;
                 }
-            };
-            for (i, o) in live.iter().enumerate() {
-                if !marked[i] {
-                    trace_object(
-                        &o.borrow(),
-                        &mut vseen_cells,
-                        &mut vseen_frames,
-                        true,
-                        &mut count_edge,
-                    );
-                } else {
-                    let b = o.borrow();
-                    match &b.internal {
-                        Internal::WeakMap(m) => {
-                            for (k, v) in m {
-                                trace_value(&k.0, &mut count_edge);
-                                trace_value(v, &mut count_edge);
-                            }
-                        }
-                        Internal::WeakSet(s) => {
-                            for (k, _) in s {
-                                trace_value(&k.0, &mut count_edge);
-                            }
-                        }
-                        _ => {}
+                match o.0.cell.try_borrow_mut() {
+                    Ok(mut b) => {
+                        dead.push(std::mem::replace(&mut *b, ObjectData::dead()));
+                        o.0.heap.set(HEAP_FREE);
+                        freed.push(o.0);
+                        true
                     }
+                    // Still borrowed by someone: it stays (unmarked objects
+                    // are reconsidered by the next collection).
+                    Err(_) => true,
                 }
-            }
+            });
+            lists.objects.retain(|o| o.0.is_live());
         }
-        let mut rescue: Vec<JsObject> = live
-            .iter()
-            .enumerate()
-            .filter(|(i, o)| !marked[*i] && (Rc::strong_count(&o.0) as isize - 1) != in_edges[*i])
-            .map(|(_, o)| o.clone())
-            .collect();
-        if !rescue.is_empty() {
-            debug_assert!(
-                false,
-                "GC accounting mismatch: {} sweep candidate(s) have strong references the trace \
-                 did not explain (a shared interior Rc traced once per holder?); rescuing them \
-                 instead of sweeping",
-                rescue.len()
-            );
-            // Conservatively keep the mismatched objects and everything they
-            // reach — including through weak entries, since rescued weak
-            // collections never went through the ephemeron pass.
-            while let Some(o) = rescue.pop() {
-                if !visited.insert(o.ptr_id()) {
-                    continue;
-                }
-                let mut found: Vec<JsObject> = Vec::new();
-                trace_object(
-                    &o.borrow(),
-                    &mut mark_cells,
-                    &mut mark_frames,
-                    true,
-                    &mut |t: &JsObject| found.push(t.clone()),
-                );
-                rescue.extend(found);
-            }
-            for (i, o) in live.iter().enumerate() {
-                marked[i] = visited.contains(&o.ptr_id());
+        let swept = freed.len();
+        drop(dead);
+        if swept > 0 {
+            // A dictionary-mode prototype cached by an inline cache may have
+            // been reclaimed; a new object in its slot must not match.
+            crate::value::bump_dict_epoch();
+            let mut lists = self.gc_lists.borrow_mut();
+            if self.gc_stress > 0 {
+                lists.quarantine.append(&mut freed);
+            } else {
+                lists.free.append(&mut freed);
             }
         }
 
-        // Pass 4: sweep — clear every unmarked object's outgoing edges so the
-        // cycle collapses and Rc reclamation frees the subgraph. Surviving
-        // WeakMaps/WeakSets additionally drop every entry whose key object is
-        // dead (registered but unmarked): the key is unreachable, so the
-        // entry can never be queried again — spec says it goes away.
-        let key_alive = |v: &Value| match v {
-            Value::Object(ko) => {
-                let id = ko.ptr_id();
-                !index.contains_key(&id) || visited.contains(&id)
-            }
-            _ => true,
-        };
-        let mut swept = 0usize;
-        for (i, o) in live.iter().enumerate() {
-            if !marked[i] {
-                clear_object_edges(o);
-                swept += 1;
-                continue;
-            }
-            let mut b = o.borrow_mut();
-            match &mut b.internal {
-                Internal::WeakMap(m) => m.retain(|k, _| key_alive(&k.0)),
-                Internal::WeakSet(s) => s.retain(|k, _| key_alive(&k.0)),
-                _ => {}
-            }
-        }
-        if swept > 0 {
-            let mut reg = self.all_objects.borrow_mut();
-            reg.retain(|w| w.strong_count() > 0);
-            self.gc_compact_at.set((reg.len() * 2).max(1 << 12));
-        }
-        // Re-arm the automatic trigger: next auto-collection after at least
-        // max(floor, live-now) further allocations (see GC_AUTO_FLOOR).
+        self.gc_collections.set(self.gc_collections.get() + 1);
         self.gc_allocs_since_collect.set(0);
-        self.gc_auto_threshold
-            .set(self.all_objects.borrow().len().max(GC_AUTO_FLOOR));
+        if self.gc_stress == 0 {
+            let live = self.gc_lists.borrow().objects.len();
+            self.gc_auto_threshold.set(live.max(GC_AUTO_FLOOR));
+        }
         swept
     }
+
+    /// Reclaim every object this VM owns and hand its slots back to the
+    /// thread's pool. Runs when the VM is disposed or dropped.
+    pub(crate) fn release_heap(&mut self) {
+        let mut lists = std::mem::take(&mut *self.gc_lists.borrow_mut());
+        let mut dead: Vec<ObjectData> = Vec::with_capacity(lists.objects.len());
+        for o in lists.objects.drain(..) {
+            match o.0.cell.try_borrow_mut() {
+                Ok(mut b) => {
+                    dead.push(std::mem::replace(&mut *b, ObjectData::dead()));
+                    o.0.heap.set(HEAP_FREE);
+                    lists.free.push(o.0);
+                }
+                // A borrow leaked past the VM's life: abandon the slot
+                // rather than reuse it under the borrower.
+                Err(_) => o.0.heap.set(HEAP_UNOWNED),
+            }
+        }
+        drop(dead);
+        // Compiled code outlives a VM in the per-thread source caches, and its
+        // inline caches may name dictionary-mode objects of this heap.
+        crate::value::bump_dict_epoch();
+        lists.free.append(&mut lists.quarantine);
+        // `try_with`: during thread teardown the pool may already be gone,
+        // in which case the slots are simply not reused.
+        let _ = POOL.try_with(|p| p.borrow_mut().append(&mut lists.free));
+    }
+
+    /// Trace every object reference held directly by VM state.
+    fn trace_roots(&self, t: &mut Tracer) {
+        let Vm {
+            realm,
+            microtasks,
+            symbol_counter: _,
+            private_name_counter: _,
+            call_depth: _,
+            max_call_depth: _,
+            pending_host,
+            next_host_id: _,
+            // Host dispatch, tracing, dynamic import and effect
+            // classification are embedder callbacks; anything they keep
+            // alive they hold through `Rooted`.
+            host: _,
+            console_log: _,
+            native_new_target,
+            unhandled_rejections,
+            rng_state: _,
+            op_budget: _,
+            interrupt: _,
+            native_poll: _,
+            throw_pos: _,
+            module_capture_proto: _,
+            module_capture,
+            trace_sink: _,
+            dynamic_import: _,
+            module_registry,
+            module_async_order: _,
+            clock_ms: _,
+            heap_id: _,
+            gc_lists: _,
+            gc_epoch: _,
+            gc_allocs_since_collect: _,
+            gc_auto_threshold: _,
+            gc_auto: _,
+            gc_due: _,
+            gc_block: _,
+            gc_entry_depth: _,
+            gc_running_frames: _,
+            gc_parked,
+            gc_temp_roots,
+            host_roots,
+            host_module_roots,
+            gc_stress: _,
+            gc_collections: _,
+            gc_aborted: _,
+            gc_cell_roots,
+            global_lexicals,
+            image_baseline,
+            image_units: _,
+            effect_suspend: _,
+            suspended_effects: _,
+            template_cache,
+            // Pooled buffers and frames are empty between uses.
+            value_vec_pool: _,
+            cell_pool,
+            dummy_cell,
+            frame_pool: _,
+            dummy_bf,
+            #[cfg(feature = "jit")]
+                jit_enabled: _,
+            kernel_regs: _,
+            // Kernel scratch is only meaningful inside a kernel activation,
+            // which contains no safepoint.
+            kernel_objs: _,
+            kernel_prop_slots: _,
+            kernel_callees: _,
+            rec_families,
+            rec_calls: _,
+            forin_pool: _,
+            forin_hint: _,
+            kernel_strs: _,
+            json_keys: _,
+        } = self;
+        realm.trace(t);
+        microtasks.trace(t);
+        pending_host.trace(t);
+        native_new_target.trace(t);
+        unhandled_rejections.trace(t);
+        module_capture.trace(t);
+        module_registry.trace(t);
+        gc_parked.trace(t);
+        gc_temp_roots.trace(t);
+        host_roots.trace(t);
+        host_module_roots.trace(t);
+        gc_cell_roots.trace(t);
+        global_lexicals.trace(t);
+        image_baseline.trace(t);
+        template_cache.trace(t);
+        cell_pool.trace(t);
+        dummy_cell.trace(t);
+        dummy_bf.trace(t);
+        for fam in rec_families {
+            fam.funcs.trace(t);
+        }
+    }
 }
 
-/// Drop every outgoing edge of `o` (props, prototype, internal slots). The
-/// object stays allocated until its own strong count reaches zero, but it can
-/// no longer keep anything else alive.
-pub(crate) fn clear_object_edges(o: &JsObject) {
-    let mut b = o.borrow_mut();
-    b.own_clear();
-    b.proto = None;
-    b.internal = Internal::Ordinary;
-    b.privates = None;
+impl Drop for Vm {
+    fn drop(&mut self) {
+        self.release_heap();
+    }
 }
 
-/// Enumerate every traced strong `JsObject` reference held by `data`, exactly
-/// once per reference. `seen_cells`/`seen_frames` deduplicate the two interior
-/// `Rc` containers that can be SHARED between objects (binding cells and the
-/// async-resume frame slot), whose inner references must be counted once
-/// globally, not once per holder.
-///
-/// `weak_edges` selects how WeakMap/WeakSet entries are treated. The
-/// accounting pass passes `true` (their `Rc`s are still strong refs that must
-/// be explained, or weakly-held objects would look like roots); the mark pass
-/// passes `false` and handles WeakMap values separately with ephemeron
-/// semantics (see `collect_cycles`).
-fn trace_object(
-    data: &ObjectData,
-    seen_cells: &mut HashSet<usize>,
-    seen_frames: &mut HashSet<usize>,
-    weak_edges: bool,
-    f: &mut dyn FnMut(&JsObject),
-) {
-    if let Some(p) = &data.proto {
-        f(p);
+impl Trace for Realm {
+    fn trace(&self, t: &mut Tracer) {
+        let Realm {
+            global,
+            eval_fn,
+            math_object,
+            math_kernel,
+            ta_length_getter,
+            array_push,
+            array_pop,
+            array_values,
+            string_char_code_at,
+            builtin_iter_next,
+            object_proto,
+            function_proto,
+            array_proto,
+            string_proto,
+            number_proto,
+            boolean_proto,
+            symbol_proto,
+            bigint_proto,
+            error_proto,
+            type_error_proto,
+            range_error_proto,
+            reference_error_proto,
+            syntax_error_proto,
+            uri_error_proto,
+            promise_proto,
+            promise_ctor,
+            promise_species_getter,
+            iterator_proto,
+            async_iterator_proto,
+            async_from_sync_iterator_proto,
+            array_iterator_proto,
+            string_iterator_proto,
+            map_iterator_proto,
+            set_iterator_proto,
+            regexp_string_iterator_proto,
+            iterator_helper_proto,
+            wrap_valid_iterator_proto,
+            generator_proto,
+            async_generator_proto,
+            generator_function_proto,
+            async_function_proto,
+            async_generator_function_proto,
+            map_proto,
+            set_proto,
+            weak_map_proto,
+            weak_set_proto,
+            regexp_proto,
+            date_proto,
+            array_buffer_proto,
+            shared_array_buffer_proto,
+            data_view_proto,
+            typed_array_proto,
+            throw_type_error,
+            symbol_iterator: _,
+            symbol_async_iterator: _,
+            symbol_to_primitive: _,
+            symbol_to_string_tag: _,
+            symbol_has_instance: _,
+            symbol_match: _,
+            symbol_replace: _,
+            symbol_search: _,
+            symbol_split: _,
+            symbol_match_all: _,
+            symbol_species: _,
+            symbol_unscopables: _,
+            symbol_is_concat_spreadable: _,
+            symbol_dispose: _,
+            symbol_async_dispose: _,
+            symbol_disposable_state: _,
+            symbol_async_disposable_state: _,
+            symbol_sync_iterator_record: _,
+            symbol_array_buffer_shared: _,
+            symbol_intl_locale: _,
+            symbol_intl_plural_rules: _,
+            symbol_intl_number_format: _,
+            symbol_stack_start: _,
+            symbol_eval_vars: _,
+            lazy_sections: _,
+            symbol_registry: _,
+            shape_root: _,
+            fn_shapes: _,
+        } = self;
+        global.trace(t);
+        eval_fn.trace(t);
+        math_object.trace(t);
+        math_kernel.trace(t);
+        ta_length_getter.trace(t);
+        array_push.trace(t);
+        array_pop.trace(t);
+        array_values.trace(t);
+        string_char_code_at.trace(t);
+        builtin_iter_next.trace(t);
+        object_proto.trace(t);
+        function_proto.trace(t);
+        array_proto.trace(t);
+        string_proto.trace(t);
+        number_proto.trace(t);
+        boolean_proto.trace(t);
+        symbol_proto.trace(t);
+        bigint_proto.trace(t);
+        error_proto.trace(t);
+        type_error_proto.trace(t);
+        range_error_proto.trace(t);
+        reference_error_proto.trace(t);
+        syntax_error_proto.trace(t);
+        uri_error_proto.trace(t);
+        promise_proto.trace(t);
+        promise_ctor.trace(t);
+        promise_species_getter.trace(t);
+        iterator_proto.trace(t);
+        async_iterator_proto.trace(t);
+        async_from_sync_iterator_proto.trace(t);
+        array_iterator_proto.trace(t);
+        string_iterator_proto.trace(t);
+        map_iterator_proto.trace(t);
+        set_iterator_proto.trace(t);
+        regexp_string_iterator_proto.trace(t);
+        iterator_helper_proto.trace(t);
+        wrap_valid_iterator_proto.trace(t);
+        generator_proto.trace(t);
+        async_generator_proto.trace(t);
+        generator_function_proto.trace(t);
+        async_function_proto.trace(t);
+        async_generator_function_proto.trace(t);
+        map_proto.trace(t);
+        set_proto.trace(t);
+        weak_map_proto.trace(t);
+        weak_set_proto.trace(t);
+        regexp_proto.trace(t);
+        date_proto.trace(t);
+        array_buffer_proto.trace(t);
+        shared_array_buffer_proto.trace(t);
+        data_view_proto.trace(t);
+        typed_array_proto.trace(t);
+        throw_type_error.trace(t);
     }
-    for (_k, prop) in data.own_iter() {
-        trace_property(prop, f);
+}
+
+impl Trace for GlobalLexical {
+    fn trace(&self, t: &mut Tracer) {
+        let GlobalLexical { cell, is_const: _ } = self;
+        cell.trace(t);
     }
-    if let Some(privs) = &data.privates {
-        for el in privs.values() {
-            match el {
-                crate::value::PrivateElement::Field(v)
-                | crate::value::PrivateElement::Method(v) => trace_value(v, f),
-                crate::value::PrivateElement::Accessor { get, set } => {
-                    if let Some(g) = get {
-                        trace_value(g, f);
-                    }
-                    if let Some(s) = set {
-                        trace_value(s, f);
+}
+
+impl Trace for Microtask {
+    fn trace(&self, t: &mut Tracer) {
+        match self {
+            Microtask::Reaction { reaction, argument } => {
+                reaction.trace(t);
+                argument.trace(t);
+            }
+            // A job closure's captures are `Rooted` (its constructor
+            // requires it), so there is nothing to see here.
+            Microtask::Job(_) => {}
+        }
+    }
+}
+
+impl Trace for ObjectData {
+    fn trace(&self, t: &mut Tracer) {
+        if let Some(p) = &self.proto {
+            t.obj(*p);
+        }
+        for (_k, prop) in self.own_iter() {
+            prop.trace(t);
+        }
+        if let Some(privs) = &self.privates {
+            for el in privs.values() {
+                match el {
+                    PrivateElement::Field(v) | PrivateElement::Method(v) => t.value(v),
+                    PrivateElement::Accessor { get, set } => {
+                        get.trace(t);
+                        set.trace(t);
                     }
                 }
             }
         }
+        self.internal.trace(t);
     }
-    match &data.internal {
-        Internal::Array(v) => {
-            for x in v {
-                trace_value(x, f);
+}
+
+impl Trace for Property {
+    #[inline]
+    fn trace(&self, t: &mut Tracer) {
+        match &self.kind {
+            PropertyKind::Data { value, .. } => t.value(value),
+            PropertyKind::Accessor { get, set } => {
+                get.trace(t);
+                set.trace(t);
             }
         }
-        Internal::Map(m) => {
-            for (k, v) in m {
-                trace_value(&k.0, f);
-                trace_value(v, f);
-            }
-        }
-        Internal::Set(s) => {
-            for (k, _) in s {
-                trace_value(&k.0, f);
-            }
-        }
-        Internal::WeakMap(m) => {
-            if weak_edges {
+    }
+}
+
+impl Trace for Internal {
+    fn trace(&self, t: &mut Tracer) {
+        match self {
+            Internal::Array(v) => v.trace(t),
+            Internal::Map(m) => {
                 for (k, v) in m {
-                    trace_value(&k.0, f);
-                    trace_value(v, f);
+                    t.value(&k.0);
+                    t.value(v);
                 }
             }
-        }
-        Internal::WeakSet(s) => {
-            if weak_edges {
-                for (k, _) in s {
-                    trace_value(&k.0, f);
+            Internal::Set(s) => {
+                for (k, ()) in s {
+                    t.value(&k.0);
                 }
             }
-        }
-        Internal::TypedArray(t) => f(&t.buffer),
-        Internal::DataView(d) => f(&d.buffer),
-        Internal::Proxy(p) => {
-            f(&p.target);
-            f(&p.handler);
-        }
-        Internal::Iterator(it) => {
-            if let Some(t) = &it.target {
-                f(t);
+            // Weak: keys are not traced, values only through their keys
+            // (see `Vm::collect`).
+            Internal::WeakMap(_) | Internal::WeakSet(_) => {}
+            Internal::TypedArray(ta) => {
+                let TypedArrayData {
+                    buffer,
+                    byte_offset: _,
+                    length: _,
+                    kind: _,
+                    length_tracking: _,
+                } = ta;
+                t.obj(*buffer);
             }
-        }
-        Internal::RegExpStringIterator(st) => {
-            trace_value(&st.matcher, f);
-        }
-        Internal::IteratorHelper(h) => {
-            trace_value(&h.iter, f);
-            trace_value(&h.next, f);
-            match &h.kind {
-                HelperKind::Map(v) | HelperKind::Filter(v) => trace_value(v, f),
-                HelperKind::FlatMap { mapper, inner } => {
-                    trace_value(mapper, f);
-                    if let Some((i, n)) = inner {
-                        trace_value(i, f);
-                        trace_value(n, f);
+            Internal::DataView(d) => {
+                let DataViewData {
+                    buffer,
+                    byte_offset: _,
+                    byte_length: _,
+                    length_tracking: _,
+                } = d;
+                t.obj(*buffer);
+            }
+            Internal::Proxy(p) => {
+                let ProxyData {
+                    target,
+                    handler,
+                    revoked: _,
+                    callable: _,
+                } = p;
+                t.obj(*target);
+                t.obj(*handler);
+            }
+            Internal::Iterator(it) => {
+                let IterState {
+                    target,
+                    string: _,
+                    string_units: _,
+                    index: _,
+                    kind: _,
+                    done: _,
+                } = it;
+                target.trace(t);
+            }
+            Internal::RegExpStringIterator(st) => {
+                let RegExpStringIterData {
+                    matcher,
+                    string: _,
+                    global: _,
+                    unicode: _,
+                    done: _,
+                } = &**st;
+                t.value(matcher);
+            }
+            Internal::IteratorHelper(h) => {
+                let IteratorHelperData {
+                    iter,
+                    next,
+                    done: _,
+                    running: _,
+                    counter: _,
+                    kind,
+                } = &**h;
+                t.value(iter);
+                t.value(next);
+                match kind {
+                    HelperKind::Map(v) | HelperKind::Filter(v) => t.value(v),
+                    HelperKind::FlatMap { mapper, inner } => {
+                        t.value(mapper);
+                        inner.trace(t);
                     }
-                }
-                HelperKind::Take(_) | HelperKind::Drop(_) | HelperKind::Wrap => {}
-            }
-        }
-        Internal::ModuleNamespace(ns) => {
-            for cell in ns.exports.values() {
-                trace_cell(cell, seen_cells, f);
-            }
-        }
-        Internal::Function(func) => match func {
-            FunctionInner::Bytecode(bf) => {
-                for cell in &bf.upvalues {
-                    trace_cell(cell, seen_cells, f);
-                }
-                if let Some(h) = &bf.home_object {
-                    f(h);
-                }
-                for o in &bf.captured_with {
-                    f(o);
+                    HelperKind::Take(_) | HelperKind::Drop(_) | HelperKind::Wrap => {}
                 }
             }
-            FunctionInner::Bound(bound) => {
-                f(&bound.target);
-                trace_value(&bound.bound_this, f);
-                for a in &bound.bound_args {
-                    trace_value(a, f);
+            Internal::ModuleNamespace(ns) => {
+                let NamespaceData { exports } = &**ns;
+                exports.trace(t);
+            }
+            Internal::Function(func) => match func {
+                FunctionInner::Bytecode(bf) => bf.trace(t),
+                FunctionInner::Bound(bound) => {
+                    let BoundFunction {
+                        target,
+                        bound_this,
+                        bound_args,
+                    } = bound;
+                    t.obj(*target);
+                    t.value(bound_this);
+                    bound_args.trace(t);
+                }
+                // A native closure's captures are `Rooted`: the
+                // constructors do not accept a closure that captures a
+                // bare handle.
+                FunctionInner::Native(nf) => {
+                    let NativeFunction {
+                        name: _,
+                        length: _,
+                        func: _,
+                        construct: _,
+                    } = nf;
+                }
+            },
+            Internal::Promise(p) => {
+                let PromiseData {
+                    state,
+                    fulfill_reactions,
+                    reject_reactions,
+                    handled: _,
+                    host_id: _,
+                } = &**p;
+                match state {
+                    PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => t.value(v),
+                    PromiseState::Pending => {}
+                }
+                fulfill_reactions.trace(t);
+                reject_reactions.trace(t);
+            }
+            Internal::Generator(g) => {
+                let GeneratorData {
+                    state,
+                    is_async: _,
+                    queue,
+                } = g;
+                match state {
+                    GeneratorState::SuspendedStart(fr) | GeneratorState::SuspendedYield(fr) => {
+                        fr.trace(t);
+                    }
+                    GeneratorState::Executing | GeneratorState::Completed => {}
+                }
+                for req in queue {
+                    let AsyncGenRequest {
+                        kind: _,
+                        value,
+                        result,
+                    } = req;
+                    t.value(value);
+                    t.obj(*result);
                 }
             }
-            // Native closures may capture objects we cannot see; those refs
-            // are deliberately NOT subtracted, so their targets stay rooted.
-            FunctionInner::Native(_) => {}
-        },
-        Internal::Promise(p) => {
-            match &p.state {
-                PromiseState::Fulfilled(v) | PromiseState::Rejected(v) => trace_value(v, f),
-                PromiseState::Pending => {}
-            }
-            for r in p.fulfill_reactions.iter().chain(p.reject_reactions.iter()) {
-                trace_reaction(r, seen_cells, seen_frames, f);
-            }
-        }
-        Internal::Generator(g) => {
-            match &g.state {
-                GeneratorState::SuspendedStart(fr) | GeneratorState::SuspendedYield(fr) => {
-                    trace_frame(fr, seen_cells, f);
-                }
-                GeneratorState::Executing | GeneratorState::Completed => {}
-            }
-            for req in &g.queue {
-                trace_value(&req.value, f);
-                f(&req.result);
-            }
-        }
-        // Mapped-arguments slots ALIAS the frame's parameter binding cells
-        // (see `make_arguments_object`), so they need the same shared-cell
-        // dedup frames get: a cell holds ONE strong ref to its inner object no
-        // matter how many holders share it. Tracing it once per holder would
-        // double-subtract in the accounting pass and could make a live object
-        // look like garbage — a use-after-free-equivalent sweep.
-        Internal::Arguments(map) => {
-            for cell in map.iter().flatten() {
-                trace_cell(cell, seen_cells, f);
-            }
-        }
-        Internal::Ordinary
-        | Internal::Error
-        | Internal::Boolean(_)
-        | Internal::Number(_)
-        | Internal::StringObj(_)
-        | Internal::Symbol(_)
-        | Internal::Date(_)
-        | Internal::ArrayBuffer(_)
-        | Internal::BigIntObj(_)
-        | Internal::Temporal(_) => {}
-    }
-}
-
-fn trace_property(prop: &Property, f: &mut dyn FnMut(&JsObject)) {
-    match &prop.kind {
-        PropertyKind::Data { value, .. } => trace_value(value, f),
-        PropertyKind::Accessor { get, set } => {
-            if let Some(g) = get {
-                trace_value(g, f);
-            }
-            if let Some(s) = set {
-                trace_value(s, f);
-            }
+            Internal::Arguments(map) => map.trace(t),
+            Internal::Ordinary
+            | Internal::Error
+            | Internal::Boolean(_)
+            | Internal::Number(_)
+            | Internal::StringObj(_)
+            | Internal::Symbol(_)
+            | Internal::Date(_)
+            | Internal::ArrayBuffer(_)
+            | Internal::BigIntObj(_)
+            | Internal::Temporal(_) => {}
         }
     }
 }
 
-fn trace_value(v: &Value, f: &mut dyn FnMut(&JsObject)) {
-    if let Value::Object(o) = v {
-        f(o);
+impl Trace for BytecodeFunction {
+    fn trace(&self, t: &mut Tracer) {
+        let BytecodeFunction {
+            // Compiled code holds no object references the collector must
+            // keep alive: an inline cache's holder is re-verified against
+            // the receiver's live prototype before it is used.
+            proto: _,
+            upvalues,
+            home_object,
+            is_class_ctor: _,
+            captured_with,
+            captured_priv_env: _,
+        } = self;
+        upvalues.trace(t);
+        home_object.trace(t);
+        captured_with.trace(t);
     }
 }
 
-/// A binding cell holds ONE strong ref to its inner object regardless of how
-/// many closures/frames share the cell — count it on first visit only.
-fn trace_cell(
-    cell: &Rc<RefCell<Value>>,
-    seen_cells: &mut HashSet<usize>,
-    f: &mut dyn FnMut(&JsObject),
-) {
-    if seen_cells.insert(Rc::as_ptr(cell) as usize) {
-        trace_value(&cell.borrow(), f);
-    }
-}
-
-fn trace_reaction(
-    r: &Reaction,
-    seen_cells: &mut HashSet<usize>,
-    seen_frames: &mut HashSet<usize>,
-    f: &mut dyn FnMut(&JsObject),
-) {
-    match r {
-        Reaction::Then {
-            handler,
-            result_capability,
-            ..
-        } => {
-            if let Some(h) = handler {
-                trace_value(h, f);
+impl Trace for Reaction {
+    fn trace(&self, t: &mut Tracer) {
+        match self {
+            Reaction::Then {
+                handler,
+                result_capability,
+                is_reject: _,
+            } => {
+                handler.trace(t);
+                t.obj(*result_capability);
             }
-            f(result_capability);
-        }
-        Reaction::AsyncResume {
-            frame, own_promise, ..
-        } => {
-            // The frame slot is shared between the fulfill and reject
-            // reactions of the same await — trace its contents once.
-            if seen_frames.insert(Rc::as_ptr(frame) as usize) {
-                if let Some(fr) = frame.borrow().as_ref() {
-                    trace_frame(fr, seen_cells, f);
-                }
+            Reaction::AsyncResume {
+                frame,
+                own_promise,
+                is_reject: _,
+            } => {
+                frame.trace(t);
+                t.obj(*own_promise);
             }
-            f(own_promise);
         }
     }
 }
 
-/// Every strong object reference a suspended frame holds: closure state,
-/// operand stack, locals/args, binding cells, `this`/`new.target`, parked
-/// completions, and the active `with` chain.
-fn trace_frame(fr: &Frame, seen_cells: &mut HashSet<usize>, f: &mut dyn FnMut(&JsObject)) {
-    let bf = &fr.func;
-    for cell in &bf.upvalues {
-        trace_cell(cell, seen_cells, f);
-    }
-    if let Some(h) = &bf.home_object {
-        f(h);
-    }
-    for o in &bf.captured_with {
-        f(o);
-    }
-    for v in fr
-        .stack
-        .iter()
-        .chain(fr.locals.iter())
-        .chain(fr.args.iter())
-    {
-        trace_value(v, f);
-    }
-    for cell in &fr.cells {
-        trace_cell(cell, seen_cells, f);
-    }
-    trace_value(&fr.this, f);
-    trace_value(&fr.new_target, f);
-    trace_value(&fr.completion, f);
-    if let Some(c) = &fr.pending_completion {
-        match c {
-            Completion::Return(v) | Completion::Throw(v) => trace_value(v, f),
+impl Trace for Completion {
+    fn trace(&self, t: &mut Tracer) {
+        match self {
+            Completion::Return(v) | Completion::Throw(v) => t.value(v),
             Completion::Jump { .. } => {}
         }
     }
-    for c in fr.finally_parks.iter().flatten() {
-        match c {
-            Completion::Return(v) | Completion::Throw(v) => trace_value(v, f),
-            Completion::Jump { .. } => {}
+}
+
+impl Trace for Frame {
+    fn trace(&self, t: &mut Tracer) {
+        let Frame {
+            func,
+            ip: _,
+            stack,
+            locals,
+            cells,
+            this,
+            new_target,
+            // Try handlers hold stack depths and a private-name scope, no
+            // values.
+            handlers: _,
+            pending_completion,
+            finally_parks,
+            pending_throw,
+            unwind_pos: _,
+            pending_return,
+            args,
+            func_obj,
+            dispose_scopes,
+            completion,
+            enumerators,
+            with_scope,
+            trace_token: _,
+            skip_delegation_throw: _,
+            eval_vars,
+            priv_env: _,
+        } = self;
+        func.trace(t);
+        stack.trace(t);
+        locals.trace(t);
+        cells.trace(t);
+        t.value(this);
+        t.value(new_target);
+        pending_completion.trace(t);
+        finally_parks.trace(t);
+        pending_throw.trace(t);
+        pending_return.trace(t);
+        args.trace(t);
+        func_obj.trace(t);
+        dispose_scopes.trace(t);
+        t.value(completion);
+        for (_keys, _cursor, target, _guard) in enumerators {
+            target.trace(t);
         }
+        with_scope.trace(t);
+        eval_vars.trace(t);
     }
-    if let Some(v) = &fr.pending_throw {
-        trace_value(v, f);
+}
+
+/// `CHIDORI_GC_STRESS=<n>`: every VM created collects every `n` allocations
+/// and never reuses a reclaimed slot (see [`Vm::set_gc_stress`]). Read once
+/// per thread.
+pub(crate) fn stress_interval_from_env() -> Option<usize> {
+    thread_local! {
+        static STRESS: Option<usize> = std::env::var("CHIDORI_GC_STRESS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .filter(|n| *n > 0);
     }
-    if let Some(v) = &fr.pending_return {
-        trace_value(v, f);
-    }
-    for o in &fr.with_scope {
-        f(o);
-    }
-    if let Some(o) = &fr.eval_vars {
-        f(o);
-    }
-    for (_, _, target, _) in &fr.enumerators {
-        if let Some(o) = target {
-            f(o);
-        }
-    }
+    STRESS.with(|s| *s)
 }

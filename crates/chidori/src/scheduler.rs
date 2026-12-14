@@ -55,6 +55,11 @@ pub fn new_tokio_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .thread_stack_size(JS_THREAD_STACK_BYTES)
+        // Blocking threads run agent VMs, and a VM's object-slot pool belongs
+        // to its thread: keep idle threads instead of letting them exit
+        // (tokio's default is 10 s), so the pool is reused rather than
+        // stranded. The count stays at the peak number of concurrent runs.
+        .thread_keep_alive(std::time::Duration::from_secs(60 * 60 * 24 * 365))
         .build()
 }
 

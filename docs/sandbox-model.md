@@ -89,7 +89,7 @@ remaining distance.
 > faith. The other guides stay at the behavioral level.
 
 The pure engine (`crates/chidori-js`) is a parser (`oxc`) → bytecode compiler →
-stack VM with `Rc<RefCell>` reference counting. Two properties make it a sandbox:
+stack VM with a traced (mark-sweep) object heap. Two properties make it a sandbox:
 
 1. **Memory safety.** There is **zero `unsafe`** in the engine crate (the word
    appears only in doc comments). The
@@ -463,14 +463,18 @@ engine is safe Rust); they are confinement and resource-precision gaps.
    [Resource limits](#resource-limits-dos-protection)) is the backstop for the
    bytes they consume; there is no separate per-container element limit.
 
-5. **Cycles are reclaimed only at run boundaries.** `Rc<RefCell>` cannot
-   reclaim cycles mid-run. `run_module` calls `Vm::dispose()` after every run
-   (`src/runtime/rust_engine.rs`), which breaks the outgoing edges of every
-   object the VM allocated — including cycles disconnected from the realm
-   roots — so a long-lived server thread does not leak run-over-run. A
-   refcount-accounting cycle collector also exists (`Vm::collect_cycles`,
-   `crates/chidori-js/src/gc.rs`) but is not wired into the run loop, so
-   within a run cycles accumulate until teardown. The per-run memory cap is
+5. **Heap memory is recycled, not returned to the OS.** Objects live on a
+   traced heap (`crates/chidori-js/src/gc.rs`): a mark-sweep collector
+   reclaims unreachable objects, cycles included, while a run is in progress
+   (at function entry and loop back-edges, and between microtasks), and
+   `run_module` calls `Vm::dispose()` after every run
+   (`src/runtime/rust_engine.rs`), which returns the whole heap to a
+   per-thread pool. Object slots are reused by later allocations and later
+   runs on the same thread but are never handed back to the allocator, so a
+   thread's footprint stays at the high-water mark of its largest run, and a
+   thread that exits abandons its pool. The collector does not run while a
+   native function is on the stack, so a single native call that allocates
+   without bound is limited only by the per-run memory cap. The cap is
    the backstop for the bytes involved. **The
    [`--isolate`](#os-level-isolation---isolate) path sidesteps this
    entirely**: the child process exits after one run (spawn-per-run, no warm

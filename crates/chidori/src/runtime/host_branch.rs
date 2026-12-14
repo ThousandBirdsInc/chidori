@@ -307,7 +307,9 @@ fn run_branches_live(
         // and the outcomes array are deterministic regardless of completion
         // order.
         let mut wave_runs = Vec::with_capacity(wave.len());
-        std::thread::scope(|scope| -> std::result::Result<(), String> {
+        // Branch VMs run on pooled VM threads (see `chidori_js::threads`), so
+        // a fan-out reuses the object-slot pools of earlier ones.
+        (|| -> std::result::Result<(), String> {
             let mut handles = Vec::with_capacity(wave.len());
             for (index, variant) in wave {
                 let branch = manifest
@@ -325,17 +327,14 @@ fn run_branches_live(
                     .ok_or("chidori.branch requires the runtime host backend")?;
                 let source = variant.source.clone();
                 let input = variant.input.clone();
-                let handle = std::thread::Builder::new()
-                    .name(format!("chidori-branch-{index}"))
-                    .stack_size(BRANCH_THREAD_STACK_BYTES)
-                    .spawn_scoped(scope, move || {
-                        crate::runtime::rust_engine::run_agent_file(
-                            Path::new(&source),
-                            &input,
-                            &branch_backend,
-                        )
-                    })
-                    .map_err(|err| format!("spawning branch thread: {err}"))?;
+                let handle = chidori_js::threads::spawn(BRANCH_THREAD_STACK_BYTES, move || {
+                    crate::runtime::rust_engine::run_agent_file(
+                        Path::new(&source),
+                        &input,
+                        &branch_backend,
+                    )
+                })
+                .map_err(|err| format!("spawning branch thread: {err}"))?;
                 handles.push((*index, *variant, branch_ctx, range, branch_id, handle));
             }
             for (index, variant, branch_ctx, range, branch_id, handle) in handles {
@@ -345,7 +344,7 @@ fn run_branches_live(
                 wave_runs.push((index, variant, branch_ctx, range, branch_id, result));
             }
             Ok(())
-        })?;
+        })()?;
 
         for (index, variant, branch_ctx, range, branch_id, result) in wave_runs {
             let settled = settle_branch(result, &branch_ctx);

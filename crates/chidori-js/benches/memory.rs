@@ -16,7 +16,7 @@
 //!     `FuncProto` for each workload, plus front-end churn.
 //!   * `eval` — end-to-end run on a fresh engine: peak heap over the realm
 //!     baseline, allocation churn, bytes the engine retains after the run,
-//!     and after `collect_cycles()`.
+//!     and after `collect_garbage()`.
 //!   * `steady_state` — leak check: run each workload many times on one
 //!     engine (compile once) and report retained growth per run after
 //!     warmup + cycle collection. For a durable execution engine this should
@@ -221,7 +221,7 @@ fn bench_eval(filter: Option<&str>) {
         drop(value);
         // What the engine still holds once the run's garbage cycles are gone
         // (interned atoms, shapes, caches — the cost of keeping a warm realm).
-        engine.vm.collect_cycles();
+        engine.vm.collect_garbage();
         let after_gc = LIVE.load(Relaxed) as isize - live0;
         println!(
             "  {:<16} {:>10} {:>10} {:>8} {:>10} {:>10}",
@@ -249,7 +249,7 @@ fn bench_steady_state(filter: Option<&str>) {
         // Warm up once so one-time lazy work (interned strings, caches) is
         // attributed to warmup, not counted as steady-state growth.
         drop(run_proto(&mut engine, &proto));
-        engine.vm.collect_cycles();
+        engine.vm.collect_garbage();
 
         // Peak is tracked per run (reset to that run's live level each time),
         // so `worst_peak` is the worst single run — the outer `m.peak` would
@@ -262,7 +262,7 @@ fn bench_steady_state(filter: Option<&str>) {
                 drop(run_proto(&mut engine, &proto));
                 worst = worst.max(PEAK.load(Relaxed).saturating_sub(base));
             }
-            engine.vm.collect_cycles();
+            engine.vm.collect_garbage();
             worst
         });
         println!(

@@ -177,7 +177,7 @@ fn date_this(vm: &mut Vm, this: &Value) -> Result<f64, Value> {
 fn date_obj(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     if let Value::Object(o) = this {
         if matches!(o.borrow().internal, Internal::Date(_)) {
-            return Ok(o.clone());
+            return Ok(*o);
         }
     }
     Err(vm.throw_type("this is not a Date object"))
@@ -189,7 +189,7 @@ fn set_date_value(o: &JsObject, ms: f64) {
 
 fn new_date_object(vm: &Vm, ms: f64) -> JsObject {
     vm.alloc(ObjectData::new(
-        Some(vm.realm.date_proto.clone()),
+        Some(vm.realm.date_proto),
         Internal::Date(ms),
     ))
 }
@@ -732,7 +732,7 @@ fn make_time_from_args(vm: &mut Vm, args: &[Value]) -> Result<f64, Value> {
 // =========================================================================
 
 pub fn install(vm: &mut Vm) {
-    let proto = vm.realm.date_proto.clone();
+    let proto = vm.realm.date_proto;
     // The prototype is an ordinary object (its [[DateValue]] is not used); per
     // spec Date.prototype is not itself a Date with a slot, so brand checks on
     // the prototype itself throw TypeError like a real engine.
@@ -1069,14 +1069,14 @@ pub fn install(vm: &mut Vm) {
         // toJSON coerces `this` to an object and reads its time value via
         // ToPrimitive(number); if the number is non-finite it returns null.
         let o = vm.to_object(&this)?;
-        let prim = vm.to_primitive(&Value::Object(o.clone()), crate::vm::Hint::Number)?;
+        let prim = vm.to_primitive(&Value::Object(o), crate::vm::Hint::Number)?;
         if let Value::Number(n) = prim {
             if !n.is_finite() {
                 return Ok(Value::Null);
             }
         }
         // Call toISOString on the object.
-        let to_iso = vm.get_prop(&Value::Object(o.clone()), &PropertyKey::str("toISOString"))?;
+        let to_iso = vm.get_prop(&Value::Object(o), &PropertyKey::str("toISOString"))?;
         if !vm.is_callable(&to_iso) {
             return Err(vm.throw_type("toISOString is not callable"));
         }

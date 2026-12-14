@@ -1,9 +1,9 @@
 //! Core value and object model for the chidori-js engine.
 //!
-//! GC strategy (initial, per the plan): reference counting via `Rc<RefCell<_>>`.
-//! Cycles leak within a single execution; that is acceptable for run-to-suspend
-//! agent programs and is documented as the deferred GC decision. Determinism is
-//! preserved because there are no program-observable finalizers (`WeakRef`/
+//! Objects live on a traced heap (see [`crate::gc`]): a [`JsObject`] is a
+//! plain copyable handle, and an object is reclaimed by the VM's mark-sweep
+//! collector once nothing reachable refers to it. Determinism is preserved
+//! because there are no program-observable finalizers (`WeakRef`/
 //! `FinalizationRegistry` are denied for durable agents).
 //!
 //! Iteration order is deterministic and address-independent by construction:
@@ -28,6 +28,12 @@ use crate::bytecode::FuncProto;
 /// arm. See [`crate::wtf8`].
 #[derive(Clone)]
 pub struct JsString(Repr);
+
+// A string holds no object handle (its only interior mutability is the
+// rope's flatten cache), so a native closure may capture one freely. See
+// `crate::gc::NoGc` for what the bound is for.
+impl std::panic::UnwindSafe for JsString {}
+impl std::panic::RefUnwindSafe for JsString {}
 
 #[derive(Clone)]
 enum Repr {
@@ -678,39 +684,61 @@ impl fmt::Debug for JsSymbol {
     }
 }
 
-/// A reference-counted, mutable JS object handle. Clone is a cheap `Rc` bump and
-/// shares identity (`==` is pointer identity).
-#[derive(Clone)]
-pub struct JsObject(pub Rc<RefCell<ObjectData>>);
+/// A handle to a JS object on a VM's traced heap. The handle is a plain
+/// reference to the object's heap slot: copying it is free and does no
+/// counting, and `==` is slot identity. A slot is reclaimed by the tracing
+/// collector ([`crate::gc`]) once nothing reachable from the VM's roots
+/// refers to it, so a handle kept anywhere the collector cannot see — a
+/// native closure capture, host state — must be held through
+/// [`crate::gc::Rooted`].
+#[derive(Clone, Copy)]
+pub struct JsObject(pub(crate) &'static crate::gc::GcBox);
 
 impl JsObject {
+    /// Allocate an object that belongs to no VM heap yet. It is never
+    /// collected until a VM adopts it with [`crate::vm::Vm::track_object`];
+    /// engine code allocates through [`crate::vm::Vm::alloc`] instead.
     pub fn new(data: ObjectData) -> Self {
-        JsObject(Rc::new(RefCell::new(data)))
+        crate::gc::alloc_unowned(data)
     }
     pub fn ordinary(proto: Option<JsObject>) -> Self {
         JsObject::new(ObjectData::new(proto, Internal::Ordinary))
     }
+    #[inline]
     pub fn borrow(&self) -> std::cell::Ref<'_, ObjectData> {
-        self.0.borrow()
+        debug_assert!(self.0.is_live(), "use of a collected object");
+        self.0.cell.borrow()
     }
+    #[inline]
     pub fn borrow_mut(&self) -> std::cell::RefMut<'_, ObjectData> {
-        self.0.borrow_mut()
+        debug_assert!(self.0.is_live(), "use of a collected object");
+        self.0.cell.borrow_mut()
     }
-    /// Pointer identity (same heap object). Basis of the inline caches'
+    /// Slot identity (same heap object). Basis of the inline caches'
     /// holder verification.
+    #[inline]
+    /// True once the collector (or `Vm::dispose`) has reclaimed this
+    /// object's slot. A diagnostic probe: the slot may later be reused, after
+    /// which a stale handle reads as live again.
+    pub fn is_collected(&self) -> bool {
+        !self.0.is_live()
+    }
     pub fn ptr_eq(&self, other: &JsObject) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        std::ptr::eq(self.0, other.0)
     }
+    #[inline]
     pub fn ptr_id(&self) -> usize {
-        Rc::as_ptr(&self.0) as *const () as usize
+        std::ptr::from_ref(self.0) as usize
     }
+    #[inline]
     pub fn same(&self, other: &JsObject) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        std::ptr::eq(self.0, other.0)
     }
 }
 impl PartialEq for JsObject {
+    #[inline]
     fn eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.0, &other.0)
+        std::ptr::eq(self.0, other.0)
     }
 }
 impl Eq for JsObject {}
@@ -1090,7 +1118,7 @@ pub fn protos_allow_index_create(proto: Option<JsObject>, idx: u32, count: u32) 
                 }
             }
         }
-        let next = b.proto.clone();
+        let next = b.proto;
         drop(b);
         cur = next;
     }
@@ -1106,7 +1134,7 @@ pub fn protos_allow_index_create(proto: Option<JsObject>, idx: u32, count: u32) 
 /// restructure a property map, so the verdict holds for the whole
 /// activation); the per-key probes stay in the per-write helper above.
 pub fn protos_allow_any_index_create(start: &JsObject) -> bool {
-    let mut cur = start.borrow().proto.clone();
+    let mut cur = start.borrow().proto;
     while let Some(p) = cur {
         let b = p.borrow();
         match &b.internal {
@@ -1116,7 +1144,7 @@ pub fn protos_allow_any_index_create(start: &JsObject) -> bool {
         if b.has_idx_keys() {
             return false;
         }
-        let next = b.proto.clone();
+        let next = b.proto;
         drop(b);
         cur = next;
     }
@@ -1223,7 +1251,7 @@ pub fn dict_epoch() -> u64 {
 }
 
 #[cold]
-fn bump_dict_epoch() {
+pub(crate) fn bump_dict_epoch() {
     DICT_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
 }
 
@@ -1388,6 +1416,20 @@ pub struct ObjectData {
 }
 
 impl ObjectData {
+    /// The contents of a free heap slot: no prototype, no properties, no
+    /// internal state, and nothing that owns an allocation.
+    pub(crate) fn dead() -> Self {
+        ObjectData {
+            proto: None,
+            props: PropStorage::Dict(Default::default()),
+            extensible: false,
+            has_idx_keys: false,
+            ic_watched: false,
+            internal: Internal::Ordinary,
+            privates: None,
+        }
+    }
+
     pub fn new(proto: Option<JsObject>, internal: Internal) -> Self {
         ObjectData {
             proto,

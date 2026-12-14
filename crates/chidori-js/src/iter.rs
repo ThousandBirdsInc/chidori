@@ -124,7 +124,7 @@ impl Vm {
             }
         }
         let canonical_values = match &self.realm.array_values {
-            Some(f) => f.clone(),
+            Some(f) => *f,
             None => return false,
         };
         match self
@@ -138,7 +138,7 @@ impl Vm {
             _ => return false,
         }
         let canonical_next = match self.realm.builtin_iter_next.first() {
-            Some(f) => f.clone(),
+            Some(f) => *f,
             None => return false,
         };
         matches!(
@@ -211,7 +211,7 @@ impl Vm {
         kind: IterKind,
     ) -> Value {
         Value::Object(self.alloc(ObjectData::new(
-            Some(proto.clone()),
+            Some(*proto),
             Internal::Iterator(IterState {
                 target,
                 string,
@@ -255,7 +255,7 @@ impl Vm {
                         if matches!(ti, Internal::Array(_) | Internal::TypedArray(_)) {
                             None
                         } else {
-                            Some((t.clone(), st.index, st.kind))
+                            Some((*t, st.index, st.kind))
                         }
                     })
                 }
@@ -336,7 +336,7 @@ impl Vm {
                         }
                     }
                     IterKind::ArrayKeys | IterKind::ArrayValues | IterKind::ArrayEntries => {
-                        let target = st.target.clone();
+                        let target = st.target;
                         match &target {
                             Some(t) => {
                                 let is_ta = matches!(t.borrow().internal, Internal::TypedArray(_));
@@ -374,7 +374,7 @@ impl Vm {
                                                 })
                                             )
                                         {
-                                            pending_get = Some((t.clone(), idx, kind));
+                                            pending_get = Some((*t, idx, kind));
                                         }
                                         let shadow = shadow_prop.and_then(|p| p.value().cloned());
                                         let v = if idx >= len {
@@ -416,7 +416,7 @@ impl Vm {
                     | IterKind::MapEntries
                     | IterKind::SetValues
                     | IterKind::SetEntries => {
-                        let target = st.target.clone();
+                        let target = st.target;
                         let entry = target.as_ref().and_then(|t| {
                             let tb = t.borrow();
                             match &tb.internal {
@@ -474,7 +474,7 @@ impl Vm {
             if matches!(io.borrow().internal, Internal::Iterator(_))
                 && self.realm.builtin_iter_next.iter().any(|c| nf.ptr_eq(c))
             {
-                let io = io.clone();
+                let io = *io;
                 return Ok(match self.builtin_iterator_step(&io)? {
                     Some(v) => (v, false),
                     None => (Value::Undefined, true),
@@ -527,7 +527,7 @@ impl Vm {
         let mut out = self.forin_pool.pop().unwrap_or_default();
         debug_assert!(out.is_empty());
         let obj = match v {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             Value::Undefined | Value::Null => return Ok((out, None)),
             _ => self.to_object(v)?,
         };
@@ -600,7 +600,7 @@ impl Vm {
                     seen.insert(s);
                 }
             }
-            cur = o.borrow().proto.clone();
+            cur = o.borrow().proto;
         }
         Ok((out, None))
     }
@@ -687,7 +687,7 @@ impl Vm {
                     }
                 }
             }
-            b.proto.clone()
+            b.proto
         };
         // Index-like keys enumerate first, ascending (map keys are unique,
         // so no dedup); the plain names keep insertion order after them.
@@ -726,7 +726,7 @@ impl Vm {
             if b.has_enumerable_str_prop() {
                 return false;
             }
-            let next = b.proto.clone();
+            let next = b.proto;
             drop(b);
             cur = next;
         }
@@ -762,7 +762,7 @@ impl Vm {
     /// `CreateAsyncFromSyncIterator(syncIteratorRecord)`.
     pub fn create_async_from_sync_iterator(&mut self, iterator: Value, next: Value) -> Value {
         let rec = self.new_array(vec![iterator, next]);
-        let proto = self.realm.async_from_sync_iterator_proto.clone();
+        let proto = self.realm.async_from_sync_iterator_proto;
         let o = self.alloc_ordinary(Some(proto));
         let key = self.sync_record_key();
         o.borrow_mut()
@@ -780,7 +780,7 @@ impl Vm {
             PropertyKind::Data {
                 value: Value::Object(a),
                 ..
-            } => a.clone(),
+            } => *a,
             _ => return None,
         };
         let b = rec.borrow();
@@ -840,7 +840,7 @@ impl Vm {
         let on_r = if done || !close_on_rejection {
             Value::Undefined
         } else {
-            let it = sync_iterator;
+            let it = crate::gc::Rooted::new(sync_iterator);
             Value::Object(self.new_native("", 1, move |vm, _t, a| {
                 let e = a.first().cloned().unwrap_or(Value::Undefined);
                 Err(vm
@@ -850,14 +850,14 @@ impl Vm {
             }))
         };
         // Step 13-14: PerformPromiseThen(valueWrapper, …, promiseCapability).
-        self.promise_then_into(&wrapper, Value::Object(on_f), on_r, promise.clone());
+        self.promise_then_into(&wrapper, Value::Object(on_f), on_r, promise);
         Ok(Value::Object(promise))
     }
 }
 
 /// Install `%AsyncFromSyncIteratorPrototype%`'s `next`/`return`/`throw`.
 pub fn install(vm: &mut Vm) {
-    let proto = vm.realm.async_from_sync_iterator_proto.clone();
+    let proto = vm.realm.async_from_sync_iterator_proto;
 
     vm.define_method(&proto, "next", 1, |vm, this, args| {
         let Some((sync_iter, next)) = vm.sync_iterator_record(&this) else {

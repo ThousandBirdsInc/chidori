@@ -269,6 +269,16 @@ pub enum Microtask {
     Job(Box<dyn FnOnce(&mut Vm) -> Result<(), Value>>),
 }
 
+impl Microtask {
+    /// A plain callback job. Like a native function, the closure may not
+    /// capture a bare object handle (see [`crate::gc::Rooted`]).
+    pub fn job(
+        f: impl FnOnce(&mut Vm) -> Result<(), Value> + std::panic::UnwindSafe + 'static,
+    ) -> Microtask {
+        Microtask::Job(Box::new(f))
+    }
+}
+
 /// Outcome of draining the microtask queue.
 #[derive(Debug, Clone, PartialEq)]
 pub enum RunOutcome {
@@ -367,31 +377,61 @@ pub struct Vm {
     /// ever read (replay stays exact); instead every read advances the counter
     /// by 1ms, so code polling `Date.now()` for elapsed time makes progress.
     pub(crate) clock_ms: f64,
-    /// Weak handle to every object this VM has allocated (see [`crate::gc`]).
-    /// Reference counting cannot reclaim cycles (closure↔cell, promise↔
-    /// reaction↔frame, ctor↔prototype); this registry lets `collect_cycles`
-    /// find garbage cycles among live objects and lets `dispose` break EVERY
-    /// allocation's outgoing edges, not just those still reachable from the
-    /// realm roots. Entries are weak, so the registry never extends lifetimes.
-    pub(crate) all_objects:
-        std::cell::RefCell<Vec<std::rc::Weak<RefCell<crate::value::ObjectData>>>>,
-    /// Registry compaction threshold (dead weak entries are pruned when the
-    /// registry length crosses it; doubled after each compaction).
-    pub(crate) gc_compact_at: std::cell::Cell<usize>,
-    /// Objects allocated since the last cycle collection; drives the automatic
-    /// trigger in [`Vm::maybe_collect_cycles`].
+    /// Identity of this VM's heap: every object it owns carries this id,
+    /// and the collector ignores objects that carry another (see
+    /// [`crate::gc`]).
+    pub(crate) heap_id: u32,
+    /// Every object this VM owns, plus its free slots.
+    pub(crate) gc_lists: RefCell<crate::gc::HeapLists>,
+    /// The current mark epoch: an object is marked when its slot carries it.
+    pub(crate) gc_epoch: std::cell::Cell<u32>,
+    /// Objects allocated since the last collection; drives the automatic
+    /// trigger.
     pub(crate) gc_allocs_since_collect: std::cell::Cell<usize>,
-    /// Allocation count at which [`Vm::maybe_collect_cycles`] fires. Re-armed
-    /// after every collection to `max(floor, live)`, so collection work stays
+    /// Allocation count at which a collection becomes due. Re-armed after
+    /// every collection to `max(floor, live)`, so collection work stays
     /// amortized O(1) per allocation even as the live heap grows.
     pub(crate) gc_auto_threshold: std::cell::Cell<usize>,
-    /// Automatic cycle collection at quiescence points (default ON). Without
-    /// it a long-lived VM that keeps creating cycles leaks unbounded unless
-    /// the host remembers to call `collect_cycles` itself.
+    /// Automatic collection (default ON): at interpreter safepoints and
+    /// between microtasks once enough has been allocated.
     pub gc_auto: bool,
+    /// A collection is due: the next safepoint that is allowed to collect
+    /// does.
+    pub(crate) gc_due: std::cell::Cell<bool>,
+    /// Number of Rust activations on the stack that may hold object handles
+    /// the collector cannot see (native functions, and every call into the
+    /// interpreter that is not an audited collectable path). No collection
+    /// runs while it is non-zero.
+    pub(crate) gc_block: u32,
+    /// Depth of collectable entry points (script/module evaluation, the
+    /// microtask drain). Non-zero means VM code, not the embedder, is
+    /// allocating.
+    pub(crate) gc_entry_depth: u32,
+    /// Interpreter frames currently running on the Rust stack.
+    pub(crate) gc_running_frames: usize,
+    /// Running frames that parked themselves across a collectable call so
+    /// the collector can trace them. A collection requires every running
+    /// frame but the one at the safepoint to be here.
+    #[expect(
+        clippy::vec_box,
+        reason = "frames are moved in and out per call; boxing keeps that a pointer move"
+    )]
+    pub(crate) gc_parked: Vec<Box<Frame>>,
+    /// Values pinned across a collectable call by the Rust code making it.
+    pub(crate) gc_temp_roots: Vec<Value>,
+    /// Objects pinned for the embedder (see [`Vm::release_host_roots`]).
+    pub(crate) host_roots: RefCell<Vec<JsObject>>,
+    /// Module records of every graph the embedder has linked: the registry
+    /// itself lives outside the VM, so its records are pinned here.
+    pub(crate) host_module_roots: Vec<Rc<RefCell<crate::module::ModuleRecord>>>,
+    /// Stress-testing interval (see [`Vm::set_gc_stress`]); 0 when off.
+    pub(crate) gc_stress: usize,
+    /// Collections completed / abandoned (diagnostics).
+    pub(crate) gc_collections: std::cell::Cell<u64>,
+    pub(crate) gc_aborted: std::cell::Cell<u64>,
     /// Value cells (`Rc<RefCell<Value>>`) held OUTSIDE the VM — e.g. a host's
     /// `ModuleRecord` cells — that also appear as closure upvalues inside it.
-    /// `collect_cycles` treats their contents as roots; without registration,
+    /// The collector treats their contents as roots; without registration,
     /// an object reachable only through such a shared cell could be collected
     /// while the host can still reach it.
     pub gc_cell_roots: Vec<std::rc::Rc<RefCell<Value>>>,
@@ -575,11 +615,25 @@ impl Vm {
             module_registry: None,
             module_async_order: 0,
             clock_ms: 0.0,
-            all_objects: std::cell::RefCell::new(Vec::new()),
-            gc_compact_at: std::cell::Cell::new(1 << 12),
+            heap_id: Vm::new_heap_id(),
+            gc_lists: RefCell::new(crate::gc::HeapLists::default()),
+            gc_epoch: std::cell::Cell::new(0),
             gc_allocs_since_collect: std::cell::Cell::new(0),
             gc_auto_threshold: std::cell::Cell::new(crate::gc::GC_AUTO_FLOOR),
             gc_auto: true,
+            gc_due: std::cell::Cell::new(false),
+            gc_block: 0,
+            // Realm construction is VM code: nothing it allocates is pinned
+            // for the embedder.
+            gc_entry_depth: 1,
+            gc_running_frames: 0,
+            gc_parked: Vec::new(),
+            gc_temp_roots: Vec::new(),
+            host_roots: RefCell::new(Vec::new()),
+            host_module_roots: Vec::new(),
+            gc_stress: 0,
+            gc_collections: std::cell::Cell::new(0),
+            gc_aborted: std::cell::Cell::new(0),
             gc_cell_roots: Vec::new(),
             global_lexicals: std::collections::HashMap::new(),
             image_baseline: None,
@@ -617,9 +671,13 @@ impl Vm {
         };
         crate::realm::init_realm(&mut vm);
         // The placeholder realm's intrinsic objects were created before the VM
-        // existed; register them so the cycle collector sees the full heap.
+        // existed; adopt them so the collector owns the full heap.
         for o in vm.realm.object_roots() {
             vm.track_object(&o);
+        }
+        vm.gc_entry_depth = 0;
+        if let Some(n) = crate::gc::stress_interval_from_env() {
+            vm.set_gc_stress(n);
         }
         vm
     }
@@ -632,7 +690,7 @@ impl Vm {
         let proto = crate::compiler::compile_script(src)
             .map_err(|e| self.throw_syntax(e.trim_start_matches("SyntaxError: ")))?;
         let func = self.make_closure(std::rc::Rc::new(proto), Vec::new());
-        self.call(Value::Object(func), Value::Undefined, &[])
+        self.call_entry(Value::Object(func), Value::Undefined, &[])
     }
 
     // -----------------------------------------------------------------
@@ -661,7 +719,7 @@ impl Vm {
         // The cost is giving up lazy realm construction for VMs that image.
         // That is a one-time build cost per VM, traded against making resume
         // O(live state); the lazy path is unchanged for everyone else.
-        let global = self.realm.global.clone();
+        let global = self.realm.global;
         crate::builtins::materialize_all_lazy(self, &global);
         let baseline = crate::image::build_baseline(self);
         self.image_baseline = Some(Box::new(baseline));
@@ -730,7 +788,7 @@ impl Vm {
     // ---------------------------------------------------------------------
 
     pub fn new_object(&self) -> JsObject {
-        self.alloc_ordinary(Some(self.realm.object_proto.clone()))
+        self.alloc_ordinary(Some(self.realm.object_proto))
     }
 
     /// Instantiate an object-literal TEMPLATE (see [`crate::bytecode::Op::NewObjectTpl`]):
@@ -765,7 +823,7 @@ impl Vm {
         slots.extend(values.map(Property::data));
         debug_assert_eq!(slots.len(), tpl.map.len(), "template arity");
         self.alloc(ObjectData::new_shaped_with(
-            Some(self.realm.object_proto.clone()),
+            Some(self.realm.object_proto),
             shape,
             slots,
             tpl.has_idx_keys,
@@ -778,7 +836,7 @@ impl Vm {
 
     pub fn new_array(&self, elements: Vec<Value>) -> JsObject {
         self.alloc(ObjectData::new(
-            Some(self.realm.array_proto.clone()),
+            Some(self.realm.array_proto),
             Internal::Array(elements),
         ))
     }
@@ -798,7 +856,7 @@ impl Vm {
     pub fn new_string_object(&self, s: JsString) -> JsObject {
         let len = s.len_utf16();
         let o = self.alloc(ObjectData::new(
-            Some(self.realm.string_proto.clone()),
+            Some(self.realm.string_proto),
             Internal::StringObj(s),
         ));
         o.borrow_mut().own_insert(
@@ -820,7 +878,9 @@ impl Vm {
         &self,
         name: &str,
         length: u32,
-        func: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value> + 'static,
+        func: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>
+            + std::panic::UnwindSafe
+            + 'static,
     ) -> JsObject {
         let nf = NativeFunction {
             name: Rc::from(name),
@@ -829,7 +889,7 @@ impl Vm {
             construct: None,
         };
         let obj = self.alloc(ObjectData::new(
-            Some(self.realm.function_proto.clone()),
+            Some(self.realm.function_proto),
             Internal::Function(FunctionInner::Native(nf)),
         ));
         {
@@ -865,8 +925,12 @@ impl Vm {
         &self,
         name: &str,
         length: u32,
-        call: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value> + 'static,
-        construct: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value> + 'static,
+        call: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>
+            + std::panic::UnwindSafe
+            + 'static,
+        construct: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>
+            + std::panic::UnwindSafe
+            + 'static,
     ) -> JsObject {
         let nf = NativeFunction {
             name: Rc::from(name),
@@ -875,7 +939,7 @@ impl Vm {
             construct: Some(Rc::new(construct)),
         };
         let obj = self.alloc(ObjectData::new(
-            Some(self.realm.function_proto.clone()),
+            Some(self.realm.function_proto),
             Internal::Function(FunctionInner::Native(nf)),
         ));
         {
@@ -913,7 +977,7 @@ impl Vm {
             PropertyKey::str("prototype"),
             Property {
                 kind: PropertyKind::Data {
-                    value: Value::Object(proto.clone()),
+                    value: Value::Object(*proto),
                     writable: false,
                 },
                 enumerable: false,
@@ -922,9 +986,9 @@ impl Vm {
         );
         proto.borrow_mut().own_insert(
             PropertyKey::str("constructor"),
-            Property::builtin(Value::Object(ctor.clone())),
+            Property::builtin(Value::Object(*ctor)),
         );
-        self.define_value(&self.realm.global, name, Value::Object(ctor.clone()));
+        self.define_value(&self.realm.global, name, Value::Object(*ctor));
     }
 
     /// Define a non-enumerable method on `target`.
@@ -933,7 +997,9 @@ impl Vm {
         target: &JsObject,
         name: &str,
         length: u32,
-        func: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value> + 'static,
+        func: impl Fn(&mut Vm, Value, &[Value]) -> Result<Value, Value>
+            + std::panic::UnwindSafe
+            + 'static,
     ) {
         let f = self.new_native(name, length, func);
         target
@@ -973,7 +1039,7 @@ impl Vm {
             ErrorKind::Syntax => &self.realm.syntax_error_proto,
             ErrorKind::Uri => &self.realm.uri_error_proto,
         };
-        let obj = self.alloc(ObjectData::new(Some(proto.clone()), Internal::Error));
+        let obj = self.alloc(ObjectData::new(Some(*proto), Internal::Error));
         obj.borrow_mut().own_insert(
             PropertyKey::str("message"),
             Property::builtin(Value::str(message)),
@@ -1120,12 +1186,12 @@ impl Vm {
     /// / toString).
     pub fn to_primitive(&mut self, v: &Value, hint: Hint) -> Result<Value, Value> {
         let obj = match v {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Ok(v.clone()),
         };
         // Symbol.toPrimitive
         let to_prim_sym = self.realm.symbol_to_primitive.clone();
-        let exotic = self.get_prop(&Value::Object(obj.clone()), &PropertyKey::Sym(to_prim_sym))?;
+        let exotic = self.get_prop(&Value::Object(obj), &PropertyKey::Sym(to_prim_sym))?;
         if !exotic.is_nullish() {
             let hint_str = match hint {
                 Hint::Number => "number",
@@ -1143,9 +1209,9 @@ impl Vm {
             _ => [crate::names::key_value_of(), crate::names::key_to_string()],
         };
         for name in &order {
-            let method = self.get_prop(&Value::Object(obj.clone()), name)?;
+            let method = self.get_prop(&Value::Object(obj), name)?;
             if self.is_callable(&method) {
-                let res = self.call(method, Value::Object(obj.clone()), &[])?;
+                let res = self.call(method, Value::Object(obj), &[])?;
                 if !matches!(res, Value::Object(_)) {
                     return Ok(res);
                 }
@@ -1240,22 +1306,22 @@ impl Vm {
     /// ToObject — wraps primitives.
     pub fn to_object(&mut self, v: &Value) -> Result<JsObject, Value> {
         match v {
-            Value::Object(o) => Ok(o.clone()),
+            Value::Object(o) => Ok(*o),
             Value::String(s) => Ok(self.new_string_object(s.clone())),
             Value::Number(n) => Ok(self.alloc(ObjectData::new(
-                Some(self.realm.number_proto.clone()),
+                Some(self.realm.number_proto),
                 Internal::Number(*n),
             ))),
             Value::Bool(b) => Ok(self.alloc(ObjectData::new(
-                Some(self.realm.boolean_proto.clone()),
+                Some(self.realm.boolean_proto),
                 Internal::Boolean(*b),
             ))),
             Value::Symbol(s) => Ok(self.alloc(ObjectData::new(
-                Some(self.realm.symbol_proto.clone()),
+                Some(self.realm.symbol_proto),
                 Internal::Symbol(s.clone()),
             ))),
             Value::BigInt(n) => Ok(self.alloc(ObjectData::new(
-                Some(self.realm.bigint_proto.clone()),
+                Some(self.realm.bigint_proto),
                 Internal::BigIntObj(n.clone()),
             ))),
             Value::Undefined | Value::Uninitialized | Value::Hole | Value::Null => {
@@ -1336,10 +1402,10 @@ impl Vm {
                         !(k.is_async() || k.is_generator() || k.is_arrow() || k.is_method()),
                     )
                 }
-                Some(FunctionInner::Bound(bound)) => Verdict::Bound(bound.target.clone()),
+                Some(FunctionInner::Bound(bound)) => Verdict::Bound(bound.target),
                 None => match &b.internal {
                     // A Proxy is a constructor iff its target is.
-                    Internal::Proxy(p) if !p.revoked => Verdict::Bound(p.target.clone()),
+                    Internal::Proxy(p) if !p.revoked => Verdict::Bound(p.target),
                     _ => return false,
                 },
             }
@@ -1387,23 +1453,23 @@ impl Vm {
                     return Ok(v);
                 }
                 // fall through to String.prototype
-                let proto = self.realm.string_proto.clone();
+                let proto = self.realm.string_proto;
                 self.get_from_object(&proto, key, base.clone())
             }
             Value::Number(_) => {
-                let proto = self.realm.number_proto.clone();
+                let proto = self.realm.number_proto;
                 self.get_from_object(&proto, key, base.clone())
             }
             Value::Bool(_) => {
-                let proto = self.realm.boolean_proto.clone();
+                let proto = self.realm.boolean_proto;
                 self.get_from_object(&proto, key, base.clone())
             }
             Value::Symbol(_) => {
-                let proto = self.realm.symbol_proto.clone();
+                let proto = self.realm.symbol_proto;
                 self.get_from_object(&proto, key, base.clone())
             }
             Value::BigInt(_) => {
-                let proto = self.realm.bigint_proto.clone();
+                let proto = self.realm.bigint_proto;
                 self.get_from_object(&proto, key, base.clone())
             }
             Value::Object(o) => self.get_from_object(o, key, base.clone()),
@@ -1472,10 +1538,10 @@ impl Vm {
                         None => Step::Value(Value::Undefined),
                     },
                 },
-                None => Step::Climb(b.proto.clone()),
+                None => Step::Climb(b.proto),
             }
         };
-        let mut cur = start.clone();
+        let mut cur = *start;
         loop {
             let step = {
                 let b = cur.borrow();
@@ -1597,7 +1663,7 @@ impl Vm {
         strict: bool,
     ) -> Result<bool, Value> {
         let obj = match base {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             Value::Undefined | Value::Null => {
                 return Err(self.throw_type(&format!(
                     "Cannot set properties of {} (setting '{}')",
@@ -1662,7 +1728,7 @@ impl Vm {
             }
         }
         // Walk proto chain to find a setter / writable check.
-        let mut cur = obj.clone();
+        let mut cur = obj;
         loop {
             // Proxy exotic [[Set]]: dispatch the trap (base or inherited proxy).
             // A strict assignment throws when [[Set]] reports failure (PutValue).
@@ -1770,7 +1836,7 @@ impl Vm {
                         if dense_own {
                             break;
                         }
-                        let proto = b.proto.clone();
+                        let proto = b.proto;
                         drop(b);
                         match proto {
                             Some(p) => {
@@ -1990,7 +2056,7 @@ impl Vm {
     /// [[Delete]].
     pub fn delete_prop(&mut self, base: &Value, key: &PropertyKey) -> Result<bool, Value> {
         let obj = match base {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Ok(true),
         };
         // TypedArray integer-indexed exotic [[Delete]]: a valid index cannot be
@@ -2075,7 +2141,7 @@ impl Vm {
 
     pub fn has_prop(&mut self, base: &Value, key: &PropertyKey) -> Result<bool, Value> {
         let obj = match base {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Err(self.throw_type("Cannot use 'in' operator on non-object")),
         };
         // TypedArray integer-indexed exotic [[HasProperty]]: a canonical numeric
@@ -2128,7 +2194,7 @@ impl Vm {
                         }
                     }
                 }
-                (has, b.proto.clone())
+                (has, b.proto)
             };
             if has {
                 return Ok(true);
@@ -2384,14 +2450,12 @@ pub enum Hint {
 }
 
 impl Vm {
-    /// Break the `Rc` reference cycles in the realm + runtime state so the whole
-    /// object graph is reclaimed when this `Vm` is dropped. The GC is
-    /// reference-counting and cannot free cycles (ctor↔prototype, global→builtins,
-    /// closures→captured objects); without this every short-lived `Vm` (e.g. one
-    /// per Test262 case) leaks its entire realm (~0.4 MB), OOMing long runs.
-    /// The `Vm` must not be used after `dispose`.
+    /// Release everything this VM holds: host callbacks, queued work, and
+    /// every object on its heap (the slots go back to the thread's pool for
+    /// the next VM). Dropping the VM does the same; `dispose` exists for
+    /// embedders that want the memory back before the `Vm` value itself
+    /// goes away. The `Vm` must not be used after `dispose`.
     pub fn dispose(&mut self) {
-        use std::collections::HashSet;
         self.microtasks.clear();
         self.pending_host.clear();
         self.unhandled_rejections.clear();
@@ -2400,171 +2464,17 @@ impl Vm {
         // the host-owned state so a disposed VM holds nothing of the embedder.
         self.effect_suspend = None;
         self.suspended_effects.clear();
-        // The dynamic-import hook closes over host module state (registries whose
-        // records hold realm values); drop it so those cells don't keep cycles.
         self.dynamic_import = None;
         self.module_registry = None;
         self.gc_cell_roots.clear();
         self.global_lexicals.clear();
         self.template_cache.clear();
         self.module_capture = None;
-
-        // Primary teardown: break the outgoing edges of EVERY object this VM
-        // ever allocated (see `Vm::alloc` / `crate::gc`). Unlike the
-        // realm-root walk below, this also reaches cycles that are no longer
-        // connected to the realm (orphaned closure/promise/generator loops),
-        // which used to leak per-VM and forced long conformance runs to be
-        // chunked across processes.
-        let tracked: Vec<JsObject> = {
-            let mut reg = self.all_objects.borrow_mut();
-            let live = reg
-                .iter()
-                .filter_map(|w| w.upgrade().map(JsObject))
-                .collect();
-            reg.clear();
-            live
-        };
-        for o in &tracked {
-            crate::gc::clear_object_edges(o);
-        }
-        drop(tracked);
-
-        // Belt and braces: also walk from the realm roots so any object that
-        // was created without registration still gets its edges broken.
-        let mut seen: HashSet<usize> = HashSet::new();
-        let mut stack: Vec<JsObject> = self.realm.object_roots();
-        while let Some(o) = stack.pop() {
-            if !seen.insert(o.ptr_id()) {
-                continue;
-            }
-            let mut b = o.borrow_mut();
-            if let Some(p) = b.proto.take() {
-                stack.push(p);
-            }
-            for prop in b.take_props_values() {
-                match prop.kind {
-                    PropertyKind::Data { value, .. } => push_dispose_obj(value, &mut stack),
-                    PropertyKind::Accessor { get, set } => {
-                        if let Some(g) = get {
-                            push_dispose_obj(g, &mut stack);
-                        }
-                        if let Some(s) = set {
-                            push_dispose_obj(s, &mut stack);
-                        }
-                    }
-                }
-            }
-            break_internal_cycles(&mut b.internal, &mut stack);
-        }
-    }
-}
-
-fn push_dispose_obj(v: Value, stack: &mut Vec<JsObject>) {
-    if let Value::Object(o) = v {
-        stack.push(o);
-    }
-}
-
-/// Drop (and collect for traversal) the object references held in exotic internal
-/// slots, so cycles through arrays/maps/closures/typed-arrays/proxies break.
-fn break_internal_cycles(internal: &mut Internal, stack: &mut Vec<JsObject>) {
-    match internal {
-        Internal::Array(v) => {
-            for x in std::mem::take(v) {
-                push_dispose_obj(x, stack);
-            }
-        }
-        Internal::Map(m) | Internal::WeakMap(m) => {
-            for (k, val) in std::mem::take(m) {
-                push_dispose_obj(k.0, stack);
-                push_dispose_obj(val, stack);
-            }
-        }
-        Internal::Set(s) | Internal::WeakSet(s) => {
-            for (k, _) in std::mem::take(s) {
-                push_dispose_obj(k.0, stack);
-            }
-        }
-        Internal::TypedArray(t) => stack.push(t.buffer.clone()),
-        Internal::DataView(d) => stack.push(d.buffer.clone()),
-        Internal::Proxy(p) => {
-            stack.push(p.target.clone());
-            stack.push(p.handler.clone());
-        }
-        Internal::Iterator(it) => {
-            if let Some(t) = it.target.take() {
-                stack.push(t);
-            }
-        }
-        Internal::IteratorHelper(h) => {
-            let h = std::mem::replace(
-                h.as_mut(),
-                IteratorHelperData {
-                    iter: Value::Undefined,
-                    next: Value::Undefined,
-                    done: true,
-                    running: false,
-                    counter: 0.0,
-                    kind: HelperKind::Wrap,
-                },
-            );
-            push_dispose_obj(h.iter, stack);
-            push_dispose_obj(h.next, stack);
-            match h.kind {
-                HelperKind::Map(v) | HelperKind::Filter(v) => push_dispose_obj(v, stack),
-                HelperKind::FlatMap { mapper, inner } => {
-                    push_dispose_obj(mapper, stack);
-                    if let Some((i, n)) = inner {
-                        push_dispose_obj(i, stack);
-                        push_dispose_obj(n, stack);
-                    }
-                }
-                HelperKind::Take(_) | HelperKind::Drop(_) | HelperKind::Wrap => {}
-            }
-        }
-        Internal::Function(f) => match f {
-            FunctionInner::Bytecode(bf) => {
-                // Detach this object's closure environment by swapping in an
-                // empty shell — the same edge-breaking the previous in-place
-                // `take`s did, but valid now that the `BytecodeFunction` is
-                // shared by `Rc` (a suspended generator/async frame may hold a
-                // second handle; that frame's copy is torn down by its own
-                // dispose arm).
-                let taken = std::mem::replace(
-                    bf,
-                    Rc::new(BytecodeFunction {
-                        proto: bf.proto.clone(),
-                        upvalues: Vec::new(),
-                        home_object: None,
-                        is_class_ctor: bf.is_class_ctor,
-                        captured_with: Vec::new(),
-                        captured_priv_env: None,
-                    }),
-                );
-                if let Some(h) = &taken.home_object {
-                    stack.push(h.clone());
-                }
-                for cell in &taken.upvalues {
-                    let v = cell.borrow().clone();
-                    push_dispose_obj(v, stack);
-                }
-                for o in &taken.captured_with {
-                    stack.push(o.clone());
-                }
-            }
-            FunctionInner::Bound(b) => {
-                stack.push(b.target.clone());
-                push_dispose_obj(
-                    std::mem::replace(&mut b.bound_this, Value::Undefined),
-                    stack,
-                );
-                for a in std::mem::take(&mut b.bound_args) {
-                    push_dispose_obj(a, stack);
-                }
-            }
-            FunctionInner::Native(_) => {}
-        },
-        _ => {}
+        self.gc_parked.clear();
+        self.gc_temp_roots.clear();
+        self.host_roots.borrow_mut().clear();
+        self.host_module_roots.clear();
+        self.release_heap();
     }
 }
 

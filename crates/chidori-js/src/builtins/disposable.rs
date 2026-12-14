@@ -6,10 +6,10 @@
 //! of `getOwnPropertyNames` so a fresh stack has no own string keys.
 
 use super::arg;
+use crate::gc::Rooted;
 use crate::value::*;
 use crate::vm::Vm;
 use std::cell::RefCell;
-use std::rc::Rc;
 
 pub fn install(vm: &mut Vm) {
     install_one(vm, false);
@@ -34,7 +34,7 @@ fn stack_state(vm: &mut Vm, this: &Value, is_async: bool) -> Result<JsObject, Va
             PropertyKind::Data {
                 value: Value::Object(arr),
                 ..
-            } if arr.borrow().is_array() => Some(arr.clone()),
+            } if arr.borrow().is_array() => Some(*arr),
             _ => None,
         });
         if let Some(arr) = found {
@@ -60,7 +60,7 @@ fn push_disposer(arr: &JsObject, f: Value) {
 /// Build a fresh stack object carrying an empty (not-disposed) state array.
 fn new_stack(vm: &mut Vm, proto: &JsObject, is_async: bool) -> JsObject {
     let arr = vm.new_array(vec![Value::Bool(false)]);
-    let o = vm.alloc_ordinary(Some(proto.clone()));
+    let o = vm.alloc_ordinary(Some(*proto));
     let key = state_key(vm, is_async);
     o.borrow_mut()
         .own_insert(key, Property::builtin(Value::Object(arr)));
@@ -73,8 +73,8 @@ fn install_one(vm: &mut Vm, is_async: bool) {
     } else {
         "DisposableStack"
     };
-    let proto = vm.alloc_ordinary(Some(vm.realm.object_proto.clone()));
-    let proto_for_ctor = proto.clone();
+    let proto = vm.alloc_ordinary(Some(vm.realm.object_proto));
+    let proto_for_ctor = Rooted::new(proto);
     let ctor = vm.new_native_ctor(
         name,
         0,
@@ -89,7 +89,7 @@ fn install_one(vm: &mut Vm, is_async: bool) {
         Ok(Value::Bool(is_disposed(&arr)))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(proto),
         PropertyKey::str("disposed"),
         Some(Value::Object(getter)),
         None,
@@ -130,7 +130,8 @@ fn install_one(vm: &mut Vm, is_async: bool) {
             if !vm.is_callable(&method) {
                 return Err(vm.throw_type("value is not disposable (no @@dispose method)"));
             }
-            let v = value.clone();
+            let v = Rooted::new(value.clone());
+            let method = Rooted::new(method);
             let disposer = vm.new_native("", 0, move |vm, _t, _a| {
                 let r = vm.call(method.clone(), v.clone(), &[])?;
                 Ok(if sync_fallback { Value::Undefined } else { r })
@@ -151,12 +152,13 @@ fn install_one(vm: &mut Vm, is_async: bool) {
         if !vm.is_callable(&on_dispose) {
             return Err(vm.throw_type("onDispose is not a function"));
         }
-        let v = value.clone();
+        let v = Rooted::new(value.clone());
+        let on_dispose = Rooted::new(on_dispose);
         let disposer = vm.new_native("", 0, move |vm, _t, _a| {
             vm.call(
                 on_dispose.clone(),
                 Value::Undefined,
-                std::slice::from_ref(&v),
+                std::slice::from_ref(&*v),
             )
         });
         push_disposer(&arr, Value::Object(disposer));
@@ -173,6 +175,7 @@ fn install_one(vm: &mut Vm, is_async: bool) {
         if !vm.is_callable(&on_dispose) {
             return Err(vm.throw_type("onDispose is not a function"));
         }
+        let on_dispose = Rooted::new(on_dispose);
         let disposer = vm.new_native("", 0, move |vm, _t, _a| {
             vm.call(on_dispose.clone(), Value::Undefined, &[])
         });
@@ -182,7 +185,7 @@ fn install_one(vm: &mut Vm, is_async: bool) {
 
     // move(): transfer this stack's resources to a new stack; dispose this one.
     {
-        let proto_m = proto.clone();
+        let proto_m = Rooted::new(proto);
         vm.define_method(&proto, "move", 0, move |vm, this, _args| {
             let arr = stack_state(vm, &this, is_async)?;
             if is_disposed(&arr) {
@@ -198,7 +201,7 @@ fn install_one(vm: &mut Vm, is_async: bool) {
             } else {
                 Vec::new()
             };
-            let new_arr = stack_state(vm, &Value::Object(new_obj.clone()), is_async)?;
+            let new_arr = stack_state(vm, &Value::Object(new_obj), is_async)?;
             if let Internal::Array(a) = &mut new_arr.borrow_mut().internal {
                 a.extend(moved); // new_arr == [false, ...moved]
             }
@@ -247,7 +250,7 @@ fn run_disposers(vm: &mut Vm, disposers: Vec<Value>) -> Result<(), Value> {
 
 /// `new SuppressedError(error, suppressed, "<msg>")` via the global constructor.
 fn make_suppressed(vm: &mut Vm, error: Value, suppressed: Value) -> Value {
-    let g = Value::Object(vm.realm.global.clone());
+    let g = Value::Object(vm.realm.global);
     let ctor = match vm.get_prop(&g, &PropertyKey::str("SuppressedError")) {
         Ok(c) => c,
         Err(e) => return e,
@@ -279,7 +282,7 @@ fn install_sync_dispose(vm: &mut Vm, proto: &JsObject, dispose_sym: &JsSymbol) {
     });
     proto.borrow_mut().own_insert(
         PropertyKey::str("dispose"),
-        Property::builtin(Value::Object(dispose.clone())),
+        Property::builtin(Value::Object(dispose)),
     );
     // `[Symbol.dispose]` is the same function object as `dispose`.
     proto.borrow_mut().own_insert(
@@ -318,15 +321,15 @@ fn install_async_dispose(vm: &mut Vm, proto: &JsObject, dispose_sym: &JsSymbol) 
         };
         let result = vm.new_promise();
         // `queue` pops from the END = reverse registration order.
-        let queue: Rc<RefCell<Vec<Value>>> = Rc::new(RefCell::new(disposers));
-        let completion: Rc<RefCell<Option<Value>>> = Rc::new(RefCell::new(None));
+        let queue = Rooted::new(RefCell::new(disposers));
+        let completion: Rooted<RefCell<Option<Value>>> = Rooted::new(RefCell::new(None));
         // The driver calls one disposer, awaits its result, then re-invokes
         // itself (via the shared cell) until the queue is drained.
-        let driver_cell: Rc<RefCell<Value>> = Rc::new(RefCell::new(Value::Undefined));
-        let dc = driver_cell.clone();
-        let q = queue.clone();
-        let comp = completion.clone();
-        let res_p = result.clone();
+        let driver_cell = Rooted::new(RefCell::new(Value::Undefined));
+        let dc = driver_cell.share();
+        let q = queue.share();
+        let comp = completion.share();
+        let res_p = Rooted::new(result);
         let driver = vm.new_native("", 0, move |vm, _t, _a| {
             let next = q.borrow_mut().pop();
             match next {
@@ -358,14 +361,14 @@ fn install_async_dispose(vm: &mut Vm, proto: &JsObject, dispose_sym: &JsSymbol) 
                         }
                     };
                     let target = vm.promise_resolve(step);
-                    let drive2 = dc.borrow().clone();
+                    let drive2 = Rooted::new(dc.borrow().clone());
                     let on_f = {
-                        let drive2 = drive2.clone();
+                        let drive2 = drive2.share();
                         vm.new_native("", 1, move |vm, _t, _a| {
                             vm.call(drive2.clone(), Value::Undefined, &[])
                         })
                     };
-                    let comp2 = comp.clone();
+                    let comp2 = comp.share();
                     let on_r = vm.new_native("", 1, move |vm, _t, a| {
                         let e = a.first().cloned().unwrap_or(Value::Undefined);
                         let mut slot = comp2.borrow_mut();
@@ -387,7 +390,7 @@ fn install_async_dispose(vm: &mut Vm, proto: &JsObject, dispose_sym: &JsSymbol) 
             }
             Ok(Value::Undefined)
         });
-        *driver_cell.borrow_mut() = Value::Object(driver.clone());
+        *driver_cell.borrow_mut() = Value::Object(driver);
         if let Err(e) = vm.call(Value::Object(driver), Value::Undefined, &[]) {
             return Ok(rejected(vm, e));
         }
@@ -395,7 +398,7 @@ fn install_async_dispose(vm: &mut Vm, proto: &JsObject, dispose_sym: &JsSymbol) 
     });
     proto.borrow_mut().own_insert(
         PropertyKey::str("disposeAsync"),
-        Property::builtin(Value::Object(dispose.clone())),
+        Property::builtin(Value::Object(dispose)),
     );
     proto.borrow_mut().own_insert(
         PropertyKey::Sym(dispose_sym.clone()),

@@ -78,6 +78,11 @@ enum Ctl {
     Next,
     Jump(usize),
     Return(Value),
+    /// A direct JS→JS call whose callee frame is ready to run. The frame
+    /// loop — the only place that owns the caller's frame box — parks the
+    /// caller where the collector can trace it, runs the callee, and pushes
+    /// the result.
+    Call(Box<Frame>),
     Await(Value),
     Yield(Value),
     YieldStar(Value),
@@ -171,8 +176,19 @@ impl Vm {
     /// Call `func` with `this` and `args`. Never suspends the caller: async
     /// callees return a promise, generator callees return a generator object.
     pub fn call(&mut self, func: Value, this: Value, args: &[Value]) -> Result<Value, Value> {
+        if self.at_host_level() {
+            // The embedder is calling: whatever comes back is a handle the
+            // collector cannot otherwise see.
+            self.gc_block += 1;
+            let r = self.call(func, this, args);
+            self.gc_block -= 1;
+            match &r {
+                Ok(v) | Err(v) => self.pin_for_host(v),
+            }
+            return r;
+        }
         if let Value::Object(o) = &func {
-            let o = o.clone();
+            let o = *o;
             let (callable, is_proxy) = {
                 let b = o.borrow();
                 (b.is_callable(), matches!(b.internal, Internal::Proxy(_)))
@@ -223,7 +239,7 @@ impl Vm {
                     Internal::Function(FunctionInner::Native(nf)) => Disp::Native(nf.func.clone()),
                     Internal::Function(FunctionInner::Bytecode(bf)) => Disp::Bytecode(bf.clone()),
                     Internal::Function(FunctionInner::Bound(bound)) => Disp::Bound(
-                        bound.target.clone(),
+                        bound.target,
                         bound.bound_this.clone(),
                         bound.bound_args.clone(),
                     ),
@@ -234,7 +250,7 @@ impl Vm {
             match disp {
                 Disp::NotCallable => {}
                 Disp::Proxy => {
-                    let o = o.clone();
+                    let o = *o;
                     let r = self.proxy_call(&o, this, &args);
                     self.recycle_value_vec(args);
                     return r;
@@ -245,9 +261,13 @@ impl Vm {
                         self.call_depth -= 1;
                         return Err(self.throw_range("Maximum call stack size exceeded"));
                     }
+                    // The generic call path: its caller (a native function,
+                    // an interpreter helper, the embedder) may hold handles
+                    // in Rust locals, so nothing it calls may collect.
+                    self.gc_block += 1;
                     let r = match disp {
                         Disp::Bytecode(bf) => {
-                            let o = o.clone();
+                            let o = *o;
                             self.call_bytecode_vec(&o, bf, this, args, Value::Undefined)
                         }
                         Disp::Native(f) => {
@@ -264,6 +284,7 @@ impl Vm {
                         }
                         Disp::Proxy | Disp::NotCallable => unreachable!(),
                     };
+                    self.gc_block -= 1;
                     self.call_depth -= 1;
                     return r;
                 }
@@ -285,7 +306,9 @@ impl Vm {
             self.call_depth -= 1;
             return Err(self.throw_range("Maximum call stack size exceeded"));
         }
+        self.gc_block += 1;
         let result = self.call_object_inner_vec(obj, this, args, new_target);
+        self.gc_block -= 1;
         self.call_depth -= 1;
         result
     }
@@ -308,7 +331,7 @@ impl Vm {
                 Some(FunctionInner::Native(nf)) => Disp::Native(nf.func.clone()),
                 Some(FunctionInner::Bytecode(bf)) => Disp::Bytecode(bf.clone()),
                 Some(FunctionInner::Bound(bound)) => Disp::Bound(
-                    bound.target.clone(),
+                    bound.target,
                     bound.bound_this.clone(),
                     bound.bound_args.clone(),
                 ),
@@ -366,7 +389,7 @@ impl Vm {
         // `callee` — so the per-call `Rc` round-trip is skipped for the
         // overwhelming majority of functions that never materialize it.
         if uses_arguments {
-            frame.func_obj = Some(func_obj.clone());
+            frame.func_obj = Some(*func_obj);
         }
         let token = self.trace_enter(&frame.func.proto);
         frame.trace_token = token;
@@ -404,7 +427,7 @@ impl Vm {
         at: usize,
         bf: Rc<BytecodeFunction>,
         has_this: bool,
-    ) -> Result<Value, Value> {
+    ) -> Result<Ctl, Value> {
         self.call_depth += 1;
         if self.call_depth > self.max_call_depth {
             self.call_depth -= 1;
@@ -420,7 +443,8 @@ impl Vm {
                 }
                 caller.stack.pop(); // the function value
                 self.call_depth -= 1;
-                return r;
+                caller.stack.push(r?);
+                return Ok(Ctl::Next);
             }
         }
         let mut callee = self.take_frame();
@@ -440,19 +464,28 @@ impl Vm {
         }
         let token = self.trace_enter(&callee.func.proto);
         callee.trace_token = token;
-        let r = match self.run_frame(callee) {
-            Flow::Return(v) => {
-                self.trace_exit(token, false);
-                Ok(v)
-            }
-            Flow::Throw(e) => {
-                self.trace_exit(token, true);
-                Err(e)
-            }
-            Flow::Suspend(_) => Err(self.throw_type("internal: sync function suspended")),
+        // The frame loop finishes the call (see `Ctl::Call`).
+        Ok(Ctl::Call(callee))
+    }
+
+    /// Run `callee` to completion with `caller` parked in `gc_parked`, where
+    /// the collector can trace it — the one way a running frame may call
+    /// into the interpreter and still allow a collection. The caller's box
+    /// is swapped for a pooled placeholder for the duration (a pointer move
+    /// each way), so `caller` stays a valid frame throughout.
+    #[inline]
+    fn run_callee_parked(&mut self, caller: &mut Box<Frame>, callee: Box<Frame>) -> Flow {
+        let placeholder = match self.frame_pool.pop() {
+            Some(f) => f,
+            None => self.take_frame(),
         };
-        self.call_depth -= 1;
-        r
+        let mine = std::mem::replace(caller, placeholder);
+        self.gc_parked.push(mine);
+        let flow = self.run_frame_gc(callee);
+        let mine = self.gc_parked.pop().expect("parked caller frame");
+        let placeholder = std::mem::replace(caller, mine);
+        self.frame_pool.push(placeholder);
+        flow
     }
 
     /// Verify a typed-array kernel base still resolves `.length` through the
@@ -470,7 +503,7 @@ impl Vm {
             return false;
         }
         let key = crate::value::StrKeyRef("length");
-        let mut cur = o.borrow().proto.clone();
+        let mut cur = o.borrow().proto;
         // The canonical chain is 2 hops (Float64Array.prototype →
         // %TypedArray%.prototype); a longer walk is already exotic. Bound it
         // so a pathological proto chain can't turn the entry guard O(n).
@@ -484,7 +517,7 @@ impl Vm {
                         if g.ptr_eq(canon)
                 );
             }
-            cur = b.proto.clone();
+            cur = b.proto;
         }
         false
     }
@@ -920,7 +953,7 @@ impl Vm {
         objs.clear();
         for &l in k.oslots.iter() {
             if let Value::Object(o) = &frame.locals[l as usize] {
-                objs.push(o.clone());
+                objs.push(*o);
             }
         }
         // Pinned strings (validated above; immutable, so no re-checks exist).
@@ -1687,23 +1720,23 @@ impl Vm {
                 crate::bytecode::KShapeSlot::Bool(r) => {
                     Value::Bool(w[*r as usize & KWIN_MASK] != 0.0)
                 }
-                crate::bytecode::KShapeSlot::Obj(o) => Value::Object(objs[*o as usize].clone()),
+                crate::bytecode::KShapeSlot::Obj(o) => Value::Object(objs[*o as usize]),
                 // The guard proved the live values ARE the canonicals.
                 crate::bytecode::KShapeSlot::MathObj => {
-                    Value::Object(self.realm.math_object.clone().expect("guarded"))
+                    Value::Object(self.realm.math_object.expect("guarded"))
                 }
                 crate::bytecode::KShapeSlot::MathFn(kind) => {
-                    Value::Object(self.realm.math_kernel[*kind as usize].clone())
+                    Value::Object(self.realm.math_kernel[*kind as usize])
                 }
                 crate::bytecode::KShapeSlot::ArrayPushFn => {
-                    Value::Object(self.realm.array_push.clone().expect("guarded"))
+                    Value::Object(self.realm.array_push.expect("guarded"))
                 }
                 crate::bytecode::KShapeSlot::ArrayPopFn => {
-                    Value::Object(self.realm.array_pop.clone().expect("guarded"))
+                    Value::Object(self.realm.array_pop.expect("guarded"))
                 }
                 crate::bytecode::KShapeSlot::Str(sl) => Value::String(sstrs[*sl as usize].clone()),
                 crate::bytecode::KShapeSlot::CharCodeFn => {
-                    Value::Object(self.realm.string_char_code_at.clone().expect("guarded"))
+                    Value::Object(self.realm.string_char_code_at.expect("guarded"))
                 }
             };
             if reg_base.is_some() {
@@ -2887,8 +2920,8 @@ impl Vm {
         // the synthetic program), which is a different, freshly-created
         // array — so the input's storage cannot move mid-batch.
         let objs: Vec<crate::value::JsObject> = match output {
-            Some(Value::Object(o)) => vec![in_obj.clone(), o.clone()],
-            _ => vec![in_obj.clone()],
+            Some(Value::Object(o)) => vec![*in_obj, *o],
+            _ => vec![*in_obj],
         };
         let mut ta_tab: Vec<ElemView> = Vec::with_capacity(2);
         ta_tab.push(crate::jit::elem_view(in_obj, true));
@@ -3074,7 +3107,9 @@ impl Vm {
             self.call_depth -= 1;
             return Err(self.throw_range("Maximum call stack size exceeded"));
         }
+        self.gc_block += 1;
         let result = self.call_object_inner(obj, this, args, new_target);
+        self.gc_block -= 1;
         self.call_depth -= 1;
         result
     }
@@ -3099,7 +3134,7 @@ impl Vm {
                 Some(FunctionInner::Native(nf)) => Disp::Native(nf.func.clone()),
                 Some(FunctionInner::Bytecode(bf)) => Disp::Bytecode(bf.clone()),
                 Some(FunctionInner::Bound(bound)) => Disp::Bound(
-                    bound.target.clone(),
+                    bound.target,
                     bound.bound_this.clone(),
                     bound.bound_args.clone(),
                 ),
@@ -3113,7 +3148,72 @@ impl Vm {
                 all.extend_from_slice(args);
                 self.call_object(&target, bthis, &all, new_target)
             }
-            Disp::Bytecode(bf) => self.call_bytecode(obj, bf, this, args, new_target),
+            Disp::Bytecode(bf) => self.call_bytecode(obj, bf, this, args, new_target, false),
+        }
+    }
+
+    /// Call `func` as an ENTRY POINT: from a point where no VM code is on
+    /// the Rust stack, so the callee may collect garbage while it runs —
+    /// which a long-running script, module body or agent entrypoint needs.
+    /// `func`, `this` and `args` are kept alive for the duration, and the
+    /// result is pinned for the caller (see [`Vm::release_host_roots`]). The
+    /// caller must not hold any other unrooted object handle across the
+    /// call. From anywhere else this is exactly [`Vm::call`], which never
+    /// collects.
+    pub fn call_entry(&mut self, func: Value, this: Value, args: &[Value]) -> Result<Value, Value> {
+        if self.gc_block != 0 || self.gc_running_frames != 0 {
+            return self.call(func, this, args);
+        }
+        let host = self.at_host_level();
+        let bf = match &func {
+            Value::Object(o) => match &o.borrow().internal {
+                Internal::Function(FunctionInner::Bytecode(bf))
+                    if !bf.is_class_ctor && !bf.proto.kind.is_generator() =>
+                {
+                    Some((*o, bf.clone()))
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        let base = self.gc_temp_roots.len();
+        self.gc_temp_roots.push(func.clone());
+        self.gc_temp_roots.push(this.clone());
+        self.gc_temp_roots.extend_from_slice(args);
+        self.gc_entry_depth += 1;
+        let r = match bf {
+            Some((func_obj, bf)) => {
+                self.call_depth += 1;
+                let r = if self.call_depth > self.max_call_depth {
+                    Err(self.throw_range("Maximum call stack size exceeded"))
+                } else {
+                    self.call_bytecode(&func_obj, bf, this, args, Value::Undefined, true)
+                };
+                self.call_depth -= 1;
+                r
+            }
+            // Natives, bound functions, proxies, generators: the generic,
+            // non-collecting path.
+            None => self.call(func, this, args),
+        };
+        self.gc_entry_depth -= 1;
+        self.gc_temp_roots.truncate(base);
+        if host {
+            match &r {
+                Ok(v) | Err(v) => self.pin_for_host(v),
+            }
+        }
+        r
+    }
+
+    /// Run a frame from Rust code that holds no unrooted handle of its own:
+    /// collectable when nothing else on the Rust stack is VM code, blocked
+    /// otherwise.
+    pub(crate) fn run_frame_entry(&mut self, frame: Box<Frame>) -> Flow {
+        if self.gc_block == 0 && self.gc_running_frames == 0 {
+            self.run_frame_gc(frame)
+        } else {
+            self.run_frame(frame)
         }
     }
 
@@ -3124,6 +3224,7 @@ impl Vm {
         this: Value,
         args: &[Value],
         new_target: Value,
+        collectable: bool,
     ) -> Result<Value, Value> {
         let kind = bf.proto.kind;
         // A class constructor is only reachable through [[Construct]] (spec
@@ -3147,7 +3248,7 @@ impl Vm {
         let mut frame = self.make_frame(bf, this, args, new_target);
         // See `call_bytecode_vec`: `func_obj` only feeds `arguments.callee`.
         if uses_arguments {
-            frame.func_obj = Some(func_obj.clone());
+            frame.func_obj = Some(*func_obj);
         }
         let token = self.trace_enter(&frame.func.proto);
         frame.trace_token = token;
@@ -3155,7 +3256,12 @@ impl Vm {
             // start_async owns the exit/suspend bookkeeping for this token.
             Ok(self.start_async(frame))
         } else {
-            match self.run_frame(frame) {
+            let flow = if collectable {
+                self.run_frame_gc(frame)
+            } else {
+                self.run_frame(frame)
+            };
+            match flow {
                 Flow::Return(v) => {
                     self.trace_exit(token, false);
                     Ok(v)
@@ -3190,7 +3296,7 @@ impl Vm {
             }
         };
         let o = self.alloc(ObjectData::new(
-            Some(self.realm.object_proto.clone()),
+            Some(self.realm.object_proto),
             Internal::Arguments(map),
         ));
         {
@@ -3252,7 +3358,7 @@ impl Vm {
                     value: frame
                         .func_obj
                         .as_ref()
-                        .map(|f| Value::Object(f.clone()))
+                        .map(|f| Value::Object(*f))
                         .unwrap_or(Value::Undefined),
                     writable: true,
                 },
@@ -3260,7 +3366,7 @@ impl Vm {
                 configurable: true,
             }
         } else {
-            let tte = Value::Object(self.realm.throw_type_error.clone());
+            let tte = Value::Object(self.realm.throw_type_error);
             Property {
                 kind: PropertyKind::Accessor {
                     get: Some(tte.clone()),
@@ -3278,7 +3384,7 @@ impl Vm {
     /// Build a SuppressedError(error, suppressed) for DisposeResources'
     /// error-chaining; falls back to `error` if the intrinsic is unusable.
     fn make_suppressed_error(&mut self, error: Value, suppressed: Value) -> Value {
-        let g = Value::Object(self.realm.global.clone());
+        let g = Value::Object(self.realm.global);
         if let Ok(ctor) = self.get_prop(&g, &PropertyKey::str("SuppressedError")) {
             if self.is_constructor(&ctor) {
                 let args = [
@@ -3571,7 +3677,7 @@ impl Vm {
                 }
                 return self.proxy_construct(&o.clone(), args, new_target.clone());
             }
-            Value::Object(o) if o.borrow().is_callable() => o.clone(),
+            Value::Object(o) if o.borrow().is_callable() => *o,
             _ => return Err(self.throw_type("not a constructor")),
         };
         self.call_depth += 1;
@@ -3579,8 +3685,17 @@ impl Vm {
             self.call_depth -= 1;
             return Err(self.throw_range("Maximum call stack size exceeded"));
         }
+        let host = self.at_host_level();
+        // Generic path: the caller may hold handles in Rust locals.
+        self.gc_block += 1;
         let r = self.construct_inner(&cobj, args, new_target);
+        self.gc_block -= 1;
         self.call_depth -= 1;
+        if host {
+            match &r {
+                Ok(v) | Err(v) => self.pin_for_host(v),
+            }
+        }
         r
     }
 
@@ -3617,15 +3732,14 @@ impl Vm {
                     }
                 }
                 Some(FunctionInner::Bound(bound)) => {
-                    Disp::Bound(bound.target.clone(), bound.bound_args.clone())
+                    Disp::Bound(bound.target, bound.bound_args.clone())
                 }
                 None => Disp::NotCtor,
             }
         };
         match disp {
             Disp::NotCtor => {
-                let name =
-                    self.get_prop(&Value::Object(cobj.clone()), &PropertyKey::str("name"))?;
+                let name = self.get_prop(&Value::Object(*cobj), &PropertyKey::str("name"))?;
                 let n = self.to_string_lossy(&name);
                 Err(self.throw_type(&format!("{n} is not a constructor")))
             }
@@ -3668,7 +3782,7 @@ impl Vm {
                 let mut all = bargs;
                 all.extend_from_slice(args);
                 let nt = if new_target.same_obj(cobj) {
-                    Value::Object(target.clone())
+                    Value::Object(target)
                 } else {
                     new_target.clone()
                 };
@@ -3714,13 +3828,11 @@ impl Vm {
                 }
                 // Create `this` with prototype from new_target.prototype.
                 let nt_obj = match new_target {
-                    Value::Object(o) => o.clone(),
-                    _ => cobj.clone(),
+                    Value::Object(o) => *o,
+                    _ => *cobj,
                 };
-                let proto_val = self.get_prop(
-                    &Value::Object(nt_obj.clone()),
-                    &PropertyKey::str("prototype"),
-                )?;
+                let proto_val =
+                    self.get_prop(&Value::Object(nt_obj), &PropertyKey::str("prototype"))?;
                 let proto = match proto_val {
                     Value::Object(o) => Some(o),
                     // GetPrototypeFromConstructor step 4: a non-object
@@ -3728,12 +3840,12 @@ impl Vm {
                     // only after GetFunctionRealm(constructor), which throws
                     // if new.target is a revoked proxy.
                     _ => {
-                        self.get_function_realm_check(&Value::Object(nt_obj.clone()))?;
-                        Some(self.realm.object_proto.clone())
+                        self.get_function_realm_check(&Value::Object(nt_obj))?;
+                        Some(self.realm.object_proto)
                     }
                 };
                 let this_obj = self.alloc_ordinary(proto);
-                let this = Value::Object(this_obj.clone());
+                let this = Value::Object(this_obj);
                 let frame = self.make_frame(bf, this.clone(), args, new_target.clone());
                 match self.run_frame(frame) {
                     Flow::Return(v) => {
@@ -3762,7 +3874,33 @@ impl Vm {
     /// entered inconsistently. Resumed generator/async frames always take the
     /// stack path by construction: their protos contain suspension ops, which
     /// decline register translation.
+    /// Run a frame to completion or suspension, with collection BLOCKED for
+    /// its whole dynamic extent. This is the entry for every caller that may
+    /// hold object handles in Rust locals (natives, interpreter helpers,
+    /// generator/async drivers); the audited collectable paths use
+    /// `run_frame_gc`.
     pub fn run_frame(&mut self, frame: Box<Frame>) -> Flow {
+        self.gc_block += 1;
+        let flow = self.run_frame_gc(frame);
+        self.gc_block -= 1;
+        flow
+    }
+
+    /// Run a frame without blocking collection. The caller guarantees that
+    /// every object handle it (and everything above it on the Rust stack,
+    /// short of an enclosing block) holds is visible to the collector:
+    /// parked frames, `gc_temp_roots`, or VM state.
+    pub(crate) fn run_frame_gc(&mut self, frame: Box<Frame>) -> Flow {
+        self.gc_running_frames += 1;
+        if self.gc_due.get() && self.gc_block == 0 {
+            self.gc_safepoint(&frame);
+        }
+        let flow = self.run_frame_tiered(frame);
+        self.gc_running_frames -= 1;
+        flow
+    }
+
+    fn run_frame_tiered(&mut self, frame: Box<Frame>) -> Flow {
         let proto = frame.func.proto.clone();
         let flow = if let Some(reg) = &proto.reg {
             // Budgeted runs (the production op budget, the conformance
@@ -3864,6 +4002,37 @@ impl Vm {
         // frame can miss a budget that applies to it. The interrupt latch below
         // zeroes the budget of an already-`counting` frame, and every frame
         // entered afterwards re-samples.
+        // Dispatch a throw raised in this frame through its handler stack.
+        macro_rules! throw_in_frame {
+            ($e:expr, $ip:expr) => {{
+                let ip: usize = $ip;
+                let e: Value = $e;
+                // Remember where THIS throw originated before dispatching
+                // it through the handler stack: a `finally` (e.g. the
+                // iterator-close protocol of every `for-of`) parks the
+                // completion and re-raises it from `EndFinally`, and the
+                // frame must stay attributed to the original site. A
+                // re-raise arrives here with the position already parked.
+                // (A cold helper: this loop's native frame size bounds JS
+                // recursion depth.)
+                Self::park_unwind_pos(&mut frame, proto.pos_at(ip));
+                match self.do_completion(&mut frame, Completion::Throw(e)) {
+                    Ok(Ctl::Jump(t)) => {
+                        frame.ip = t;
+                        continue;
+                    }
+                    Ok(Ctl::Return(v)) => done!(Flow::Return(v)),
+                    Ok(_) => unreachable!("throw completion yields jump or return"),
+                    Err(e) => {
+                        // Unhandled: attribute the frame to the original
+                        // throw site (parked above, possibly several
+                        // finalizers ago), falling back to the op at `ip`.
+                        self.throw_pos = frame.unwind_pos.take().or_else(|| proto.pos_at(ip));
+                        done!(Flow::Throw(e))
+                    }
+                }
+            }};
+        }
         let counting = self.op_budget.is_some() || self.interrupt.is_some();
         loop {
             if counting {
@@ -3914,7 +4083,31 @@ impl Vm {
                 Ok(Ctl::Next) => continue,
                 Ok(Ctl::Jump(target)) => {
                     frame.ip = target;
+                    // Loop back-edge: a safepoint.
+                    if target <= ip && self.gc_due.get() && self.gc_block == 0 {
+                        self.gc_safepoint(&frame);
+                    }
                     continue;
+                }
+                Ok(Ctl::Call(callee)) => {
+                    let token = callee.trace_token;
+                    let flow = self.run_callee_parked(&mut frame, callee);
+                    self.call_depth -= 1;
+                    match flow {
+                        Flow::Return(v) => {
+                            self.trace_exit(token, false);
+                            frame.stack.push(v);
+                            continue;
+                        }
+                        Flow::Throw(e) => {
+                            self.trace_exit(token, true);
+                            throw_in_frame!(e, ip);
+                        }
+                        Flow::Suspend(_) => {
+                            let e = self.throw_type("internal: sync function suspended");
+                            throw_in_frame!(e, ip);
+                        }
+                    }
                 }
                 Ok(Ctl::Return(v)) => {
                     // Module linker hook: snapshot this frame's final cells when it
@@ -3950,32 +4143,7 @@ impl Vm {
                         kind: SuspendKind::GeneratorStart,
                     })
                 }
-                Err(e) => {
-                    // Remember where THIS throw originated before dispatching
-                    // it through the handler stack: a `finally` (e.g. the
-                    // iterator-close protocol of every `for-of`) parks the
-                    // completion and re-raises it from `EndFinally`, and the
-                    // frame must stay attributed to the original site. A
-                    // re-raise arrives here with the position already parked.
-                    // (A cold helper: this loop's native frame size bounds JS
-                    // recursion depth.)
-                    Self::park_unwind_pos(&mut frame, proto.pos_at(ip));
-                    match self.do_completion(&mut frame, Completion::Throw(e)) {
-                        Ok(Ctl::Jump(t)) => {
-                            frame.ip = t;
-                            continue;
-                        }
-                        Ok(Ctl::Return(v)) => done!(Flow::Return(v)),
-                        Ok(_) => unreachable!("throw completion yields jump or return"),
-                        Err(e) => {
-                            // Unhandled: attribute the frame to the original
-                            // throw site (parked above, possibly several
-                            // finalizers ago), falling back to the op at `ip`.
-                            self.throw_pos = frame.unwind_pos.take().or_else(|| proto.pos_at(ip));
-                            done!(Flow::Throw(e))
-                        }
-                    }
-                }
+                Err(e) => throw_in_frame!(e, ip),
             }
         }
     }
@@ -4054,7 +4222,7 @@ impl Vm {
                     }
                     // CanDeclareGlobalVar: a fresh global binding requires an
                     // extensible global object.
-                    let g = self.realm.global.clone();
+                    let g = self.realm.global;
                     let key = PropertyKey::str(name);
                     let (present, extensible) = {
                         let b = g.borrow();
@@ -4075,13 +4243,13 @@ impl Vm {
                     // Function-scope eval var: lives on the caller frame's
                     // eval-vars object (created by InitEvalVars at entry).
                     let ev = match &frame.eval_vars {
-                        Some(o) => o.clone(),
+                        Some(o) => *o,
                         None => {
                             let o =
                                 self.alloc(crate::value::ObjectData::new(None, Internal::Ordinary));
                             self.mark_eval_vars_scope(&o);
-                            frame.with_scope.insert(0, o.clone());
-                            frame.eval_vars = Some(o.clone());
+                            frame.with_scope.insert(0, o);
+                            frame.eval_vars = Some(o);
                             o
                         }
                     };
@@ -4116,7 +4284,7 @@ impl Vm {
         let bf = Rc::new(BytecodeFunction {
             proto: Rc::new(compiled.proto),
             upvalues,
-            home_object: frame.func.home_object.clone(),
+            home_object: frame.func.home_object,
             is_class_ctor: false,
             captured_with: frame.with_scope.clone(),
             // The eval body resolves `#x` against the caller's private scope.
@@ -4387,7 +4555,7 @@ impl Vm {
                                     if let PropertyKind::Data { value, .. } = &prop.kind {
                                         ic.proto_slot.set(idx as u32);
                                         let v = value.clone();
-                                        let holder_obj = p.clone();
+                                        let holder_obj = *p;
                                         *ic.proto_shape.borrow_mut() = pb.own_shape().cloned();
                                         drop(pb);
                                         *ic.holder.borrow_mut() = Some(holder_obj);
@@ -4647,7 +4815,7 @@ impl Vm {
                                 }
                                 Some(_) => {
                                     if extensible {
-                                        creates = Some(b.proto.clone());
+                                        creates = Some(b.proto);
                                     }
                                 }
                                 None => {
@@ -4655,7 +4823,7 @@ impl Vm {
                                         && i == arr.len()
                                         && i < crate::value::MAX_DENSE_ARRAY
                                     {
-                                        creates = Some(b.proto.clone());
+                                        creates = Some(b.proto);
                                     }
                                 }
                             }
@@ -4727,7 +4895,7 @@ impl Vm {
                 return Ok(v);
             }
         }
-        let g = self.realm.global.clone();
+        let g = self.realm.global;
         // Inline cache (key-verified slot hint; see `FuncProto::ic`):
         // after the first resolution, a global read — above all a
         // function resolving its own recursive self-reference — is one
@@ -4807,13 +4975,13 @@ impl Vm {
                 return Ok(());
             }
         }
-        let g = self.realm.global.clone();
+        let g = self.realm.global;
         let key = PropertyKey::Str(name.clone());
         // A bare assignment to a name bound nowhere is an unresolvable
         // reference; PutValue on one throws ReferenceError in strict mode
         // (a global-object property anywhere on the proto chain counts as
         // resolvable). Sloppy mode creates the global property instead.
-        if strict && !self.has_prop(&Value::Object(g.clone()), &key)? {
+        if strict && !self.has_prop(&Value::Object(g), &key)? {
             return Err(self.throw_reference(&format!("{} is not defined", name.as_str())));
         }
         self.put_value(&Value::Object(g), &key, v, strict)
@@ -4853,7 +5021,7 @@ impl Vm {
                 bf.captured_with = frame.with_scope.clone();
                 bf.captured_priv_env = frame.priv_env.clone();
                 if inherit_home {
-                    bf.home_object = frame.func.home_object.clone();
+                    bf.home_object = frame.func.home_object;
                 }
             }
         }
@@ -4863,7 +5031,7 @@ impl Vm {
     /// `Op::BindThisSloppy` / `ROp::BindThisSloppy` body.
     pub(crate) fn bind_this_sloppy(&mut self, t: Value) -> Result<Value, Value> {
         Ok(match t {
-            Value::Undefined | Value::Null => Value::Object(self.realm.global.clone()),
+            Value::Undefined | Value::Null => Value::Object(self.realm.global),
             Value::Object(_) => t,
             // A primitive `this` is boxed (ToObject) in sloppy mode.
             other => Value::Object(self.to_object(&other)?),
@@ -4888,7 +5056,7 @@ impl Vm {
         &mut self,
         decls: &crate::bytecode::GlobalDecls,
     ) -> Result<(), Value> {
-        let g = self.realm.global.clone();
+        let g = self.realm.global;
         for name in &decls.lex_names {
             if self.global_lexicals.contains_key(name) {
                 return Err(
@@ -4931,7 +5099,7 @@ impl Vm {
                 name.as_str()
             )));
         }
-        let g = self.realm.global.clone();
+        let g = self.realm.global;
         let key = PropertyKey::Str(name.clone());
         let (present, extensible) = {
             let b = g.borrow();
@@ -4961,7 +5129,7 @@ impl Vm {
 
     /// `Op::CanDeclareGlobalFunc` / `ROp::CanDeclareGlobalFunc` body.
     pub(crate) fn can_declare_global_func(&mut self, name: JsString) -> Result<(), Value> {
-        let g = self.realm.global.clone();
+        let g = self.realm.global;
         let key = PropertyKey::Str(name.clone());
         // CanDeclareGlobalFunction (9.1.1.4.16): an existing
         // non-configurable property is acceptable only if it is a
@@ -4992,7 +5160,7 @@ impl Vm {
 
     /// `Op::DefineGlobalFunc` / `ROp::DefineGlobalFunc` body.
     pub(crate) fn define_global_func(&mut self, name: JsString, value: Value, deletable: bool) {
-        let g = self.realm.global.clone();
+        let g = self.realm.global;
         let key = PropertyKey::Str(name.clone());
         // CreateGlobalFunctionBinding (9.1.1.4.18): an absent or
         // configurable existing property is (re)defined with function
@@ -5030,7 +5198,7 @@ impl Vm {
     pub(crate) fn template_object(&mut self, frame: &Frame, idx: u32) -> Result<Value, Value> {
         let key = (Rc::as_ptr(&frame.func.proto) as *const () as usize, idx);
         if let Some(o) = self.template_cache.get(&key) {
-            return Ok(Value::Object(o.clone()));
+            return Ok(Value::Object(*o));
         }
         let parts = frame.func.proto.templates[idx as usize].clone();
         // Cooked strings (an illegal escape cooks to `undefined`).
@@ -5066,7 +5234,7 @@ impl Vm {
             },
         );
         crate::builtins::fundamental::set_integrity_level(self, &arr, true)?;
-        self.template_cache.insert(key, arr.clone());
+        self.template_cache.insert(key, arr);
         Ok(Value::Object(arr))
     }
 
@@ -5133,7 +5301,7 @@ impl Vm {
     pub(crate) fn set_home_object_op(home: &Value, method: &Value) {
         if let (Value::Object(home), Value::Object(m)) = (home, method) {
             if let Internal::Function(FunctionInner::Bytecode(bf)) = &mut m.borrow_mut().internal {
-                Rc::make_mut(bf).home_object = Some(home.clone());
+                Rc::make_mut(bf).home_object = Some(*home);
             }
         }
     }
@@ -5332,7 +5500,7 @@ impl Vm {
         // wrapper is not the target).
         let (keys, guard) = self.for_in_keys(v)?;
         let target = match v {
-            Value::Object(o) => Some(o.clone()),
+            Value::Object(o) => Some(*o),
             _ => None,
         };
         let guard = if target.is_some() { guard } else { None };
@@ -5368,7 +5536,7 @@ impl Vm {
                 };
                 if let Some(slot) = slot {
                     self.forin_hint.set(Some(crate::vm::ForInHint {
-                        obj: t.clone(),
+                        obj: *t,
                         shape: g.shape.clone(),
                         key: k.clone(),
                         slot,
@@ -5389,7 +5557,7 @@ impl Vm {
                     // trap, which this infallible path must not re-enter (the
                     // snapshot already consulted it).
                     let key = PropertyKey::Str(k.clone());
-                    let mut cur = t.clone();
+                    let mut cur = *t;
                     loop {
                         if matches!(cur.borrow().internal, crate::value::Internal::Proxy(_)) {
                             break true;
@@ -5397,7 +5565,7 @@ impl Vm {
                         if crate::builtins::fundamental::own_property_exists(&cur, &key) {
                             break true;
                         }
-                        let proto = cur.borrow().proto.clone();
+                        let proto = cur.borrow().proto;
                         match proto {
                             Some(p) => cur = p,
                             None => break false,
@@ -5478,6 +5646,17 @@ impl Vm {
         let consts = &proto.consts[..];
         let num_locals = proto.num_locals as usize;
         let mut pc: usize = 0;
+        // Branch to `target`; a backward branch (a loop back-edge) is a
+        // safepoint. Everything live is in the frame at a branch op.
+        macro_rules! jump {
+            ($t:expr) => {{
+                let t = $t as usize;
+                if t < pc && self.gc_due.get() && self.gc_block == 0 {
+                    self.gc_safepoint(&frame);
+                }
+                pc = t;
+            }};
+        }
         loop {
             if counting {
                 if let Some(budget) = self.op_budget.as_mut() {
@@ -5844,30 +6023,30 @@ impl Vm {
                         }
                     }
                 }
-                ROp::Jmp { target } => pc = *target as usize,
+                ROp::Jmp { target } => jump!(*target),
                 ROp::BrTrue { src, target } => {
                     if self.to_boolean(&frame.locals[*src as usize]) {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::BrFalse { src, target } => {
                     if !self.to_boolean(&frame.locals[*src as usize]) {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::BrFalsyKeep { src, target } => {
                     if !self.to_boolean(&frame.locals[*src as usize]) {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::BrTruthyKeep { src, target } => {
                     if self.to_boolean(&frame.locals[*src as usize]) {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::BrNotNullishKeep { src, target } => {
                     if !frame.locals[*src as usize].is_nullish() {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::BrNullishUndef { reg, target } => {
@@ -5875,7 +6054,7 @@ impl Vm {
                         // An optional chain short-circuits to `undefined` even
                         // when the base was `null`.
                         frame.locals[*reg as usize] = Value::Undefined;
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::CmpBr {
@@ -5891,7 +6070,7 @@ impl Vm {
                         &frame.locals[*b as usize]
                     ));
                     if r == *if_true {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::CmpBrK {
@@ -5921,7 +6100,7 @@ impl Vm {
                         }
                     };
                     if r == *if_true {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::TypeofBr {
@@ -5934,7 +6113,7 @@ impl Vm {
                     // the eight statics `Value::type_of` returns, so this
                     // is content equality of the unmaterialized compare.
                     if (frame.locals[*src as usize].type_of() == *tag) == *br_on_eq {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 ROp::CmpBrCellK {
@@ -5950,7 +6129,7 @@ impl Vm {
                     }
                     let b = self.const_val(&frame, *konst);
                     if tryv!(self.cmp_values(*cmp, &a, &b)) == *if_true {
-                        pc = *target as usize;
+                        jump!(*target);
                     }
                 }
                 // ---- property access ----
@@ -6369,7 +6548,7 @@ impl Vm {
             }
             ROp::LoadGlobalTypeof { dst, name } => {
                 let name = Self::const_name_proto(proto, *name);
-                let g = self.realm.global.clone();
+                let g = self.realm.global;
                 let v = self.get_prop(&Value::Object(g), &PropertyKey::Str(name))?;
                 wr!(*dst, v);
             }
@@ -6591,7 +6770,7 @@ impl Vm {
     /// out of the caller's registers instead of its operand stack.
     fn call_direct_reg(
         &mut self,
-        caller: &mut Frame,
+        caller: &mut Box<Frame>,
         at: u16,
         argc: u16,
         bf: Rc<BytecodeFunction>,
@@ -6635,7 +6814,10 @@ impl Vm {
         }
         let token = self.trace_enter(&callee.func.proto);
         callee.trace_token = token;
-        let r = match self.run_frame(callee) {
+        // `func_v` is deliberately not kept: the callee frame holds the
+        // closure's code and environment itself, and the function OBJECT is
+        // only needed again through `arguments.callee` (stored above).
+        let r = match self.run_callee_parked(caller, callee) {
             Flow::Return(v) => {
                 self.trace_exit(token, false);
                 Ok(v)
@@ -6972,8 +7154,7 @@ impl Vm {
                 // callee takes the direct path: its args MOVE straight from
                 // this operand stack into the pooled callee frame.
                 if let Some(bf) = peek_plain_bytecode(&frame.stack[at - 2]) {
-                    let r = self.call_direct(frame, at, bf, true)?;
-                    push!(r);
+                    return self.call_direct(frame, at, bf, true);
                 } else {
                     // Move the argument values into a pooled buffer rather than
                     // `split_off` (which allocates a fresh Vec on every call).
@@ -6993,8 +7174,7 @@ impl Vm {
                 let at = frame.stack.len() - n;
                 // Stack layout: [func, a0..] — no explicit `this`.
                 if let Some(bf) = peek_plain_bytecode(&frame.stack[at - 1]) {
-                    let r = self.call_direct(frame, at, bf, false)?;
-                    push!(r);
+                    return self.call_direct(frame, at, bf, false);
                 } else {
                     let mut args = self.take_value_vec();
                     args.extend(frame.stack.drain(at..));
@@ -7484,7 +7664,7 @@ impl Vm {
                     }
                 }
                 let key = PropertyKey::Str(name);
-                let g = self.realm.global.clone();
+                let g = self.realm.global;
                 let v = self.get_prop(&Value::Object(g), &key)?;
                 push!(v);
             }
@@ -7522,7 +7702,7 @@ impl Vm {
                 } else {
                     let name = self.const_name(frame, *i);
                     self.global_lexicals.contains_key(name.as_str()) || {
-                        let g = self.realm.global.clone();
+                        let g = self.realm.global;
                         self.has_prop(&Value::Object(g), &PropertyKey::Str(name.clone()))?
                     }
                 };
@@ -7531,7 +7711,7 @@ impl Vm {
             Op::GlobalRefCheck(i) => {
                 let name = self.const_name(frame, *i);
                 let resolvable = self.global_lexicals.contains_key(name.as_str()) || {
-                    let g = self.realm.global.clone();
+                    let g = self.realm.global;
                     self.has_prop(&Value::Object(g), &PropertyKey::Str(name.clone()))?
                 };
                 push!(Value::Bool(resolvable));
@@ -7630,7 +7810,7 @@ impl Vm {
                         push!(Value::Bool(false));
                         return Ok(Ctl::Next);
                     }
-                    let g = self.realm.global.clone();
+                    let g = self.realm.global;
                     if self.has_own_or_proto(&g, &key) {
                         let r = self.delete_prop(&Value::Object(g), &key)?;
                         push!(Value::Bool(r));
@@ -7797,7 +7977,7 @@ impl Vm {
                     .func
                     .home_object
                     .as_ref()
-                    .and_then(|h| h.borrow().proto.clone())
+                    .and_then(|h| h.borrow().proto)
                     .map(Value::Object)
                     .unwrap_or(Value::Undefined);
                 push!(base);
@@ -8227,7 +8407,7 @@ impl Vm {
                 let sup = pop!();
                 let ctor = pop!();
                 let ctor_obj = match &ctor {
-                    Value::Object(o) => o.clone(),
+                    Value::Object(o) => *o,
                     _ => return Err(self.throw_type("internal: class ctor not an object")),
                 };
                 match &sup {
@@ -8246,7 +8426,7 @@ impl Vm {
                             );
                         }
                         let so = match &sup {
-                            Value::Object(o) => o.clone(),
+                            Value::Object(o) => *o,
                             _ => unreachable!("constructors are objects"),
                         };
                         let sp = self.get_prop(&sup, &PropertyKey::str("prototype"))?;
@@ -8308,17 +8488,19 @@ impl Vm {
                     Ok(s) => {
                         if let Some(hook) = self.dynamic_import.clone() {
                             let spec_str = s.as_str().to_string();
-                            let pj = p.clone();
-                            self.microtasks
-                                .push_back(crate::vm::Microtask::Job(Box::new(
-                                    move |vm: &mut Vm| {
-                                        match hook(vm, &spec_str) {
-                                            Ok(ns) => vm.resolve_promise(&pj, ns),
-                                            Err(e) => vm.reject_promise(&pj, e),
-                                        }
-                                        Ok(())
-                                    },
-                                )));
+                            let pj = crate::gc::Rooted::new(p);
+                            // The import hook is the embedder's; whatever
+                            // it keeps alive it roots itself.
+                            let hook = crate::gc::NoGc(hook);
+                            self.microtasks.push_back(crate::vm::Microtask::job(
+                                move |vm: &mut Vm| {
+                                    match hook(vm, &spec_str) {
+                                        Ok(ns) => vm.resolve_promise(&pj, ns),
+                                        Err(e) => vm.reject_promise(&pj, e),
+                                    }
+                                    Ok(())
+                                },
+                            ));
                         } else {
                             let reason = self.make_error(
                                 crate::vm::ErrorKind::Type,
@@ -8348,7 +8530,7 @@ impl Vm {
                 self.mark_eval_vars_scope(&o);
                 // Outermost with-scope: real `with` objects entered later (and
                 // the static fallback for names it doesn't hold) take priority.
-                frame.with_scope.insert(0, o.clone());
+                frame.with_scope.insert(0, o);
                 frame.eval_vars = Some(o);
             }
             Op::DirectEvalSpread { scope } => {
@@ -8508,7 +8690,7 @@ impl Vm {
         // `&mut self` calls below.
         let scopes: Vec<JsObject> = frame.with_scope.iter().rev().cloned().collect();
         for obj in scopes {
-            let base = Value::Object(obj.clone());
+            let base = Value::Object(obj);
             if !self.has_prop(&base, key)? {
                 continue;
             }
@@ -8527,14 +8709,14 @@ impl Vm {
     }
 
     fn has_own_or_proto(&self, obj: &JsObject, key: &PropertyKey) -> bool {
-        let mut cur = obj.clone();
+        let mut cur = *obj;
         loop {
             let proto = {
                 let b = cur.borrow();
                 if b.own_contains_key(key) {
                     return true;
                 }
-                b.proto.clone()
+                b.proto
             };
             match proto {
                 Some(p) => cur = p,
@@ -8613,7 +8795,7 @@ impl Vm {
         let sym = self.realm.symbol_species.clone();
         let getter = self.new_native("get [Symbol.species]", 0, |_vm, this, _a| Ok(this));
         self.define_accessor_with(
-            &Value::Object(ctor.clone()),
+            &Value::Object(*ctor),
             PropertyKey::Sym(sym),
             Some(Value::Object(getter)),
             None,
@@ -8685,13 +8867,13 @@ impl Vm {
             kind,
             FuncKind::AsyncGenerator | FuncKind::AsyncGeneratorMethod
         ) {
-            self.realm.async_generator_function_proto.clone()
+            self.realm.async_generator_function_proto
         } else if matches!(kind, FuncKind::Generator | FuncKind::GeneratorMethod) {
-            self.realm.generator_function_proto.clone()
+            self.realm.generator_function_proto
         } else if kind.is_async() {
-            self.realm.async_function_proto.clone()
+            self.realm.async_function_proto
         } else {
-            self.realm.function_proto.clone()
+            self.realm.function_proto
         };
         // Born SHAPED under the realm's shared closure layouts: one slot
         // vector per function (and one for its `prototype` object) instead
@@ -8732,16 +8914,16 @@ impl Vm {
         // written once the function object exists.
         let proto_obj = if ctor_like {
             Some(self.alloc(ObjectData::new_shaped_with(
-                Some(self.realm.object_proto.clone()),
+                Some(self.realm.object_proto),
                 shapes.prototype_object.clone(),
                 vec![Property::builtin(Value::Undefined)],
                 false,
             )))
         } else if generator_like {
             let instance_proto = if kind.is_async() {
-                self.realm.async_generator_proto.clone()
+                self.realm.async_generator_proto
             } else {
-                self.realm.generator_proto.clone()
+                self.realm.generator_proto
             };
             Some(self.alloc_ordinary(Some(instance_proto)))
         } else {
@@ -8750,11 +8932,7 @@ impl Vm {
         if let Some(p) = &proto_obj {
             // A CLASS constructor's `prototype` is read-only (spec
             // ClassDefinitionEvaluation); other functions' are writable.
-            slots.push(hidden(
-                Value::Object(p.clone()),
-                !kind.is_class_ctor(),
-                false,
-            ));
+            slots.push(hidden(Value::Object(*p), !kind.is_class_ctor(), false));
         }
         let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
         data.internal = Internal::Function(FunctionInner::Bytecode(bf));
@@ -8766,7 +8944,7 @@ impl Vm {
                     ..
                 }) = p.borrow_mut().own_prop_at_mut(0)
                 {
-                    *value = Value::Object(obj.clone());
+                    *value = Value::Object(obj);
                 }
             }
         }
@@ -9139,7 +9317,7 @@ impl Vm {
 
     pub fn instance_of(&mut self, obj: &Value, ctor: &Value) -> Result<bool, Value> {
         let cobj = match ctor {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Err(self.throw_type("Right-hand side of 'instanceof' is not callable")),
         };
         // Symbol.hasInstance
@@ -9155,7 +9333,7 @@ impl Vm {
         // OrdinaryHasInstance: a primitive left operand is false BEFORE the
         // `prototype` property is read (its getter must not run).
         let mut cur = match obj {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Ok(false),
         };
         let target_proto = self.get_prop(ctor, &PropertyKey::str("prototype"))?;

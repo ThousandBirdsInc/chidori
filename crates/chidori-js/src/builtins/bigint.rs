@@ -11,7 +11,7 @@ use num_bigint::BigInt;
 use num_traits::Signed;
 
 pub fn install(vm: &mut Vm) {
-    let proto = vm.realm.bigint_proto.clone();
+    let proto = vm.realm.bigint_proto;
 
     // BigInt is callable but NOT a constructor: `new BigInt(...)` throws.
     let ctor = vm.new_native_ctor(

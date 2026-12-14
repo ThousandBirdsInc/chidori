@@ -387,7 +387,7 @@ pub enum ChainLevel {
     /// A dictionary-mode object (built-in prototypes, constructors): pinned
     /// by identity plus the dictionary epoch (`value::dict_epoch`). Held
     /// weakly — the weak count keeps the address from being reused.
-    Dict(std::rc::Weak<std::cell::RefCell<crate::value::ObjectData>>),
+    Dict(crate::value::JsObject),
 }
 
 /// A cached `[[Get]]` outcome: starting at the receiver (or, for a primitive

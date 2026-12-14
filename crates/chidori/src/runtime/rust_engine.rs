@@ -903,9 +903,8 @@ fn run_module_inner(
     // backend) answers null and nothing is stored. Read before `dispose` so
     // the budget accounting is still intact.
     let _ = host.call("__chidori_run_metrics", &guard.metrics(&engine.vm));
-    // Break the heap's Rc cycles before the engine drops: the result is already
-    // a host `serde_json::Value`, and without this every agent run leaks its
-    // realm + agent object graph in a long-lived server process.
+    // Return the VM's heap: the result is already a host `serde_json::Value`,
+    // so nothing from this run needs to outlive it.
     engine.vm.dispose();
     let outcome = match outcome {
         Ok(outcome) => outcome,
@@ -967,7 +966,7 @@ fn drive_imaged(
     entry_key: &str,
     js: &str,
     input: &Value,
-    slot: &Rc<std::cell::RefCell<Option<chidori_js::Value>>>,
+    slot: &chidori_js::EntrySlot,
     fallback_export: &str,
     load: &mut dyn FnMut(&str, &str) -> std::result::Result<(String, String), String>,
     allow_image_restore: bool,
@@ -1113,8 +1112,7 @@ pub(crate) fn prewarm_module_graph(
     let mut engine = chidori_js::Engine::new();
     configure_engine(&mut engine);
     let result = engine.prepare_image_units(&entry_key, js, &mut load);
-    // Break the realm's Rc cycles like every other engine teardown — the
-    // prewarm engine never ran agent code, but its realm still cycles.
+    // Return the prewarm engine's heap like every other engine teardown.
     engine.vm.dispose();
     result.map(|()| keys.borrow().len())
 }

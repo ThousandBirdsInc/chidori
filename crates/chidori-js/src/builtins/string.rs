@@ -22,7 +22,7 @@ use crate::value::*;
 use crate::vm::Vm;
 
 pub fn install(vm: &mut Vm) {
-    let proto = vm.realm.string_proto.clone();
+    let proto = vm.realm.string_proto;
     proto.borrow_mut().internal = Internal::StringObj(JsString::new(""));
 
     let ctor = vm.new_native_ctor(
@@ -101,7 +101,7 @@ pub fn install(vm: &mut Vm) {
         let cooked_obj = vm.to_object(&cooked)?;
         let raw_val = vm.get_prop(&Value::Object(cooked_obj), &PropertyKey::str("raw"))?;
         let raw_obj = vm.to_object(&raw_val)?;
-        let len_val = vm.get_prop(&Value::Object(raw_obj.clone()), &PropertyKey::str("length"))?;
+        let len_val = vm.get_prop(&Value::Object(raw_obj), &PropertyKey::str("length"))?;
         let len = vm.to_length(&len_val)?;
         if len == 0 {
             return Ok(Value::str(""));
@@ -111,10 +111,7 @@ pub fn install(vm: &mut Vm) {
         let num_subs = args.len().saturating_sub(1);
         let mut out = String::new();
         for i in 0..len {
-            let seg = vm.get_prop(
-                &Value::Object(raw_obj.clone()),
-                &PropertyKey::from_index(i as u32),
-            )?;
+            let seg = vm.get_prop(&Value::Object(raw_obj), &PropertyKey::from_index(i as u32))?;
             // ToString is observable and may throw (e.g. a Symbol segment) — use
             // the throwing conversion, not the lossy one.
             let s = vm.to_js_string(&seg)?;
@@ -844,7 +841,7 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
     });
     let it = vm
         .get_prop(
-            &Value::Object(proto.clone()),
+            &Value::Object(*proto),
             &PropertyKey::str("[Symbol.iterator]"),
         )
         .unwrap();
@@ -1031,7 +1028,7 @@ fn clamp_idx(vm: &mut Vm, v: &Value, len: isize, default: isize) -> Result<isize
 fn coerce_regexp(vm: &mut Vm, v: &Value) -> Result<JsObject, Value> {
     if crate::regexp::is_regexp(v) {
         if let Value::Object(o) = v {
-            return Ok(o.clone());
+            return Ok(*o);
         }
     }
     // ToString(pattern) is observable and may throw (e.g. a poisoned `toString`).

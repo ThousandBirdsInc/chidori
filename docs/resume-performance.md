@@ -495,11 +495,10 @@ path at longer histories, and it makes each prime cheaper. Digests are
 unchanged by all of this (verified identical before and after, which is what
 lets an image cross between engines built either way).
 
-Runtimes also no longer leak: the realm graph is Rc cycles that reference
-counting cannot reclaim, and every discarded `ReplayRuntime` used to strand
-~0.7 MB of it. `ReplayRuntime` (and an unconsumed pooled restore target) now
-disposes its VM on drop — measured residual is ~0.4 KB per restore, allocator
-noise, pinned by `dropping_a_runtime_releases_its_realm`.
+Runtimes do not leak: a discarded `ReplayRuntime` (and an unconsumed pooled
+restore target) disposes its VM on drop, which returns its whole heap to the
+thread's pool for the next runtime to reuse — pinned by
+`dropping_a_runtime_releases_its_realm`.
 
 Build-once-clone-many realm templates — flagged in §4 and
 `interpreter-optimization.md` §11.4 — remain the way to cut the prologue

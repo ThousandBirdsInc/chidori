@@ -4,6 +4,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use super::arg;
+use crate::gc::{NoGc, Rooted};
 use crate::generator::ResumeKind;
 use crate::value::*;
 use crate::vm::Vm;
@@ -14,7 +15,7 @@ pub fn install(vm: &mut Vm) {
 }
 
 fn install_promise(vm: &mut Vm) {
-    let proto = vm.realm.promise_proto.clone();
+    let proto = vm.realm.promise_proto;
     let ctor = vm.new_native_ctor(
         "Promise",
         1,
@@ -40,14 +41,14 @@ fn install_promise(vm: &mut Vm) {
     );
     vm.install_ctor("Promise", &ctor, &proto);
     vm.install_species(&ctor);
-    vm.realm.promise_ctor = Some(ctor.clone());
+    vm.realm.promise_ctor = Some(ctor);
     vm.realm.promise_species_getter = {
         let key = PropertyKey::Sym(vm.realm.symbol_species.clone());
         let g = ctor.borrow().own_get(&key).and_then(|p| match &p.kind {
             PropertyKind::Accessor {
                 get: Some(Value::Object(g)),
                 ..
-            } => Some(g.clone()),
+            } => Some(*g),
             _ => None,
         });
         g
@@ -109,7 +110,7 @@ fn install_promise(vm: &mut Vm) {
         let on_r = arg(args, 1);
         // The result promise is created via SpeciesConstructor(this, %Promise%).
         let default_ctor = vm.get_prop(
-            &Value::Object(vm.realm.promise_proto.clone()),
+            &Value::Object(vm.realm.promise_proto),
             &PropertyKey::str("constructor"),
         )?;
         let c = promise_species(vm, &this, &default_ctor)?;
@@ -136,13 +137,14 @@ fn install_promise(vm: &mut Vm) {
                 Err(e) => vm.call(reject.clone(), Value::Undefined, &[e]),
             }
         };
-        let (rs, rj) = (resolve.clone(), reject.clone());
+        let (on_f, on_r) = (Rooted::new(on_f), Rooted::new(on_r));
+        let (rs, rj) = (Rooted::new(resolve.clone()), Rooted::new(reject.clone()));
         let wrap_f = vm.new_native("", 1, move |vm, _t, a| {
             step(vm, on_f.clone(), arg(a, 0), &rs, &rj)?;
             Ok(Value::Undefined)
         });
         // A MISSING onRejected must reject the capability (not fulfil it).
-        let (rs2, rj2) = (resolve, reject);
+        let (rs2, rj2) = (Rooted::new(resolve), Rooted::new(reject));
         let wrap_r = vm.new_native("", 1, move |vm, _t, a| {
             let v = arg(a, 0);
             if vm.is_callable(&on_r) {
@@ -176,26 +178,27 @@ fn install_promise(vm: &mut Vm) {
             return invoke_then(vm, &this, on_finally.clone(), on_finally);
         }
         let default_ctor = vm.get_prop(
-            &Value::Object(vm.realm.promise_proto.clone()),
+            &Value::Object(vm.realm.promise_proto),
             &PropertyKey::str("constructor"),
         )?;
         let c = promise_species(vm, &this, &default_ctor)?;
         // thenFinally(value): call onFinally(), wait for PromiseResolve(C, its
         // result) to settle, then fulfil with the original value. If onFinally
         // throws, that rejection propagates and the value is dropped.
-        let f1 = on_finally.clone();
-        let c1 = c.clone();
+        let f1 = Rooted::new(on_finally.clone());
+        let c1 = Rooted::new(c.clone());
+        let c = Rooted::new(c);
         let on_f = vm.new_native("", 1, move |vm, _t, a| {
-            let value = arg(a, 0);
+            let value = Rooted::new(arg(a, 0));
             let result = vm.call(f1.clone(), Value::Undefined, &[])?;
             let p = promise_resolve_with(vm, &c1, result)?;
             let thunk = vm.new_native("", 0, move |_vm, _t, _a| Ok(value.clone()));
             invoke_then_one(vm, &p, Value::Object(thunk))
         });
         // catchFinally(reason): same, then re-throw the original reason.
-        let f2 = on_finally;
+        let f2 = Rooted::new(on_finally);
         let on_r = vm.new_native("", 1, move |vm, _t, a| {
-            let reason = arg(a, 0);
+            let reason = Rooted::new(arg(a, 0));
             let result = vm.call(f2.clone(), Value::Undefined, &[])?;
             let p = promise_resolve_with(vm, &c, result)?;
             let thrower = vm.new_native("", 0, move |_vm, _t, _a| Err(reason.clone()));
@@ -292,10 +295,10 @@ fn new_promise_capability(vm: &mut Vm, c: &Value) -> Result<(Value, Value, Value
     if !vm.is_constructor(c) {
         return Err(vm.throw_type("Promise capability requires a constructor"));
     }
-    let resolve_cell = Rc::new(RefCell::new(Value::Undefined));
-    let reject_cell = Rc::new(RefCell::new(Value::Undefined));
-    let rc = resolve_cell.clone();
-    let jc = reject_cell.clone();
+    let resolve_cell = Rooted::new(RefCell::new(Value::Undefined));
+    let reject_cell = Rooted::new(RefCell::new(Value::Undefined));
+    let rc = resolve_cell.share();
+    let jc = reject_cell.share();
     let executor = vm.new_native("", 2, move |vm, _t, a| {
         if !rc.borrow().is_undefined() || !jc.borrow().is_undefined() {
             return Err(vm.throw_type("Promise executor functions already set"));
@@ -388,8 +391,8 @@ fn perform_promise_all(
 ) -> Result<(), Value> {
     let promise_resolve = get_promise_resolve(vm, c)?;
     let iter = vm.get_iterator(iterable)?;
-    let values = Rc::new(RefCell::new(Vec::<Value>::new()));
-    let remaining = Rc::new(RefCell::new(1usize));
+    let values = Rooted::new(RefCell::new(Vec::<Value>::new()));
+    let remaining = NoGc(Rc::new(RefCell::new(1usize)));
     let mut index = 0usize;
     loop {
         match vm.iterator_step(&iter)? {
@@ -404,9 +407,13 @@ fn perform_promise_all(
                 values.borrow_mut().push(Value::Undefined);
                 let r = vm.call(promise_resolve.clone(), c.clone(), &[value]);
                 let next = close_on_err(vm, &iter, r)?;
-                let already = Rc::new(RefCell::new(false));
-                let (vc, rc, res, idx) =
-                    (values.clone(), remaining.clone(), resolve.clone(), index);
+                let already = NoGc(Rc::new(RefCell::new(false)));
+                let (vc, rc, res, idx) = (
+                    values.share(),
+                    remaining.clone(),
+                    Rooted::new(resolve.clone()),
+                    index,
+                );
                 let on_f = vm.new_native("", 1, move |vm, _t, a| {
                     if take_guard(&already) {
                         return Ok(Value::Undefined);
@@ -437,8 +444,8 @@ fn perform_promise_all_settled(
 ) -> Result<(), Value> {
     let promise_resolve = get_promise_resolve(vm, c)?;
     let iter = vm.get_iterator(iterable)?;
-    let values = Rc::new(RefCell::new(Vec::<Value>::new()));
-    let remaining = Rc::new(RefCell::new(1usize));
+    let values = Rooted::new(RefCell::new(Vec::<Value>::new()));
+    let remaining = NoGc(Rc::new(RefCell::new(1usize)));
     let mut index = 0usize;
     loop {
         match vm.iterator_step(&iter)? {
@@ -453,7 +460,7 @@ fn perform_promise_all_settled(
                 values.borrow_mut().push(Value::Undefined);
                 let r = vm.call(promise_resolve.clone(), c.clone(), &[value]);
                 let next = close_on_err(vm, &iter, r)?;
-                let already = Rc::new(RefCell::new(false));
+                let already = NoGc(Rc::new(RefCell::new(false)));
                 let make_record = |vm: &mut Vm, status: &str, key: &str, v: Value| {
                     let o = vm.new_object();
                     {
@@ -467,9 +474,9 @@ fn perform_promise_all_settled(
                     Value::Object(o)
                 };
                 let (vc, rc, res, idx, g) = (
-                    values.clone(),
+                    values.share(),
                     remaining.clone(),
-                    resolve.clone(),
+                    Rooted::new(resolve.clone()),
                     index,
                     already.clone(),
                 );
@@ -485,9 +492,9 @@ fn perform_promise_all_settled(
                     Ok(Value::Undefined)
                 });
                 let (vc, rc, res, idx, g) = (
-                    values.clone(),
+                    values.share(),
                     remaining.clone(),
-                    resolve.clone(),
+                    Rooted::new(resolve.clone()),
                     index,
                     already,
                 );
@@ -545,8 +552,8 @@ fn perform_promise_any(
 ) -> Result<(), Value> {
     let promise_resolve = get_promise_resolve(vm, c)?;
     let iter = vm.get_iterator(iterable)?;
-    let errors = Rc::new(RefCell::new(Vec::<Value>::new()));
-    let remaining = Rc::new(RefCell::new(1usize));
+    let errors = Rooted::new(RefCell::new(Vec::<Value>::new()));
+    let remaining = NoGc(Rc::new(RefCell::new(1usize)));
     let mut index = 0usize;
     loop {
         match vm.iterator_step(&iter)? {
@@ -567,11 +574,11 @@ fn perform_promise_any(
                 // already-resolved state is called every time (spec
                 // PerformPromiseAny step 8.j).
                 let (ec, rc, rej, idx, g) = (
-                    errors.clone(),
+                    errors.share(),
                     remaining.clone(),
-                    reject.clone(),
+                    Rooted::new(reject.clone()),
                     index,
-                    Rc::new(RefCell::new(false)),
+                    NoGc(Rc::new(RefCell::new(false))),
                 );
                 let on_r = vm.new_native("", 1, move |vm, _t, a| {
                     if take_guard(&g) {
@@ -600,7 +607,7 @@ fn perform_promise_any(
 fn make_aggregate_error(vm: &mut Vm, errors: Vec<Value>) -> Value {
     let ctor = vm
         .get_prop(
-            &Value::Object(vm.realm.global.clone()),
+            &Value::Object(vm.realm.global),
             &PropertyKey::str("AggregateError"),
         )
         .ok();
@@ -655,8 +662,9 @@ fn settle_one(
 fn make_resolving_functions(vm: &mut Vm, promise: &JsObject) -> (Value, Value) {
     // A single shared "already resolved" flag so the first call to either
     // resolve or reject wins and subsequent calls are no-ops (spec 27.2.1.3).
-    let already = Rc::new(RefCell::new(false));
-    let p1 = promise.clone();
+    let already = NoGc(Rc::new(RefCell::new(false)));
+    let p1 = Rooted::new(*promise);
+    let p2 = p1.share();
     let a1 = already.clone();
     let resolve = vm.new_native("", 1, move |vm, _t, args| {
         let fire = {
@@ -673,7 +681,6 @@ fn make_resolving_functions(vm: &mut Vm, promise: &JsObject) -> (Value, Value) {
         }
         Ok(Value::Undefined)
     });
-    let p2 = promise.clone();
     let a2 = already;
     let reject = vm.new_native("", 1, move |vm, _t, args| {
         let fire = {
@@ -695,13 +702,13 @@ fn make_resolving_functions(vm: &mut Vm, promise: &JsObject) -> (Value, Value) {
 
 fn promise_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if matches!(o.borrow().internal, Internal::Promise(_)) => Ok(o.clone()),
+        Value::Object(o) if matches!(o.borrow().internal, Internal::Promise(_)) => Ok(*o),
         _ => Err(vm.throw_type("Method Promise.prototype called on incompatible receiver")),
     }
 }
 
 fn install_generator(vm: &mut Vm) {
-    let proto = vm.realm.generator_proto.clone();
+    let proto = vm.realm.generator_proto;
     vm.define_method(&proto, "next", 1, |vm, this, args| {
         vm.generator_resume(&this, ResumeKind::Next, arg(args, 0))
     });
@@ -713,7 +720,7 @@ fn install_generator(vm: &mut Vm) {
     });
 
     // Async generators: next/return/throw return promises of { value, done }.
-    let aproto = vm.realm.async_generator_proto.clone();
+    let aproto = vm.realm.async_generator_proto;
     vm.define_method(&aproto, "next", 1, |vm, this, args| {
         vm.async_generator_resume(&this, ResumeKind::Next, arg(args, 0))
     });
@@ -751,12 +758,12 @@ fn install_generator(vm: &mut Vm) {
             }
             Ok(Some(result)) => {
                 let target = vm.promise_resolve(result);
-                let res2 = resolve.clone();
+                let res2 = Rooted::new(resolve.clone());
                 let on_f = vm.new_native("", 1, move |vm, _t, _a| {
                     vm.call(res2.clone(), Value::Undefined, &[Value::Undefined])?;
                     Ok(Value::Undefined)
                 });
-                let rej2 = reject.clone();
+                let rej2 = Rooted::new(reject.clone());
                 let on_r = vm.new_native("", 1, move |vm, _t, a| {
                     let e = a.first().cloned().unwrap_or(Value::Undefined);
                     vm.call(rej2.clone(), Value::Undefined, &[e])?;
@@ -768,8 +775,8 @@ fn install_generator(vm: &mut Vm) {
         Ok(Value::Object(promise))
     });
     let async_dispose = vm.realm.symbol_async_dispose.clone();
-    let async_iter_proto = vm.realm.async_iterator_proto.clone();
-    let base_iter_proto = vm.realm.iterator_proto.clone();
+    let async_iter_proto = vm.realm.async_iterator_proto;
+    let base_iter_proto = vm.realm.iterator_proto;
     vm.define_value_sym(&async_iter_proto, async_dispose, Value::Object(dispose));
 
     // %AsyncIteratorPrototype%[@@asyncIterator]() { return this }. This lives on

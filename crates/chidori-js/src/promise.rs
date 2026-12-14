@@ -16,7 +16,7 @@ use crate::vm::*;
 impl Vm {
     pub fn new_promise(&self) -> JsObject {
         self.alloc(ObjectData::new(
-            Some(self.realm.promise_proto.clone()),
+            Some(self.realm.promise_proto),
             Internal::Promise(Box::new(PromiseData {
                 state: PromiseState::Pending,
                 fulfill_reactions: Vec::new(),
@@ -48,7 +48,7 @@ impl Vm {
     pub fn promise_resolve(&mut self, v: Value) -> JsObject {
         if let Value::Object(o) = &v {
             if matches!(o.borrow().internal, Internal::Promise(_)) {
-                return o.clone();
+                return *o;
             }
         }
         let p = self.new_promise();
@@ -105,7 +105,7 @@ impl Vm {
         if let Value::Object(o) = &v {
             if matches!(o.borrow().internal, Internal::Promise(_)) {
                 if self.promise_ctor_is_intrinsic(o) {
-                    return Ok(o.clone());
+                    return Ok(*o);
                 }
                 let c = self.get_prop(&v, &PropertyKey::str("constructor"))?;
                 let is_intrinsic = matches!(
@@ -113,7 +113,7 @@ impl Vm {
                     (Value::Object(a), Some(b)) if a.same(b)
                 );
                 if is_intrinsic {
-                    return Ok(o.clone());
+                    return Ok(*o);
                 }
             }
         }
@@ -165,8 +165,8 @@ impl Vm {
                 && self.promise_ctor_is_intrinsic(o)
                 && self.promise_species_is_intrinsic()
             {
-                let target = promise.clone();
-                let t2 = promise.clone();
+                let target = *promise;
+                let t2 = *promise;
                 self.promise_then_internal(
                     o,
                     Reaction::Then {
@@ -184,14 +184,14 @@ impl Vm {
             }
             // Thenable? schedule a job.
             if self.is_callable(&then) {
-                let promise2 = promise.clone();
-                let value2 = value.clone();
-                let then2 = then.clone();
+                let promise2 = crate::gc::Rooted::new(*promise);
+                let value2 = crate::gc::Rooted::new(value.clone());
+                let then2 = crate::gc::Rooted::new(then.clone());
                 self.microtasks
-                    .push_back(Microtask::Job(Box::new(move |vm: &mut Vm| {
-                        vm.run_thenable_job(&promise2, value2, then2);
+                    .push_back(Microtask::job(move |vm: &mut Vm| {
+                        vm.run_thenable_job(&promise2, value2.clone(), then2.clone());
                         Ok(())
-                    })));
+                    }));
                 return;
             }
         }
@@ -204,8 +204,9 @@ impl Vm {
         // including the job's own "then threw" fallback — are no-ops. That is
         // what keeps `then(resolve) { resolve(); throw e; }` from rejecting an
         // already-resolved promise.
-        let already = Rc::new(RefCell::new(false));
-        let p1 = promise.clone();
+        let already = crate::gc::NoGc(Rc::new(RefCell::new(false)));
+        let p1 = crate::gc::Rooted::new(*promise);
+        let p2 = p1.share();
         let a1 = already.clone();
         let resolve = self.new_native("", 1, move |vm, _this, args| {
             if std::mem::replace(&mut *a1.borrow_mut(), true) {
@@ -215,7 +216,6 @@ impl Vm {
             vm.resolve_promise(&p1, v);
             Ok(Value::Undefined)
         });
-        let p2 = promise.clone();
         let a2 = already.clone();
         let reject = self.new_native("", 1, move |vm, _this, args| {
             if std::mem::replace(&mut *a2.borrow_mut(), true) {
@@ -225,7 +225,7 @@ impl Vm {
             vm.reject_promise(&p2, v);
             Ok(Value::Undefined)
         });
-        let reject_fn = Value::Object(reject.clone());
+        let reject_fn = Value::Object(reject);
         let r = self.call(
             then,
             thenable,
@@ -312,7 +312,7 @@ impl Vm {
     /// promise.
     pub fn promise_then(&mut self, promise: &JsObject, on_f: Value, on_r: Value) -> JsObject {
         let result = self.new_promise();
-        self.promise_then_into(promise, on_f, on_r, result.clone());
+        self.promise_then_into(promise, on_f, on_r, result);
         result
     }
 
@@ -333,7 +333,7 @@ impl Vm {
             } else {
                 None
             },
-            result_capability: result.clone(),
+            result_capability: result,
             is_reject: false,
         };
         let on_reject = Reaction::Then {
@@ -365,8 +365,13 @@ impl Vm {
         // through every suspend/resume; capture it here for the synchronous
         // first segment's terminal flow.
         let token = frame.trace_token;
-        let flow = self.run_frame(frame);
-        self.dispatch_async_flow(flow, promise.clone(), token);
+        // The body's first segment may collect when the caller allows it
+        // (an entry point, or a parked interpreter frame): the result
+        // promise is only in this local, so pin it for the run.
+        self.gc_temp_roots.push(Value::Object(promise));
+        let flow = self.run_frame_gc(frame);
+        self.gc_temp_roots.pop();
+        self.dispatch_async_flow(flow, promise, token);
         Value::Object(promise)
     }
 
@@ -391,7 +396,7 @@ impl Vm {
                             let cell = Rc::new(RefCell::new(Some(s.frame)));
                             let on_f = Reaction::AsyncResume {
                                 frame: cell.clone(),
-                                own_promise: own_promise.clone(),
+                                own_promise,
                                 is_reject: false,
                             };
                             let on_r = Reaction::AsyncResume {
@@ -442,14 +447,26 @@ impl Vm {
     /// Drain microtasks to quiescence, then report whether we completed or are
     /// blocked on the earliest-registered pending host op.
     pub fn run_jobs_until_blocked(&mut self) -> RunOutcome {
+        // Draining from a quiescent point (the embedder's driver loop) is a
+        // collectable entry: each task runs with what it needs pinned, and a
+        // due collection also runs between tasks. Draining from inside
+        // native code keeps everything blocked.
+        let entry = self.gc_block == 0 && self.gc_running_frames == 0;
+        if entry {
+            self.gc_entry_depth += 1;
+        }
         while let Some(task) = self.microtasks.pop_front() {
             self.run_microtask(task);
+            if entry && self.gc_due.get() {
+                self.maybe_collect_garbage();
+            }
         }
-        // The queue is drained and no JS frame is on the Rust stack — the
-        // natural quiescence point for automatic cycle collection. Without
-        // this, a long-lived VM with continuous churn leaks every cycle it
-        // creates unless the host calls collect_cycles by hand.
-        self.maybe_collect_cycles();
+        if entry {
+            self.gc_entry_depth -= 1;
+        }
+        // The queue is drained: collect if a collection is due and nothing
+        // else is on the Rust stack.
+        self.maybe_collect_garbage();
         if let Some((id, _)) = self.pending_host.first() {
             return RunOutcome::BlockedOnHost(*id);
         }
@@ -459,7 +476,10 @@ impl Vm {
     fn run_microtask(&mut self, task: Microtask) {
         match task {
             Microtask::Job(f) => {
+                // A Rust closure: its locals are invisible to the collector.
+                self.gc_block += 1;
                 let _ = f(self);
+                self.gc_block -= 1;
             }
             Microtask::Reaction { reaction, argument } => match reaction {
                 Reaction::Then {
@@ -469,7 +489,12 @@ impl Vm {
                 } => {
                     match handler {
                         Some(h) if self.is_callable(&h) => {
-                            match self.call(h, Value::Undefined, &[argument]) {
+                            // The dependent promise lives only in this
+                            // local while the handler runs.
+                            self.gc_temp_roots.push(Value::Object(result_capability));
+                            let r = self.call_entry(h, Value::Undefined, &[argument]);
+                            self.gc_temp_roots.pop();
+                            match r {
                                 Ok(v) => self.resolve_promise(&result_capability, v),
                                 Err(e) => self.reject_promise(&result_capability, e),
                             }
@@ -493,11 +518,18 @@ impl Vm {
                     if let Some(fr) = taken {
                         let token = fr.trace_token;
                         self.trace_resume(token);
-                        let flow = if is_reject {
-                            self.resume_frame_throw(fr, argument)
+                        let mut fr = fr;
+                        if is_reject {
+                            fr.pending_throw = Some(argument);
                         } else {
-                            self.resume_frame(fr, argument)
-                        };
+                            fr.stack.push(argument);
+                        }
+                        // Resuming an async function is the collectable path
+                        // its body runs on after the first `await`: the
+                        // frame carries everything but the result promise.
+                        self.gc_temp_roots.push(Value::Object(own_promise));
+                        let flow = self.run_frame_entry(fr);
+                        self.gc_temp_roots.pop();
                         self.dispatch_async_flow(flow, own_promise, token);
                     }
                 }
@@ -517,7 +549,7 @@ impl Vm {
             pd.host_id = Some(id);
             pd.handled = true;
         }
-        self.pending_host.insert(id, p.clone());
+        self.pending_host.insert(id, p);
         (id, p)
     }
 

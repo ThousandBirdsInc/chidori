@@ -21,7 +21,7 @@ const MAX_ARRAY_LEN: f64 = 4294967295.0;
 
 pub fn install(vm: &mut Vm) {
     install_iterator_protos(vm);
-    let proto = vm.realm.array_proto.clone();
+    let proto = vm.realm.array_proto;
     proto.borrow_mut().internal = Internal::Array(Vec::new());
 
     let ctor = vm.new_native_ctor("Array", 1, array_call, array_call);
@@ -40,7 +40,7 @@ pub fn install(vm: &mut Vm) {
             Value::Object(vm.new_array(vec![Value::Hole; len]))
         };
         let ao = match &a {
-            Value::Object(o) => o.clone(),
+            Value::Object(o) => *o,
             _ => return Err(vm.throw_type("Array.of: constructor did not return an object")),
         };
         for (k, v) in args.iter().enumerate() {
@@ -71,7 +71,7 @@ pub fn install(vm: &mut Vm) {
                 Value::Object(vm.new_array(vec![Value::Hole; len.unwrap_or(0)]))
             };
             match &a {
-                Value::Object(o) => Ok((a.clone(), o.clone())),
+                Value::Object(o) => Ok((a.clone(), *o)),
                 _ => Err(vm.throw_type("Array.from: constructor did not return an object")),
             }
         };
@@ -225,8 +225,8 @@ fn length_of(vm: &mut Vm, ov: &Value) -> Result<f64, Value> {
 /// Get the dense element vector of an array `this`, or error.
 fn dense(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if o.borrow().is_array() => Ok(o.clone()),
-        Value::Object(o) => Ok(o.clone()),
+        Value::Object(o) if o.borrow().is_array() => Ok(*o),
+        Value::Object(o) => Ok(*o),
         _ => {
             let o = vm.to_object(this)?;
             Ok(o)
@@ -240,7 +240,7 @@ fn dense(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
 /// consulted when a builtin fills its freshly created result.
 fn create_data_on(vm: &mut Vm, target: &Value, key: &PropertyKey, v: Value) -> Result<(), Value> {
     let o = match target {
-        Value::Object(o) => o.clone(),
+        Value::Object(o) => *o,
         _ => return Err(vm.throw_type("result is not an object")),
     };
     create_data_property_or_throw(vm, &o, key, v)
@@ -280,7 +280,7 @@ fn has_get_elem(vm: &mut Vm, base: &Value, idx: f64) -> Result<Option<Value>, Va
 /// spec path otherwise (see `create_data_index`).
 fn create_data_elem(vm: &mut Vm, target: &Value, idx: f64, v: Value) -> Result<(), Value> {
     let o = match target {
-        Value::Object(o) => o.clone(),
+        Value::Object(o) => *o,
         _ => return Err(vm.throw_type("result is not an object")),
     };
     if idx >= 0.0 && idx <= u32::MAX as f64 {
@@ -366,7 +366,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
                         Internal::Array(arr)
                             if arr.len() + args.len() <= crate::value::MAX_DENSE_ARRAY =>
                         {
-                            Some((arr.len() as u32, b.proto.clone()))
+                            Some((arr.len() as u32, b.proto))
                         }
                         _ => None,
                     }
@@ -1585,12 +1585,12 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
     });
     // [Symbol.iterator] = values
     let values = vm
-        .get_prop(&Value::Object(proto.clone()), &PropertyKey::str("values"))
+        .get_prop(&Value::Object(*proto), &PropertyKey::str("values"))
         .unwrap();
     // Pin the canonical `values` so the dense-iteration fast paths can
     // identity-check that `Array.prototype[@@iterator]` is still it.
     if let Value::Object(o) = &values {
-        vm.realm.array_values = Some(o.clone());
+        vm.realm.array_values = Some(*o);
     }
     let sym = vm.realm.symbol_iterator.clone();
     vm.define_value_sym(proto, sym, values);
@@ -2138,27 +2138,27 @@ fn rel_index(vm: &mut Vm, v: &Value, len: f64, default: f64) -> Result<f64, Valu
 /// prototypes and the base iterator prototype.
 fn install_iterator_protos(vm: &mut Vm) {
     // Base %IteratorPrototype% has [Symbol.iterator]() { return this }.
-    let base = vm.realm.iterator_proto.clone();
+    let base = vm.realm.iterator_proto;
     let sym = vm.realm.symbol_iterator.clone();
     let self_iter = vm.new_native("[Symbol.iterator]", 0, |_vm, this, _a| Ok(this));
     vm.define_value_sym(&base, sym, Value::Object(self_iter));
 
     for (proto, tag) in [
-        (vm.realm.array_iterator_proto.clone(), "Array Iterator"),
-        (vm.realm.string_iterator_proto.clone(), "String Iterator"),
-        (vm.realm.map_iterator_proto.clone(), "Map Iterator"),
-        (vm.realm.set_iterator_proto.clone(), "Set Iterator"),
+        (vm.realm.array_iterator_proto, "Array Iterator"),
+        (vm.realm.string_iterator_proto, "String Iterator"),
+        (vm.realm.map_iterator_proto, "Map Iterator"),
+        (vm.realm.set_iterator_proto, "Set Iterator"),
     ] {
         let next_fn = vm.new_native("next", 0, |vm, this, _args| {
             let o = match &this {
-                Value::Object(o) => o.clone(),
+                Value::Object(o) => *o,
                 _ => return Err(vm.throw_type("Iterator.next called on non-object")),
             };
             vm.builtin_iterator_next(&o)
         });
         proto.borrow_mut().own_insert(
             PropertyKey::str("next"),
-            Property::builtin(Value::Object(next_fn.clone())),
+            Property::builtin(Value::Object(next_fn)),
         );
         // Pin the canonical `next` so `Op::IteratorStepValue` can step this
         // iterator inline (see `Realm::builtin_iter_next`).

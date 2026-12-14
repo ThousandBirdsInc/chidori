@@ -1569,10 +1569,9 @@ impl RuntimeContext {
 
     /// Drop the streaming event sender, closing the channel once all other
     /// clones are gone. Used by the rust-engine path after a run completes:
-    /// the chidori-js VM can leak its heap on drop (Rc cycles, no cycle
-    /// collector), which would otherwise keep the dispatch closure — and through
-    /// it this context and the sender — alive, hanging a drain loop that waits
-    /// for the channel to close. No-op when streaming isn't in use.
+    /// a drain loop waits for the channel to close, and should not depend on
+    /// every other holder of this context having been dropped first. No-op
+    /// when streaming isn't in use.
     pub fn clear_event_sender(&self) {
         self.inner.lock().unwrap().event_sender = None;
     }

@@ -193,7 +193,7 @@ impl Vm {
     /// A fresh `ArrayBuffer` of `len` zero bytes.
     pub fn new_array_buffer(&self, len: usize) -> JsObject {
         self.alloc(ObjectData::new(
-            Some(self.realm.array_buffer_proto.clone()),
+            Some(self.realm.array_buffer_proto),
             Internal::ArrayBuffer(Some(vec![0u8; len])),
         ))
     }
@@ -212,7 +212,7 @@ impl Vm {
     /// internal slot. Both live in `props` but are hidden by `own_keys`.
     pub fn new_shared_array_buffer(&self, len: usize, max: Option<usize>) -> JsObject {
         let o = self.alloc(ObjectData::new(
-            Some(self.realm.shared_array_buffer_proto.clone()),
+            Some(self.realm.shared_array_buffer_proto),
             Internal::ArrayBuffer(Some(vec![0u8; len])),
         ));
         {

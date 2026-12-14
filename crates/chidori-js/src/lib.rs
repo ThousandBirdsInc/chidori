@@ -58,6 +58,7 @@ pub mod reg;
 pub mod regexp;
 pub mod replay;
 pub mod shape;
+pub mod threads;
 pub mod trace;
 pub mod typed_array;
 mod unicode_tables;
@@ -77,7 +78,7 @@ pub struct Engine {
     /// Passed as the entrypoint's second argument so agents written for the
     /// QuickJS convention — `agent(input, chidori)` — receive it as a parameter,
     /// in addition to it being reachable as a global.
-    chidori: Option<Value>,
+    chidori: Option<gc::Rooted<Value>>,
     /// Compile options applied to every module this engine loads (ambient
     /// import specifiers; a forced source language).
     pub module_options: compiler::ModuleOptions,
@@ -97,6 +98,11 @@ impl Default for Engine {
 /// roots from the heap, so a suspended run's continuation has to be reachable
 /// from an object the image carries; the global is a baseline object, and a
 /// property added to it rides along as an overlay.
+/// Where the `run(handler)` registrar stores the entrypoint (see
+/// [`Engine::install_entrypoint`]). Rooted: the handler stays alive, and
+/// traced, for as long as the slot does.
+pub type EntrySlot = gc::Rooted<std::cell::RefCell<Option<Value>>>;
+
 pub const ENTRY_PROMISE_GLOBAL: &str = "__chidori_entry_promise";
 
 /// A compiled, resolved module graph: the registry to evaluate, plus the entry
@@ -148,7 +154,7 @@ impl Engine {
         let func = self.vm.make_closure(std::rc::Rc::new(proto), Vec::new());
         let result = self
             .vm
-            .call(Value::Object(func), Value::Undefined, &[])
+            .call_entry(Value::Object(func), Value::Undefined, &[])
             .map_err(|e| self.vm.error_to_string(&e))?;
         let _ = self.vm.run_jobs_until_blocked();
         Ok(result)
@@ -167,7 +173,7 @@ impl Engine {
         let func = self.vm.make_closure(std::rc::Rc::new(proto), Vec::new());
         let result = self
             .vm
-            .call(Value::Object(func), Value::Undefined, &[])
+            .call_entry(Value::Object(func), Value::Undefined, &[])
             .map_err(|e| self.vm.error_to_string(&e))?;
         // Drain microtasks (promise reactions scheduled by the script).
         let _ = self.vm.run_jobs_until_blocked();
@@ -185,7 +191,7 @@ impl Engine {
         let func = self.vm.make_closure(proto, Vec::new());
         let result = self
             .vm
-            .call(Value::Object(func), Value::Undefined, &[])
+            .call_entry(Value::Object(func), Value::Undefined, &[])
             .map_err(|e| self.vm.error_to_string(&e))?;
         let _ = self.vm.run_jobs_until_blocked();
         Ok(result)
@@ -218,7 +224,7 @@ impl Engine {
         >,
     ) {
         let chidori = self.vm.new_object();
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "log", 2, move |vm, _t, args| {
                 let msg = args
@@ -240,7 +246,7 @@ impl Engine {
                 };
                 forward_effect(vm, &d, "log", payload)
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "tool", 2, move |vm, _t, args| {
                 let name = args
@@ -258,7 +264,7 @@ impl Engine {
                     serde_json::json!({ "name": name, "kwargs": kwargs }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "prompt", 2, move |vm, _t, args| {
                 let text = args
@@ -276,7 +282,7 @@ impl Engine {
                     serde_json::json!({ "text": text, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "input", 2, move |vm, _t, args| {
                 let prompt = args
@@ -294,7 +300,7 @@ impl Engine {
                     serde_json::json!({ "prompt": prompt, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         // chidori.signal(name | names[], opts) — a single listen verb: a
         // string listens for one name, an array is the fan-in form (routed to
         // the signal_any host effect, whose recorded result's `name` says
@@ -324,7 +330,7 @@ impl Engine {
                     serde_json::json!({ "name": name, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "pollSignal", 1, move |vm, _t, args| {
                 let name = args
@@ -333,7 +339,7 @@ impl Engine {
                     .unwrap_or(serde_json::Value::Null);
                 forward_effect(vm, &d, "poll_signal", serde_json::json!({ "name": name }))
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         // chidori.step(name, fn) — durable value checkpoint. Unlike the other
         // effects, the second argument is a JS callback, which cannot cross the
         // JSON dispatch boundary; instead the binding drives a two-call
@@ -424,7 +430,7 @@ impl Engine {
         // runs the callback only on a miss, then reports the settled outcome
         // through `__memoEnd`, which records one `memo` CallRecord at the
         // reserved seq.
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "__memoBegin", 1, move |vm, _t, args| {
                 let name = args
@@ -436,7 +442,7 @@ impl Engine {
                     Err(e) => Err(vm.make_error(crate::vm::ErrorKind::Error, &e)),
                 }
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "__memoEnd", 1, move |vm, _t, args| {
                 let payload = args
@@ -448,7 +454,7 @@ impl Engine {
                     Err(e) => Err(vm.make_error(crate::vm::ErrorKind::Error, &e)),
                 }
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         // chidori.mark(label, data) — a labelled trace marker in the call log.
         // (Named `mark`, not `checkpoint`: the durable value checkpoint is
         // `chidori.step`, and `checkpoint.json` is the run's call log — this
@@ -470,7 +476,7 @@ impl Engine {
                     serde_json::json!({ "label": label, "data": data }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm.define_method(&chidori, "memory", 4, move |vm, _t, args| {
             let action = args.first().map(|v| vm.to_string_lossy(v)).unwrap_or_default();
             let key = args.get(1).map(|v| vm.value_to_json(v)).unwrap_or(serde_json::Value::Null);
@@ -478,7 +484,7 @@ impl Engine {
             let opts = args.get(3).map(|v| vm.value_to_json(v)).unwrap_or(serde_json::Value::Null);
             forward_effect(vm, &d, "memory", serde_json::json!({ "action": action, "key": key, "value": value, "opts": opts }))
         });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "template", 3, move |vm, _t, args| {
                 let template = args
@@ -496,7 +502,7 @@ impl Engine {
                     serde_json::json!({ "template": template, "vars": vars }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         // The captured networking host op. There is no public `chidori.http`:
         // the base networking surface the runtime installs — `globalThis.fetch`
         // (+ `Headers`/`Request`/`Response`) and the `node:http`/`node:https`
@@ -505,7 +511,7 @@ impl Engine {
         // the same policy enforcement, approval-pause, and record/replay. It is
         // a global rather than a method on `chidori` so those polyfills and shims
         // can reach it without the host object in scope.
-        let http_global = self.vm.realm.global.clone();
+        let http_global = self.vm.realm.global;
         self.vm
             .define_method(&http_global, "__chidori_http", 2, move |vm, _t, args| {
                 let arg0 = args
@@ -523,7 +529,7 @@ impl Engine {
                     serde_json::json!({ "arg0": arg0, "arg1": arg1 }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "callAgent", 2, move |vm, _t, args| {
                 let path = args
@@ -541,7 +547,7 @@ impl Engine {
                     serde_json::json!({ "path": path, "input": input }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "branch", 2, move |vm, _t, args| {
                 let variants = args
@@ -566,7 +572,7 @@ impl Engine {
         // `lookup` results into actor handles (`.send()`/`.join()`/...);
         // these natives return the raw durable JSON.
         let actors = self.vm.new_object();
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&actors, "spawn", 3, move |vm, _t, args| {
                 let source = args
@@ -588,7 +594,7 @@ impl Engine {
                     serde_json::json!({ "source": source, "input": input, "options": options }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&actors, "send", 3, move |vm, _t, args| {
                 let to = args
@@ -610,7 +616,7 @@ impl Engine {
                     serde_json::json!({ "to": to, "name": name, "payload": payload }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&actors, "join", 2, move |vm, _t, args| {
                 let pid = args
@@ -628,7 +634,7 @@ impl Engine {
                     serde_json::json!({ "pid": pid, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&actors, "stop", 2, move |vm, _t, args| {
                 let pid = args
@@ -646,7 +652,7 @@ impl Engine {
                     serde_json::json!({ "pid": pid, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&actors, "status", 1, move |vm, _t, args| {
                 let pid = args
@@ -655,7 +661,7 @@ impl Engine {
                     .unwrap_or_default();
                 forward_effect(vm, &d, "actor_status", serde_json::json!({ "pid": pid }))
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&actors, "lookup", 1, move |vm, _t, args| {
                 let name = args
@@ -673,7 +679,7 @@ impl Engine {
         // compensations themselves execute only under an explicit rollback
         // (they are void on successful completion).
         let compensation = self.vm.new_object();
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&compensation, "register", 3, move |vm, _t, args| {
                 let name = args
@@ -704,7 +710,7 @@ impl Engine {
         // natives return the raw durable JSON; the helper script wraps spawn/
         // lookup results into handles.
         let agents = self.vm.new_object();
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&agents, "spawn", 3, move |vm, _t, args| {
                 let source = args
@@ -726,7 +732,7 @@ impl Engine {
                     serde_json::json!({ "source": source, "input": input, "options": options }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&agents, "send", 3, move |vm, _t, args| {
                 let to = args
@@ -748,7 +754,7 @@ impl Engine {
                     serde_json::json!({ "to": to, "name": name, "payload": payload }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&agents, "join", 2, move |vm, _t, args| {
                 let to = args
@@ -766,7 +772,7 @@ impl Engine {
                     serde_json::json!({ "to": to, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&agents, "stop", 2, move |vm, _t, args| {
                 let to = args
@@ -784,7 +790,7 @@ impl Engine {
                     serde_json::json!({ "to": to, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&agents, "status", 1, move |vm, _t, args| {
                 let to = args
@@ -793,7 +799,7 @@ impl Engine {
                     .unwrap_or_default();
                 forward_effect(vm, &d, "agent_status", serde_json::json!({ "to": to }))
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&agents, "lookup", 1, move |vm, _t, args| {
                 let name = args
@@ -807,7 +813,7 @@ impl Engine {
         // chidori.alarm(ms) — a durable timer: the run (or detached agent)
         // hibernates and is woken at the deadline, surviving process
         // restarts. Lowered onto the durable signal machinery host-side.
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "alarm", 1, move |vm, _t, args| {
                 let ms = args
@@ -818,7 +824,7 @@ impl Engine {
             });
         // chidori.receive stays top-level: it is the general listen verb for
         // both the run (parent-addressed messages) and actor code.
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "receive", 2, move |vm, _t, args| {
                 let names = args
@@ -836,7 +842,7 @@ impl Engine {
                     serde_json::json!({ "names": names, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "execJs", 2, move |vm, _t, args| {
                 let source = args
@@ -854,7 +860,7 @@ impl Engine {
                     serde_json::json!({ "source": source, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "execPython", 2, move |vm, _t, args| {
                 let source = args
@@ -872,7 +878,7 @@ impl Engine {
                     serde_json::json!({ "source": source, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&chidori, "execWasm", 2, move |vm, _t, args| {
                 let source = args
@@ -890,7 +896,7 @@ impl Engine {
                     serde_json::json!({ "source": source, "opts": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         // Synchronous, pure digest of a context segment chain — backs the JS
         // SDK's `Context.digest()`. Unlike the async-shaped effects above it
         // returns its value inline; the dispatcher computes a deterministic
@@ -915,7 +921,7 @@ impl Engine {
         // chidori.workspace.<action>(...) — a nested object whose methods all
         // forward the "workspace" effect tagged with their action.
         let workspace = self.vm.new_object();
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&workspace, "list", 1, move |vm, _t, args| {
                 let opts = args
@@ -929,7 +935,7 @@ impl Engine {
                     serde_json::json!({ "action": "list", "args": opts }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&workspace, "read", 1, move |vm, _t, args| {
                 let path = args
@@ -943,26 +949,26 @@ impl Engine {
                     serde_json::json!({ "action": "read", "args": { "path": path } }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm.define_method(&workspace, "write", 3, move |vm, _t, args| {
             let path = args.first().map(|v| vm.to_string_lossy(v)).unwrap_or_default();
             let content = args.get(1).map(|v| vm.to_string_lossy(v)).unwrap_or_default();
             let options = args.get(2).map(|v| vm.value_to_json(v)).unwrap_or(serde_json::Value::Null);
             forward_effect(vm, &d, "workspace", serde_json::json!({ "action": "write", "args": { "path": path, "content": content, "options": options } }))
         });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm.define_method(&workspace, "delete", 2, move |vm, _t, args| {
             let path = args.first().map(|v| vm.to_string_lossy(v)).unwrap_or_default();
             let reason = args.get(1).map(|v| vm.to_string_lossy(v));
             forward_effect(vm, &d, "workspace", serde_json::json!({ "action": "delete", "args": { "path": path, "reason": reason } }))
         });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm.define_method(&workspace, "remove", 2, move |vm, _t, args| {
             let path = args.first().map(|v| vm.to_string_lossy(v)).unwrap_or_default();
             let reason = args.get(1).map(|v| vm.to_string_lossy(v));
             forward_effect(vm, &d, "workspace", serde_json::json!({ "action": "remove", "args": { "path": path, "reason": reason } }))
         });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&workspace, "manifest", 0, move |vm, _t, _args| {
                 forward_effect(
@@ -980,7 +986,7 @@ impl Engine {
         // host boundary (the guest never holds a DB credential) and journals
         // it. `params` are bound server-side ($1,$2,…), never string-concatted.
         let app_data = self.vm.new_object();
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&app_data, "write", 2, move |vm, _t, args| {
                 let sql = args
@@ -998,7 +1004,7 @@ impl Engine {
                     serde_json::json!({ "action": "write", "sql": sql, "params": params }),
                 )
             });
-        let d = dispatch.clone();
+        let d = crate::gc::NoGc(dispatch.clone());
         self.vm
             .define_method(&app_data, "query", 2, move |vm, _t, args| {
                 let sql = args
@@ -1018,11 +1024,11 @@ impl Engine {
             });
         self.vm
             .define_value(&chidori, "appData", Value::Object(app_data));
-        let global = self.vm.realm.global.clone();
+        let global = self.vm.realm.global;
         self.vm
-            .define_value(&global, "chidori", Value::Object(chidori.clone()));
+            .define_value(&global, "chidori", Value::Object(chidori));
         // Keep a handle so the entrypoint can be invoked as `agent(input, chidori)`.
-        self.chidori = Some(Value::Object(chidori));
+        self.chidori = Some(gc::Rooted::new(Value::Object(chidori)));
     }
 
     /// Install synchronous `__chidori_*`-style native globals backed by
@@ -1041,9 +1047,9 @@ impl Engine {
             dyn Fn(&str, &serde_json::Value) -> Result<serde_json::Value, String>,
         >,
     ) {
-        let global = self.vm.realm.global.clone();
+        let global = self.vm.realm.global;
         for &(name, arity) in names {
-            let d = dispatch.clone();
+            let d = crate::gc::NoGc(dispatch.clone());
             self.vm
                 .define_method(&global, name, arity, move |vm, _t, args| {
                     let json_args = serde_json::Value::Array(
@@ -1060,10 +1066,10 @@ impl Engine {
     /// Install the `run(handler)` entrypoint registrar as a global. Call before
     /// evaluating an agent module; whatever the module passes to `run(...)` lands
     /// in the returned slot.
-    pub fn install_entrypoint(&mut self) -> std::rc::Rc<std::cell::RefCell<Option<Value>>> {
-        let slot = std::rc::Rc::new(std::cell::RefCell::new(None));
-        let captured = slot.clone();
-        let global = self.vm.realm.global.clone();
+    pub fn install_entrypoint(&mut self) -> EntrySlot {
+        let slot: EntrySlot = gc::Rooted::new(std::cell::RefCell::new(None));
+        let captured = slot.share();
+        let global = self.vm.realm.global;
         self.vm
             .define_method(&global, "run", 1, move |_vm, _t, args| {
                 *captured.borrow_mut() = args.first().cloned();
@@ -1082,7 +1088,7 @@ impl Engine {
         &mut self,
         src: &str,
         input: &serde_json::Value,
-        slot: &std::rc::Rc<std::cell::RefCell<Option<Value>>>,
+        slot: &EntrySlot,
         fallback_export: &str,
     ) -> Result<serde_json::Value, String> {
         let compiled = compiler::compile_module_with(src, None, &self.module_options)?;
@@ -1107,10 +1113,13 @@ impl Engine {
             format!("module did not call run(...) and has no `{fallback_export}` export")
         })?;
         let arg = self.vm.json_to_value(input);
-        let chidori = self.chidori.clone().unwrap_or(Value::Undefined);
+        let chidori = self
+            .chidori
+            .as_ref()
+            .map_or(Value::Undefined, |c| (**c).clone());
         let ret = self
             .vm
-            .call(handler, Value::Undefined, &[arg, chidori])
+            .call_entry(handler, Value::Undefined, &[arg, chidori])
             .map_err(|e| self.vm.error_to_string_with_stack(&e))?;
         let settled = self
             .vm
@@ -1130,7 +1139,7 @@ impl Engine {
         entry_key: &str,
         entry_src: &str,
         input: &serde_json::Value,
-        slot: &std::rc::Rc<std::cell::RefCell<Option<Value>>>,
+        slot: &EntrySlot,
         fallback_export: &str,
         load: &mut dyn FnMut(&str, &str) -> Result<(String, String), String>,
     ) -> Result<serde_json::Value, String> {
@@ -1162,7 +1171,7 @@ impl Engine {
         entry_key: &str,
         entry_src: &str,
         input: &serde_json::Value,
-        slot: &std::rc::Rc<std::cell::RefCell<Option<Value>>>,
+        slot: &EntrySlot,
         fallback_export: &str,
         load: &mut dyn FnMut(&str, &str) -> Result<(String, String), String>,
     ) -> Result<EntryOutcome, String> {
@@ -1176,7 +1185,7 @@ impl Engine {
         // The entry promise is the only handle on the continuation, and a VM
         // image roots from the *heap*, not from Rust locals — so park it on the
         // global (a baseline object, restored as an overlay) before draining.
-        let global = self.vm.realm.global.clone();
+        let global = self.vm.realm.global;
         self.vm.define_value(&global, ENTRY_PROMISE_GLOBAL, ret);
         self.finish_entry()
     }
@@ -1201,7 +1210,7 @@ impl Engine {
     /// suspended on a parked host effect. This is what a restored VM calls
     /// after resolving the op it was parked on.
     pub fn finish_entry(&mut self) -> Result<EntryOutcome, String> {
-        let global = Value::Object(self.vm.realm.global.clone());
+        let global = Value::Object(self.vm.realm.global);
         let entry = self
             .vm
             .get_prop(&global, &value::PropertyKey::str(ENTRY_PROMISE_GLOBAL))
@@ -1274,7 +1283,7 @@ impl Engine {
         &self,
         entry_rec: &std::rc::Rc<std::cell::RefCell<module::ModuleRecord>>,
         cell_of_name: &std::collections::HashMap<String, u32>,
-        slot: &std::rc::Rc<std::cell::RefCell<Option<Value>>>,
+        slot: &EntrySlot,
         fallback_export: &str,
     ) -> Result<Value, String> {
         slot.borrow()
@@ -1292,9 +1301,12 @@ impl Engine {
     /// Invoke the entrypoint as `handler(input, chidori)`.
     fn call_entry(&mut self, handler: Value, input: &serde_json::Value) -> Result<Value, String> {
         let arg = self.vm.json_to_value(input);
-        let chidori = self.chidori.clone().unwrap_or(Value::Undefined);
+        let chidori = self
+            .chidori
+            .as_ref()
+            .map_or(Value::Undefined, |c| (**c).clone());
         self.vm
-            .call(handler, Value::Undefined, &[arg, chidori])
+            .call_entry(handler, Value::Undefined, &[arg, chidori])
             .map_err(|e| self.vm.error_to_string_with_stack(&e))
     }
 

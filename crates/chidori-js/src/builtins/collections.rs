@@ -35,7 +35,7 @@ fn init_map_entries(vm: &mut Vm, target: &JsObject, init: &Value) -> Result<(), 
     // AddEntriesFromIterable: the OBSERVABLE `set` method is fetched once
     // (and must be callable — before any iteration), then invoked per entry;
     // an abrupt entry read or adder call closes the iterator.
-    let tv = Value::Object(target.clone());
+    let tv = Value::Object(*target);
     let adder = vm.get_prop(&tv, &PropertyKey::str("set"))?;
     if !vm.is_callable(&adder) {
         return Err(vm.throw_type("Map constructor: 'set' is not callable"));
@@ -79,7 +79,7 @@ fn init_set_entries(vm: &mut Vm, target: &JsObject, init: &Value) -> Result<(), 
     if init.is_nullish() {
         return Ok(());
     }
-    let tv = Value::Object(target.clone());
+    let tv = Value::Object(*target);
     let adder = vm.get_prop(&tv, &PropertyKey::str("add"))?;
     if !vm.is_callable(&adder) {
         return Err(vm.throw_type("Set constructor: 'add' is not callable"));
@@ -117,7 +117,7 @@ fn init_weak_entries(
     if init.is_nullish() {
         return Ok(());
     }
-    let tv = Value::Object(target.clone());
+    let tv = Value::Object(*target);
     let adder = vm.get_prop(&tv, &PropertyKey::str(adder_name))?;
     if !vm.is_callable(&adder) {
         return Err(vm.throw_type(&format!("'{adder_name}' is not callable")));
@@ -172,27 +172,27 @@ fn can_be_held_weakly(vm: &Vm, v: &Value) -> bool {
 
 fn weakmap_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if matches!(o.borrow().internal, Internal::WeakMap(_)) => Ok(o.clone()),
+        Value::Object(o) if matches!(o.borrow().internal, Internal::WeakMap(_)) => Ok(*o),
         _ => Err(vm.throw_type("Method WeakMap.prototype called on incompatible receiver")),
     }
 }
 
 fn weakset_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if matches!(o.borrow().internal, Internal::WeakSet(_)) => Ok(o.clone()),
+        Value::Object(o) if matches!(o.borrow().internal, Internal::WeakSet(_)) => Ok(*o),
         _ => Err(vm.throw_type("Method WeakSet.prototype called on incompatible receiver")),
     }
 }
 
 fn install_weakmap(vm: &mut Vm) {
-    let proto = vm.realm.weak_map_proto.clone();
+    let proto = vm.realm.weak_map_proto;
     let ctor = vm.new_native_ctor(
         "WeakMap",
         0,
         |vm, _t, _a| Err(vm.throw_type("Constructor WeakMap requires 'new'")),
         |vm, _t, args| {
             let m = vm.alloc(ObjectData::new(
-                Some(vm.realm.weak_map_proto.clone()),
+                Some(vm.realm.weak_map_proto),
                 Internal::WeakMap(FxIndexMap::default()),
             ));
             // AddEntriesFromIterable through the observable `set` method —
@@ -247,14 +247,14 @@ fn install_weakmap(vm: &mut Vm) {
 }
 
 fn install_weakset(vm: &mut Vm) {
-    let proto = vm.realm.weak_set_proto.clone();
+    let proto = vm.realm.weak_set_proto;
     let ctor = vm.new_native_ctor(
         "WeakSet",
         0,
         |vm, _t, _a| Err(vm.throw_type("Constructor WeakSet requires 'new'")),
         |vm, _t, args| {
             let s = vm.alloc(ObjectData::new(
-                Some(vm.realm.weak_set_proto.clone()),
+                Some(vm.realm.weak_set_proto),
                 Internal::WeakSet(FxIndexMap::default()),
             ));
             // Per-element calls through the observable `add` method.
@@ -297,14 +297,14 @@ fn install_weakset(vm: &mut Vm) {
 }
 
 fn install_map(vm: &mut Vm) {
-    let proto = vm.realm.map_proto.clone();
+    let proto = vm.realm.map_proto;
     let ctor = vm.new_native_ctor(
         "Map",
         0,
         |vm, _t, _args| Err(vm.throw_type("Constructor Map requires 'new'")),
         |vm, _t, args| {
             let m = vm.alloc(ObjectData::new(
-                Some(vm.realm.map_proto.clone()),
+                Some(vm.realm.map_proto),
                 Internal::Map(FxIndexMap::default()),
             ));
             init_map_entries(vm, &m, &arg(args, 0))?;
@@ -344,7 +344,7 @@ fn install_map(vm: &mut Vm) {
             map.insert(k, Value::Object(arr));
         }
         let m = vm.alloc(ObjectData::new(
-            Some(vm.realm.map_proto.clone()),
+            Some(vm.realm.map_proto),
             Internal::Map(map),
         ));
         Ok(Value::Object(m))
@@ -466,7 +466,7 @@ fn install_map(vm: &mut Vm) {
         ))
     });
     let entries = vm
-        .get_prop(&Value::Object(proto.clone()), &PropertyKey::str("entries"))
+        .get_prop(&Value::Object(proto), &PropertyKey::str("entries"))
         .unwrap();
     let sym = vm.realm.symbol_iterator.clone();
     vm.define_value_sym(&proto, sym, entries);
@@ -475,14 +475,14 @@ fn install_map(vm: &mut Vm) {
 }
 
 fn install_set(vm: &mut Vm) {
-    let proto = vm.realm.set_proto.clone();
+    let proto = vm.realm.set_proto;
     let ctor = vm.new_native_ctor(
         "Set",
         0,
         |vm, _t, _args| Err(vm.throw_type("Constructor Set requires 'new'")),
         |vm, _t, args| {
             let s = vm.alloc(ObjectData::new(
-                Some(vm.realm.set_proto.clone()),
+                Some(vm.realm.set_proto),
                 Internal::Set(FxIndexMap::default()),
             ));
             init_set_entries(vm, &s, &arg(args, 0))?;
@@ -776,7 +776,7 @@ fn install_set(vm: &mut Vm) {
     });
 
     let values = vm
-        .get_prop(&Value::Object(proto.clone()), &PropertyKey::str("values"))
+        .get_prop(&Value::Object(proto), &PropertyKey::str("values"))
         .unwrap();
     vm.define_value(&proto, "keys", values.clone());
     let sym = vm.realm.symbol_iterator.clone();
@@ -812,7 +812,7 @@ fn define_size_getter(vm: &mut Vm, proto: &JsObject, is_map: bool) {
         Ok(Value::Number(len as f64))
     });
     vm.define_accessor(
-        &Value::Object(proto.clone()),
+        &Value::Object(*proto),
         PropertyKey::str("size"),
         Some(Value::Object(getter)),
         None,
@@ -837,14 +837,14 @@ fn define_to_string_tag(vm: &mut Vm, proto: &JsObject, tag: &str) {
 
 fn map_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if matches!(o.borrow().internal, Internal::Map(_)) => Ok(o.clone()),
+        Value::Object(o) if matches!(o.borrow().internal, Internal::Map(_)) => Ok(*o),
         _ => Err(vm.throw_type("Method Map.prototype called on incompatible receiver")),
     }
 }
 
 fn set_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     match this {
-        Value::Object(o) if matches!(o.borrow().internal, Internal::Set(_)) => Ok(o.clone()),
+        Value::Object(o) if matches!(o.borrow().internal, Internal::Set(_)) => Ok(*o),
         _ => Err(vm.throw_type("Method Set.prototype called on incompatible receiver")),
     }
 }
@@ -859,7 +859,7 @@ fn for_each_live_set_key(
     mut f: impl FnMut(&mut Vm, Value) -> Result<bool, Value>,
 ) -> Result<(), Value> {
     let o = match set {
-        Value::Object(o) => o.clone(),
+        Value::Object(o) => *o,
         _ => return Ok(()),
     };
     let mut i = 0usize;
@@ -912,7 +912,7 @@ fn new_set(vm: &mut Vm, values: Vec<Value>) -> Value {
         map.insert(MapKey(v), ());
     }
     Value::Object(vm.alloc(ObjectData::new(
-        Some(vm.realm.set_proto.clone()),
+        Some(vm.realm.set_proto),
         Internal::Set(map),
     )))
 }
