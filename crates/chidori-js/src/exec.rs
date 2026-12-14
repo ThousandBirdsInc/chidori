@@ -1,6 +1,7 @@
 //! VM execution: the per-frame interpreter loop, binary/unary operators, and the
 //! call/construct/closure machinery.
 
+use crate::reg::REG_WINDOW;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -447,7 +448,7 @@ impl Vm {
                 return Ok(Ctl::Next);
             }
         }
-        let mut callee = self.take_frame();
+        let mut callee = self.take_frame(bf.proto.get().reg.is_some());
         callee.args.extend(caller.stack.drain(at..));
         let this = if has_this {
             caller.stack.pop().unwrap_or(Value::Undefined)
@@ -477,7 +478,7 @@ impl Vm {
     fn run_callee_parked(&mut self, caller: &mut Box<Frame>, callee: Box<Frame>) -> Flow {
         let placeholder = match self.frame_pool.pop() {
             Some(f) => f,
-            None => self.take_frame(),
+            None => self.take_frame(true),
         };
         let mine = std::mem::replace(caller, placeholder);
         self.gc_parked.push(mine);
@@ -3454,7 +3455,22 @@ impl Vm {
     /// inside the `Suspension`/generator state).
     #[inline]
     fn recycle_frame(&mut self, mut frame: Box<Frame>) {
-        if self.frame_pool.len() >= Self::VALUE_VEC_POOL_CAP {
+        // Only the registers this function addresses can be live: a pooled
+        // frame's surplus (the rest of the register window, see
+        // `run_reg_frame`) is `undefined` already and is not walked.
+        let (used, reg_tier) = {
+            let p = frame.func.proto.get();
+            match &p.reg {
+                Some(r) => ((r.num_regs as usize).max(p.num_locals as usize), true),
+                None => (p.num_locals as usize, false),
+            }
+        };
+        let pool_len = if reg_tier {
+            self.frame_pool.len()
+        } else {
+            self.stack_frame_pool.len()
+        };
+        if pool_len >= Self::VALUE_VEC_POOL_CAP {
             // Over cap: fall back to recycling the inner buffers individually.
             let stack = std::mem::take(&mut frame.stack);
             let locals = std::mem::take(&mut frame.locals);
@@ -3474,14 +3490,6 @@ impl Vm {
         // a function with the same register count skips the refill
         // entirely (`init_frame` resizes only on a length change). Nothing
         // else differs from `clear()`: no value outlives the return.
-        // Only the registers this function addresses can be live: a pooled
-        // frame's surplus (kept from a larger function, see `init_frame`) is
-        // `undefined` already and is not walked.
-        let used = {
-            let p = frame.func.proto.get();
-            let regs = p.reg.as_ref().map_or(0, |r| r.num_regs as usize);
-            regs.max(p.num_locals as usize)
-        };
         frame.func = self.dummy_bf.clone();
         debug_assert!(frame
             .locals
@@ -3544,7 +3552,11 @@ impl Vm {
         if frame.priv_env.is_some() {
             frame.priv_env = None;
         }
-        self.frame_pool.push(frame);
+        if reg_tier {
+            self.frame_pool.push(frame);
+        } else {
+            self.stack_frame_pool.push(frame);
+        }
     }
 
     /// Pull a binding cell holding `v` from the pool, or allocate a fresh one.
@@ -3596,7 +3608,7 @@ impl Vm {
         args: Vec<Value>,
         new_target: Value,
     ) -> Box<Frame> {
-        let mut f = self.take_frame();
+        let mut f = self.take_frame(bf.proto.get().reg.is_some());
         self.init_frame(&mut f, bf, this, new_target);
         let old_args = std::mem::replace(&mut f.args, args);
         self.recycle_value_vec(old_args);
@@ -3606,8 +3618,13 @@ impl Vm {
     /// Pop a scrubbed frame from the pool, or allocate a fresh (equally blank)
     /// one. Every field of a pooled frame was reset by [`Vm::recycle_frame`].
     #[inline]
-    fn take_frame(&mut self) -> Box<Frame> {
-        match self.frame_pool.pop() {
+    fn take_frame(&mut self, reg_tier: bool) -> Box<Frame> {
+        let pooled = if reg_tier {
+            self.frame_pool.pop()
+        } else {
+            self.stack_frame_pool.pop()
+        };
+        match pooled {
             Some(f) => f,
             None => Box::new(Frame {
                 func: self.dummy_bf.clone(),
@@ -4415,7 +4432,13 @@ impl Vm {
 
     #[inline]
     fn const_val(&self, frame: &Frame, idx: u32) -> Value {
-        match &frame.func.proto.consts[idx as usize] {
+        Self::const_of(&frame.func.proto.consts, idx)
+    }
+
+    /// [`Vm::const_val`] over a constant table the caller already holds.
+    #[inline]
+    fn const_of(consts: &[Const], idx: u32) -> Value {
+        match &consts[idx as usize] {
             Const::Undefined => Value::Undefined,
             Const::Null => Value::Null,
             Const::Bool(b) => Value::Bool(*b),
@@ -5692,9 +5715,23 @@ impl Vm {
         // by `init_frame`); the rest are the canonical operand slots.
         // Grow-only, like `init_frame`: a pooled frame that last served a
         // larger function keeps its longer (all-`undefined`) register file.
-        if frame.locals.len() < reg.num_regs as usize {
-            frame.locals.resize(reg.num_regs as usize, Value::Undefined);
+        if frame.locals.len() < REG_WINDOW {
+            frame.locals.resize(REG_WINDOW, Value::Undefined);
         }
+        // The register file as a fixed-size window: every register index is
+        // masked to the window (`RM`), so the compiler can prove each access
+        // in bounds and emits no check. `regify` refuses a function whose
+        // register count exceeds the window, so the mask never changes an
+        // index. The window borrows only `frame.locals`; anything that takes
+        // the whole frame ends the borrow and `win!` re-derives it.
+        const RM: usize = REG_WINDOW - 1;
+        macro_rules! win {
+            () => {
+                <&mut [Value; REG_WINDOW]>::try_from(&mut frame.locals[..REG_WINDOW])
+                    .expect("register window")
+            };
+        }
+        let mut regs = win!();
         // Budget + cooperative cancellation mirror the stack loop's
         // `counting` protocol (one predicted branch when neither is
         // installed). Each register op charges its EXACT stack-op units
@@ -5720,6 +5757,7 @@ impl Vm {
                 let t = $t as usize;
                 if t < pc && self.gc_due.get() && self.gc_block == 0 {
                     self.gc_safepoint(&frame);
+                    regs = win!();
                 }
                 pc = t;
             }};
@@ -5760,19 +5798,16 @@ impl Vm {
                 ($i:expr) => {{
                     let i = $i as usize;
                     if i & crate::reg::TAKE as usize != 0 {
-                        std::mem::replace(
-                            &mut frame.locals[i & !(crate::reg::TAKE as usize)],
-                            Value::Undefined,
-                        )
+                        std::mem::replace(&mut regs[i & RM], Value::Undefined)
                     } else {
-                        frame.locals[i].clone()
+                        regs[i & RM].clone()
                     }
                 }};
             }
             macro_rules! wr {
                 ($i:expr, $v:expr) => {{
                     let v = $v;
-                    Value::put(&mut frame.locals[$i as usize], v)
+                    Value::put(&mut regs[$i as usize & RM], v)
                 }};
             }
             // Borrow-or-take operand read for ops whose helper takes the
@@ -5785,12 +5820,12 @@ impl Vm {
                     let i = $i as usize;
                     if i & crate::reg::TAKE as usize != 0 {
                         $slot = crate::value::Taken::new(std::mem::replace(
-                            &mut frame.locals[i & !(crate::reg::TAKE as usize)],
+                            &mut regs[i & RM],
                             Value::Undefined,
                         ));
                         &*$slot
                     } else {
-                        &frame.locals[i]
+                        &regs[i & RM]
                     }
                 }};
             }
@@ -5802,7 +5837,7 @@ impl Vm {
                     let (ia, ib) = ($a as usize, $b as usize);
                     $ta = if ia & crate::reg::TAKE as usize != 0 {
                         Some(crate::value::Taken::new(std::mem::replace(
-                            &mut frame.locals[ia & !(crate::reg::TAKE as usize)],
+                            &mut regs[ia & RM],
                             Value::Undefined,
                         )))
                     } else {
@@ -5810,7 +5845,7 @@ impl Vm {
                     };
                     $tb = if ib & crate::reg::TAKE as usize != 0 {
                         Some(crate::value::Taken::new(std::mem::replace(
-                            &mut frame.locals[ib & !(crate::reg::TAKE as usize)],
+                            &mut regs[ib & RM],
                             Value::Undefined,
                         )))
                     } else {
@@ -5818,11 +5853,11 @@ impl Vm {
                     };
                     let ra: &Value = match &$ta {
                         Some(v) => v,
-                        None => &frame.locals[ia],
+                        None => &regs[ia & RM],
                     };
                     let rb: &Value = match &$tb {
                         Some(v) => v,
-                        None => &frame.locals[ib],
+                        None => &regs[ib & RM],
                     };
                     (ra, rb)
                 }};
@@ -5857,6 +5892,7 @@ impl Vm {
                     ) {
                         Ok(RegCtl::Jump(t)) => {
                             pc = t;
+                            regs = win!();
                             continue;
                         }
                         Ok(RegCtl::Return(v)) => ret!(v),
@@ -5910,13 +5946,13 @@ impl Vm {
                         .unwrap_or(Value::Undefined)
                 ),
                 ROp::TdzCheck { src } => {
-                    if matches!(frame.locals[*src as usize], Value::Uninitialized) {
+                    if matches!(regs[*src as usize & RM], Value::Uninitialized) {
                         tdz_throw!();
                     }
                 }
                 ROp::StoreLocalChecked { local, src } => {
                     let v = rd!(*src);
-                    let slot = &mut frame.locals[*local as usize];
+                    let slot = &mut regs[*local as usize & RM];
                     if matches!(slot, Value::Uninitialized) {
                         tdz_throw!();
                     }
@@ -5965,7 +6001,7 @@ impl Vm {
                     wr!(*dst, r);
                 }
                 ROp::AddK { dst, a, konst } => {
-                    let b = self.const_val(&frame, *konst);
+                    let b = Self::const_of(consts, *konst);
                     let r = tryv!(self.op_add(rd!(*a), b));
                     wr!(*dst, r);
                 }
@@ -5976,11 +6012,7 @@ impl Vm {
                     // the registers nor a release afterwards. (A consumed
                     // temp then keeps its dead Number instead of being
                     // reset — nothing reads a dead register.)
-                    const KEEP: usize = !(crate::reg::TAKE as usize);
-                    let fast = match (
-                        &frame.locals[*a as usize & KEEP],
-                        &frame.locals[*b as usize & KEEP],
-                    ) {
+                    let fast = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
                         (Value::Number(x), Value::Number(y)) => {
                             Some(number_arith_raw(*x, *y, *kind))
                         }
@@ -6004,8 +6036,7 @@ impl Vm {
                     // A Number constant is read straight off the const table
                     // (no `Value` materialization) when the operand is a
                     // Number — the `i % 7`, `i & 1023`, `x * 3` idioms.
-                    const KEEP: usize = !(crate::reg::TAKE as usize);
-                    let fast = match (&frame.locals[*a as usize & KEEP], &consts[*konst as usize]) {
+                    let fast = match (&regs[*a as usize & RM], &consts[*konst as usize]) {
                         (Value::Number(x), Const::Number(k)) => {
                             Some(number_arith_raw(*x, *k, *kind))
                         }
@@ -6026,7 +6057,7 @@ impl Vm {
                     if matches!(a, Value::Uninitialized) {
                         tdz_throw!();
                     }
-                    let b = self.const_val(&frame, *konst);
+                    let b = Self::const_of(consts, *konst);
                     let r = tryv!(self.op_add(a, b));
                     wr!(*dst, r);
                 }
@@ -6040,7 +6071,7 @@ impl Vm {
                     if matches!(a, Value::Uninitialized) {
                         tdz_throw!();
                     }
-                    let b = self.const_val(&frame, *konst);
+                    let b = Self::const_of(consts, *konst);
                     let r = tryv!(self.arith(a, b, *kind));
                     wr!(*dst, r);
                 }
@@ -6109,8 +6140,8 @@ impl Vm {
                 ROp::Cmp { cmp, dst, a, b } => {
                     let r = tryv!(self.cmp_values(
                         *cmp,
-                        &frame.locals[*a as usize],
-                        &frame.locals[*b as usize]
+                        &regs[*a as usize & RM],
+                        &regs[*b as usize & RM]
                     ));
                     wr!(*dst, Value::Bool(r));
                 }
@@ -6120,7 +6151,9 @@ impl Vm {
                     // is observable) — fall through to the fallback twin,
                     // exactly the stack tier's policy.
                     if self.op_budget.is_none() {
-                        match tryv!(self.run_kernel_op_reg(&mut frame, *kernel, *base)) {
+                        let step = self.run_kernel_op_reg(&mut frame, *kernel, *base);
+                        regs = win!();
+                        match tryv!(step) {
                             KStep::Declined => {}
                             KStep::Resume(sip) => {
                                 let at = reg
@@ -6134,35 +6167,35 @@ impl Vm {
                 }
                 ROp::Jmp { target } => jump!(*target),
                 ROp::BrTrue { src, target } => {
-                    if self.to_boolean(&frame.locals[*src as usize]) {
+                    if self.to_boolean(&regs[*src as usize & RM]) {
                         jump!(*target);
                     }
                 }
                 ROp::BrFalse { src, target } => {
-                    if !self.to_boolean(&frame.locals[*src as usize]) {
+                    if !self.to_boolean(&regs[*src as usize & RM]) {
                         jump!(*target);
                     }
                 }
                 ROp::BrFalsyKeep { src, target } => {
-                    if !self.to_boolean(&frame.locals[*src as usize]) {
+                    if !self.to_boolean(&regs[*src as usize & RM]) {
                         jump!(*target);
                     }
                 }
                 ROp::BrTruthyKeep { src, target } => {
-                    if self.to_boolean(&frame.locals[*src as usize]) {
+                    if self.to_boolean(&regs[*src as usize & RM]) {
                         jump!(*target);
                     }
                 }
                 ROp::BrNotNullishKeep { src, target } => {
-                    if !frame.locals[*src as usize].is_nullish() {
+                    if !regs[*src as usize & RM].is_nullish() {
                         jump!(*target);
                     }
                 }
                 ROp::BrNullishUndef { reg, target } => {
-                    if frame.locals[*reg as usize].is_nullish() {
+                    if regs[*reg as usize & RM].is_nullish() {
                         // An optional chain short-circuits to `undefined` even
                         // when the base was `null`.
-                        frame.locals[*reg as usize] = Value::Undefined;
+                        regs[*reg as usize & RM] = Value::Undefined;
                         jump!(*target);
                     }
                 }
@@ -6175,8 +6208,8 @@ impl Vm {
                 } => {
                     let r = tryv!(self.cmp_values(
                         *cmp,
-                        &frame.locals[*a as usize],
-                        &frame.locals[*b as usize]
+                        &regs[*a as usize & RM],
+                        &regs[*b as usize & RM]
                     ));
                     if r == *if_true {
                         jump!(*target);
@@ -6194,7 +6227,7 @@ impl Vm {
                     // — no `Value` materialized (an `Rc` bump + release per
                     // compare for a string constant, e.g. `k === "id"` on
                     // every for-in step).
-                    let r = match (*cmp, &frame.locals[*a as usize], &consts[*konst as usize]) {
+                    let r = match (*cmp, &regs[*a as usize & RM], &consts[*konst as usize]) {
                         (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
                         (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
                         (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
@@ -6205,7 +6238,7 @@ impl Vm {
                         | (CmpOp::StrictNe, Value::Number(_), Const::String(_)) => true,
                         _ => {
                             let b = const_of(consts, *konst);
-                            tryv!(self.cmp_values(*cmp, &frame.locals[*a as usize], &b))
+                            tryv!(self.cmp_values(*cmp, &regs[*a as usize & RM], &b))
                         }
                     };
                     if r == *if_true {
@@ -6221,7 +6254,7 @@ impl Vm {
                     // Total: `typeof` never throws, and the tag is one of
                     // the eight statics `Value::type_of` returns, so this
                     // is content equality of the unmaterialized compare.
-                    if (frame.locals[*src as usize].type_of() == *tag) == *br_on_eq {
+                    if (regs[*src as usize & RM].type_of() == *tag) == *br_on_eq {
                         jump!(*target);
                     }
                 }
@@ -6236,7 +6269,7 @@ impl Vm {
                     if matches!(a, Value::Uninitialized) {
                         tdz_throw!();
                     }
-                    let b = self.const_val(&frame, *konst);
+                    let b = Self::const_of(consts, *konst);
                     if tryv!(self.cmp_values(*cmp, &a, &b)) == *if_true {
                         jump!(*target);
                     }
@@ -6319,7 +6352,9 @@ impl Vm {
                         Value::Undefined
                     };
                     let r = if let Some(bf) = peek_plain_bytecode(&func_v) {
-                        self.call_direct_reg(&mut frame, *at, *argc, bf, func_v, this_v)
+                        let r = self.call_direct_reg(&mut frame, *at, *argc, bf, func_v, this_v);
+                        regs = win!();
+                        r
                     } else {
                         // Arguments MOVE out of their (dead) canonical slots
                         // into the pooled buffer — same ownership shape as the
@@ -6327,7 +6362,7 @@ impl Vm {
                         let mut args = self.take_value_vec();
                         for i in *at..*at + *argc {
                             args.push(std::mem::replace(
-                                &mut frame.locals[i as usize],
+                                &mut regs[i as usize & RM],
                                 Value::Undefined,
                             ));
                         }
@@ -6349,7 +6384,7 @@ impl Vm {
                     let args = if *argc == 0 {
                         &[]
                     } else {
-                        &frame.locals[*at as usize..(*at + *argc) as usize]
+                        &regs[*at as usize..(*at + *argc) as usize]
                     };
                     let v = tryv!(self.construct(&ctor_v, args, &ctor_v));
                     wr!(*dst, v);
@@ -6429,6 +6464,7 @@ impl Vm {
                 }
                 ROp::Closure { dst, idx } => {
                     let f = tryv!(self.closure_from_const(&frame, *idx));
+                    regs = win!();
                     wr!(*dst, f);
                 }
                 // The for-in trio and the object-literal template are glue-
@@ -6441,10 +6477,12 @@ impl Vm {
                 ROp::ForInEnumerate { dst, src } => {
                     let v = rd!(*src);
                     let idx = tryv!(self.for_in_enumerate(&mut frame, &v));
+                    regs = win!();
                     wr!(*dst, idx);
                 }
                 ROp::ForInNext { dst } => {
                     let (k, more) = self.for_in_next(&mut frame);
+                    regs = win!();
                     wr!(*dst, k);
                     wr!(*dst + 1, more);
                 }
@@ -6456,6 +6494,7 @@ impl Vm {
                 }
                 ROp::NewObjectTpl { dst, at, n, tpl } => {
                     let obj = self.new_object_from_tpl_at(&mut frame, *at, *n, *tpl);
+                    regs = win!();
                     wr!(*dst, Value::Object(obj));
                 }
                 // Everything rarer runs through the cold arm, keeping this
@@ -6463,6 +6502,7 @@ impl Vm {
                 // reason — as `step`/`step_cold`).
                 cold => {
                     tryv!(self.rstep_cold(&mut frame, reg, &proto, cold));
+                    regs = win!();
                 }
             }
         }
@@ -6913,7 +6953,7 @@ impl Vm {
                 return r;
             }
         }
-        let mut callee = self.take_frame();
+        let mut callee = self.take_frame(bf.proto.get().reg.is_some());
         for i in at..at + argc {
             callee.args.push(std::mem::replace(
                 &mut caller.locals[i as usize],

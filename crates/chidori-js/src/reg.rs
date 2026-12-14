@@ -145,6 +145,11 @@ pub struct RegProto {
 /// [`translate`] declines the rare function needing >= 0x8000 registers.
 pub const TAKE: u16 = 0x8000;
 
+/// Size of the register window the interpreter addresses without bounds
+/// checks (a power of two: indices are masked to it). A function needing
+/// more registers stays on the stack tier.
+pub const REG_WINDOW: usize = 256;
+
 /// Unary value ops sharing one register shape (`dst = op(src)`).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RUnary {
@@ -1359,7 +1364,7 @@ pub fn regify(
     }
     let num_regs = e.max_reg as u32 + 1;
     // The high bit of a register index is the operand-consume marker.
-    if num_regs >= TAKE as u32 {
+    if num_regs >= TAKE as u32 || num_regs as usize > REG_WINDOW {
         return None;
     }
     let ic = (0..e.ics)

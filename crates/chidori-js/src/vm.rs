@@ -505,6 +505,14 @@ pub struct Vm {
     /// ~400-byte struct on every round-trip.
     #[allow(clippy::vec_box)]
     pub(crate) frame_pool: Vec<Box<Frame>>,
+    /// Recycled frames of stack-tier functions (generators, async functions
+    /// and whatever the register translator declined). Kept apart from
+    /// [`Vm::frame_pool`]: a register-tier frame carries a full
+    /// `reg::REG_WINDOW` register file, a stack-tier frame an exact-size
+    /// one, and sharing a pool would shrink and regrow it on every
+    /// alternation.
+    #[allow(clippy::vec_box)]
+    pub(crate) stack_frame_pool: Vec<Box<Frame>>,
     /// Placeholder function installed in a pooled frame's `func` slot so the
     /// pool holds no live `BytecodeFunction` (whose upvalues/home object would
     /// otherwise outlive their frame). Shared, empty, never executed.
@@ -645,6 +653,7 @@ impl Vm {
             cell_pool: Vec::new(),
             dummy_cell: Rc::new(RefCell::new(Value::Undefined)),
             frame_pool: Vec::new(),
+            stack_frame_pool: Vec::new(),
             #[cfg(feature = "jit")]
             jit_enabled: false,
             kernel_regs: Vec::new(),

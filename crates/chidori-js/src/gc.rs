@@ -841,6 +841,7 @@ impl Vm {
             cell_pool,
             dummy_cell,
             frame_pool: _,
+            stack_frame_pool: _,
             dummy_bf,
             #[cfg(feature = "jit")]
                 jit_enabled: _,

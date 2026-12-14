@@ -837,3 +837,35 @@ fn translated_programs_are_wellformed() {
         });
     }
 }
+
+/// A function that needs more registers than the interpreter's fixed
+/// register window stays on the stack tier and behaves the same; one just
+/// inside the window still runs on the register tier.
+#[test]
+fn functions_larger_than_the_register_window_stay_on_the_stack_tier() {
+    fn program(locals: usize) -> String {
+        let decls: String = (0..locals)
+            .map(|i| format!("let v{i} = {i} + k;"))
+            .collect();
+        let sum: String = (0..locals).map(|i| format!("s += v{i};")).collect();
+        format!(
+            "function big(k) {{ {decls} let s = 0; {sum} return s; }} console.log(big(1), big(2));"
+        )
+    }
+    for locals in [40, 200, 300, 600] {
+        let src = program(locals);
+        assert_eq!(run(&src, true), run(&src, false), "{locals} locals");
+        let script = compile_script_regs(&src, true).expect("compiles");
+        let mut widest = 0usize;
+        let mut on_stack_tier = false;
+        walk_protos(&script, &mut |p| match &p.reg {
+            Some(r) => widest = widest.max(r.num_regs as usize),
+            None => on_stack_tier |= p.name == "big",
+        });
+        assert!(
+            widest <= chidori_js::reg::REG_WINDOW,
+            "{locals} locals: {widest}"
+        );
+        assert_eq!(on_stack_tier, locals >= 300, "{locals} locals");
+    }
+}
