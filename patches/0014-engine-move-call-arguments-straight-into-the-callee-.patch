@@ -1,0 +1,181 @@
+From c76b30787d3b3d12977ab71b4080b39244759e21 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 09:35:32 +0000
+Subject: [PATCH 14/16] engine: move call arguments straight into the callee's
+ parameter registers
+
+A direct call copied each argument into the callee frame's argument
+buffer, and the callee's first ops copied each one out again into its
+parameter register. When a function reads its arguments only through
+that leading run of loads (no `arguments`, no rest parameter, nothing
+jumping back into the run), the call now moves each argument into its
+register and enters after the run. Calls under an op budget keep the
+ordinary entry so the skipped ops' units are still charged.
+
+Applies to 85% of calls in the console bundle; short workload
+6.241 -> 6.098 G instructions (-2.3%).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 52 +++++++++++++++++++++++++++++------
+ crates/chidori-js/src/reg.rs  | 46 +++++++++++++++++++++++++++++++
+ 2 files changed, 90 insertions(+), 8 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 0da4855..bb02bf2 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3973,7 +3973,9 @@ impl Vm {
+             // under a budget. The debug-assert documents the resumed-frame
+             // invariant.
+             debug_assert!(
+-                frame.ip == 0 && frame.pending_throw.is_none() && frame.pending_return.is_none()
++                frame.ip <= reg.direct_args.as_ref().map_or(0, |d| d.len())
++                    && frame.pending_throw.is_none()
++                    && frame.pending_return.is_none()
+             );
+             self.run_reg_frame(frame, &proto, reg)
+         } else {
+@@ -5768,7 +5770,9 @@ impl Vm {
+         // `frame.func.proto.consts` was three dependent loads plus a call.
+         let consts = &proto.consts[..];
+         let num_locals = proto.num_locals as usize;
+-        let mut pc: usize = 0;
++        // A direct call that bound the parameters itself enters past the
++        // argument loads (`RegProto::direct_args`); every other entry is 0.
++        let mut pc: usize = frame.ip;
+         // Branch to `target`; a backward branch (a loop back-edge) is a
+         // safepoint. Everything live is in the frame at a branch op.
+         macro_rules! jump {
+@@ -6973,14 +6977,46 @@ impl Vm {
+             }
+         }
+         let mut callee = self.take_frame(bf.proto.get().reg.is_some());
+-        for i in at..at + argc {
+-            callee.args.push(std::mem::replace(
+-                &mut caller.locals[i as usize],
+-                Value::Undefined,
+-            ));
+-        }
+         let uses_arguments = bf.proto.uses_arguments;
+         self.init_frame(&mut callee, bf, this, Value::Undefined);
++        let direct = {
++            let Frame { func, locals, .. } = &mut *callee;
++            match func
++                .proto
++                .get()
++                .reg
++                .as_ref()
++                .and_then(|r| r.direct_args.as_deref())
++            {
++                // The arguments move straight into the parameter registers
++                // (see `RegProto::direct_args`); a missing one stays
++                // `undefined`, a surplus one is released below.
++                Some(dsts) if !uses_arguments && self.op_budget.is_none() => {
++                    for (i, dst) in (at..at + argc).zip(dsts) {
++                        let v = std::mem::replace(&mut caller.locals[i as usize], Value::Undefined);
++                        Value::put(&mut locals[*dst as usize], v);
++                    }
++                    Some(dsts.len())
++                }
++                _ => None,
++            }
++        };
++        match direct {
++            Some(bound) => {
++                callee.ip = bound;
++                for i in (at + argc).min(at + bound as u16)..at + argc {
++                    Value::put(&mut caller.locals[i as usize], Value::Undefined);
++                }
++            }
++            None => {
++                for i in at..at + argc {
++                    callee.args.push(std::mem::replace(
++                        &mut caller.locals[i as usize],
++                        Value::Undefined,
++                    ));
++                }
++            }
++        }
+         if uses_arguments {
+             if let Value::Object(o) = func_v {
+                 callee.func_obj = Some(o);
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 0eab956..d27d1a0 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -110,6 +110,16 @@ pub struct RegProto {
+     /// the canonical operand slots. `Frame.locals` is resized to this on
+     /// register-mode entry.
+     pub num_regs: u16,
++    /// Set when the function's arguments are read only by a leading run of
++    /// [`ROp::Arg`] ops, one per parameter in order: the destination
++    /// register of each. A direct call then moves the arguments straight
++    /// into those registers and enters after the run, instead of filling
++    /// the frame's argument buffer and copying each one out. `None` when
++    /// anything else can observe the arguments (`arguments`, a rest
++    /// parameter, a later or out-of-order read) or the run is a jump target.
++    /// The skipped ops carry budget units, so a call under an op budget
++    /// takes the ordinary entry and charges them as usual.
++    pub direct_args: Option<Box<[u16]>>,
+     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
+     /// indexed by the op's `ic` payload. Same key-verified discipline as
+     /// [`crate::bytecode::FuncProto::ic`].
+@@ -1385,10 +1395,12 @@ pub fn regify(
+         .iter()
+         .map(|&sip| (sip, rpc_at[sip as usize]))
+         .collect();
++    let direct_args = direct_args(&mut e.code, &kernel_resume);
+     Some(RegProto {
+         code: e.code,
+         costs: e.costs.into_boxed_slice(),
+         num_regs: num_regs as u16,
++        direct_args,
+         ic,
+         pos: rpos.into_boxed_slice(),
+         kernel_resume: kernel_resume.into_boxed_slice(),
+@@ -1396,6 +1408,40 @@ pub fn regify(
+ }
+ 
+ /// Mutable access to an op's branch target for the final remap.
++/// See [`RegProto::direct_args`].
++fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u16]>> {
++    let mut dsts = Vec::new();
++    for (i, op) in code.iter().enumerate() {
++        match op {
++            ROp::Arg { dst, idx } if *idx as usize == i => dsts.push(*dst),
++            _ => break,
++        }
++    }
++    let k = dsts.len();
++    for op in &code[k..] {
++        match op {
++            ROp::Arg { .. }
++            | ROp::RestArgs { .. }
++            | ROp::Arguments { .. }
++            | ROp::ArgsLength { .. } => return None,
++            _ => {}
++        }
++    }
++    // Nothing may re-enter the run: its ops would read an empty buffer.
++    let mut min_target = u32::MAX;
++    for op in code.iter_mut() {
++        if let ROp::PushTryHandler { catch, finally, .. } = op {
++            min_target = min_target.min(*catch).min(*finally);
++        } else if let Some(t) = rop_target_mut(op) {
++            min_target = min_target.min(*t);
++        }
++    }
++    for (_, rpc) in kernel_resume {
++        min_target = min_target.min(*rpc);
++    }
++    (min_target as usize >= k).then(|| dsts.into_boxed_slice())
++}
++
+ fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+     match op {
+         ROp::Jmp { target }
+-- 
+2.43.0
+

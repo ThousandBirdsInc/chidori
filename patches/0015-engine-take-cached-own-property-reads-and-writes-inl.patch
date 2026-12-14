@@ -1,0 +1,136 @@
+From 7154dc06c614963f1f6de0ae24a773fb23677374 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 09:35:33 +0000
+Subject: [PATCH 15/16] engine: take cached own-property reads and writes
+ inline in the register loop
+
+A named property read or write whose cache holds the receiver's own shape
+is the commonest outcome, but it was reached through the full cache
+routine and its prologue. The register loop now tests that one case
+inline and calls the routine only when it misses.
+
+Console bundle, short workload: 6.098 -> 5.887 G instructions (-3.5%).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 92 ++++++++++++++++++++++++++---------
+ 1 file changed, 68 insertions(+), 24 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index bb02bf2..c95a083 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6306,15 +6306,13 @@ impl Vm {
+                     // is the op's).
+                     let taken;
+                     let obj_ref: &Value = rref!(*obj, taken);
+-                    let v = match &consts[*name as usize] {
+-                        Const::String(n) => {
+-                            tryv!(self.ic_get_prop(obj_ref, n, reg.ic.get(*ic as usize)))
+-                        }
+-                        _ => tryv!(self.ic_get_prop(
+-                            obj_ref,
+-                            &JsString::new(""),
+-                            reg.ic.get(*ic as usize)
+-                        )),
++                    let site = reg.ic.get(*ic as usize);
++                    let v = match site.and_then(|ic| ic_own_hit(obj_ref, ic)) {
++                        Some(v) => v,
++                        None => match &consts[*name as usize] {
++                            Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
++                            _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
++                        },
+                     };
+                     wr!(*dst, v);
+                 }
+@@ -6328,21 +6326,23 @@ impl Vm {
+                     let value = rd!(*src);
+                     let taken;
+                     let obj_ref: &Value = rref!(*obj, taken);
+-                    let v = match &consts[*name as usize] {
+-                        Const::String(n) => tryv!(self.ic_set_prop(
+-                            obj_ref,
+-                            n,
+-                            value,
+-                            proto.is_strict,
+-                            reg.ic.get(*ic as usize)
+-                        )),
+-                        _ => tryv!(self.ic_set_prop(
+-                            obj_ref,
+-                            &JsString::new(""),
+-                            value,
+-                            proto.is_strict,
+-                            reg.ic.get(*ic as usize)
+-                        )),
++                    let site = reg.ic.get(*ic as usize);
++                    let v = if site.is_some_and(|ic| ic_own_store(obj_ref, ic, &value)) {
++                        value
++                    } else {
++                        let strict = proto.is_strict;
++                        match &consts[*name as usize] {
++                            Const::String(n) => {
++                                tryv!(self.ic_set_prop(obj_ref, n, value, strict, site))
++                            }
++                            _ => tryv!(self.ic_set_prop(
++                                obj_ref,
++                                &JsString::new(""),
++                                value,
++                                strict,
++                                site
++                            )),
++                        }
+                     };
+                     wr!(*dst, v);
+                 }
+@@ -10617,3 +10617,47 @@ impl Value {
+         matches!(self, Value::Object(o) if o.same(other))
+     }
+ }
++
++/// The commonest outcome of a cached named read, small enough to sit inline
++/// in the register loop: an ordinary object whose shape is the one the site
++/// last saw, holding a data property at the cached slot. Exactly the first
++/// hit [`Vm::ic_get_prop`] would take; `None` sends the read there.
++#[inline(always)]
++fn ic_own_hit(obj: &Value, ic: &crate::bytecode::IcEntry) -> Option<Value> {
++    let Value::Object(o) = obj else { return None };
++    let b = o.borrow();
++    if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
++        return None;
++    }
++    match &b.own_prop_at(ic.own_slot.get() as usize)?.kind {
++        PropertyKind::Data { value, .. } => Some(value.clone()),
++        _ => None,
++    }
++}
++
++/// The write counterpart of [`ic_own_hit`]: an ordinary object of the cached
++/// shape with a writable data property at the cached slot takes the value in
++/// place. Exactly the first hit [`Vm::ic_set_prop`] would take; `false`
++/// sends the write there.
++#[inline(always)]
++fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bool {
++    let Value::Object(o) = obj else { return false };
++    let mut b = o.borrow_mut();
++    if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
++        return false;
++    }
++    match b.own_prop_at_mut(ic.own_slot.get() as usize) {
++        Some(Property {
++            kind:
++                PropertyKind::Data {
++                    value: slot,
++                    writable: true,
++                },
++            ..
++        }) => {
++            Value::put(slot, value.clone());
++            true
++        }
++        _ => false,
++    }
++}
+-- 
+2.43.0
+

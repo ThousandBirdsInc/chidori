@@ -20,6 +20,9 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0011 | Value helpers force-inlined only in optimized builds; JS thread stack 128 → 192 MiB | Debug builds had grown from 43 to 54 KiB of native stack per JS call since 0006, aborting the host's stack-headroom test; back to 45 KiB. Release builds unaffected |
 | 0012 | Compiled scripts kept on disk, keyed by source and engine build; nested functions decoded on first use (`CHIDORI_CODE_CACHE`, `Engine::eval_with_code_cache`) | Cold load of the console bundle 37 → 7.2 ms (Bun 10.9 ms), the first phase faster than Bun. Mount and edits unchanged; about 1% more instructions at steady state (6.51 → 6.57 G) |
 | 0013 | Register-tier frames own a fixed 256-slot register file addressed without bounds checks; functions needing more registers stay on the stack tier; stack-tier frames pooled separately | 3.3% fewer instructions (6.574 → 6.354 G), output unchanged |
+| 0014 | The register loop is compiled twice, with and without the per-op budget and interrupt checks, and chosen once per call; the function's code is borrowed from the caller instead of re-referenced | 1.8% fewer instructions (6.354 → 6.241 G) |
+| 0015 | A direct call moves its arguments straight into the callee's parameter registers and enters after the argument loads, when nothing else can observe the arguments; budgeted calls keep the ordinary entry | Applies to 85% of calls; 2.3% fewer instructions (6.241 → 6.098 G) |
+| 0016 | Cached own-property reads and writes are tested inline in the register loop; the full cache routine runs only on a miss | 3.5% fewer instructions (6.098 → 5.887 G); 10.5% below 0012 in total |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

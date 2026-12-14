@@ -1,0 +1,62 @@
+From 19ab520df264ad6098ce560af3829ee6409393c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 09:36:13 +0000
+Subject: [PATCH 16/16] fixup! engine: move call arguments straight into the
+ callee's parameter registers
+
+---
+ crates/chidori-js/tests/reg.rs | 41 ++++++++++++++++++++++++++++++++++
+ 1 file changed, 41 insertions(+)
+
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index e5824cd..f10dcba 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -869,3 +869,44 @@ fn functions_larger_than_the_register_window_stay_on_the_stack_tier() {
+         assert_eq!(on_stack_tier, locals >= 300, "{locals} locals");
+     }
+ }
++
++/// Direct calls move arguments straight into parameter registers when the
++/// function reads them only through its leading argument loads. Missing,
++/// surplus and reassigned arguments, and every shape that has to fall back
++/// to the argument buffer, behave as on the stack tier.
++#[test]
++fn direct_argument_passing_matches_the_stack_tier() {
++    let src = r#"
++        function two(a, b) { return [a, b, typeof a, typeof b].join("|"); }
++        function reassign(a, b) { a = a + "!"; b = b || "dflt"; return a + b; }
++        function loopFirst(n, acc) { while (n > 0) { acc += n; n--; } return acc; }
++        function captured(a, b) { return () => a + b; }
++        function rest(a, ...more) { return a + ":" + more.join(","); }
++        function usesArguments(a) { return arguments.length + ":" + a + ":" + arguments[1]; }
++        function defaults(a, b = a + 1) { return a + b; }
++        function none() { return "none"; }
++        const big = "a string long enough to live outside the value itself";
++        for (let i = 0; i < 3; i++) {
++            console.log(two(), two(1), two(1, "x"), two(big, {}, "surplus", big + i));
++            console.log(reassign("p"), reassign("p", "q"), reassign(big, big, big));
++            console.log(loopFirst(4, 0), loopFirst(0, "s"), loopFirst());
++            console.log(captured(1, 2)(), captured("a")(), captured(big, i)());
++            console.log(rest(), rest(1), rest(1, 2, 3), usesArguments(), usesArguments(1, 2, 3));
++            console.log(defaults(1), defaults(1, 5), defaults(), none(1, 2, big));
++        }
++    "#;
++    assert_eq!(run(src, true), run(src, false));
++    let script = compile_script_regs(src, true).expect("compiles");
++    let mut direct = Vec::new();
++    walk_protos(&script, &mut |p| {
++        if let Some(r) = &p.reg {
++            direct.push((p.name.clone(), r.direct_args.as_ref().map(|d| d.len())));
++        }
++    });
++    let of = |name: &str| direct.iter().find(|(n, _)| n == name).map(|(_, d)| *d);
++    assert_eq!(of("two"), Some(Some(2)));
++    assert_eq!(of("loopFirst"), Some(Some(2)));
++    assert_eq!(of("none"), Some(Some(0)));
++    assert_eq!(of("rest"), Some(None));
++    assert_eq!(of("usesArguments"), Some(None));
++}
+-- 
+2.43.0
+
