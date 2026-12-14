@@ -1,0 +1,40 @@
+From 50febfb60319e1254e863d863667c2b69c42d628 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 17:05:45 +0000
+Subject: [PATCH] engine: inline the frame-entry chain into the direct call
+
+A direct call reached the register loop through three small functions,
+each passing the frame in and the completion back out. They are now
+inlined into their callers.
+
+Console bundle, short workload: 5.801 -> 5.775 G instructions (-0.45%).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index c95a083..1a3b0e0 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3951,6 +3951,7 @@ impl Vm {
+     /// every object handle it (and everything above it on the Rust stack,
+     /// short of an enclosing block) holds is visible to the collector:
+     /// parked frames, `gc_temp_roots`, or VM state.
++    #[inline(always)]
+     pub(crate) fn run_frame_gc(&mut self, frame: Box<Frame>) -> Flow {
+         self.gc_running_frames += 1;
+         if self.gc_due.get() && self.gc_block == 0 {
+@@ -3961,6 +3962,7 @@ impl Vm {
+         flow
+     }
+ 
++    #[inline(always)]
+     fn run_frame_tiered(&mut self, frame: Box<Frame>) -> Flow {
+         let proto = frame.func.proto.clone();
+         let flow = if let Some(reg) = &proto.reg {
+-- 
+2.43.0
+

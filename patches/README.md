@@ -26,6 +26,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0017 | Test only: direct argument passing against the stack tier (missing, surplus, reassigned and captured arguments; rest parameters and `arguments` fall back) | No change in speed |
 | 0018 | A plain call no longer writes `undefined` into a register to pass it as the receiver | 0.7% fewer instructions (5.887 → 5.846 G) |
 | 0019 | Regular expressions: the compile cache is looked up without copying its key strings, and the matcher reuses one capture buffer per search | 0.8% fewer instructions (5.846 → 5.801 G); 11.8% below 0012 in total |
+| 0020 | The frame-entry chain is inlined into the direct call | 0.45% fewer instructions (5.801 → 5.775 G); 12.2% below 0012 in total |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
