@@ -17,6 +17,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0008 | `arguments.length` / `arguments[i]` read off the frame in strict functions that use `arguments` no other way (React's `createElement`); frame recycle bounded to registers in use; smaller fixes | 5.7% fewer instructions (8.03 → 7.58 G) |
 | 0009 | Switch discriminant and caught exception kept in temps, so functions with `continue`/labelled `break` out of a `switch`, or `try/catch/finally`, reach the register tier (React's reconciler core); translator fix for code after a finalizer | 10.5% fewer instructions (7.58 → 6.78 G); full run with 0008 and 0009: 4771 → 4134 ms (−13%) |
 | 0010 | Returns clear only the registers a function used; number arithmetic reads its operands in place; property reads try the polymorphic cache before refilling the single-entry one; RegExp objects built from a cached shape | 4% fewer instructions (6.78 → 6.51 G); full run 4134 → 4210 ms in one reading, within run-to-run noise and not confirmed by a repeat |
+| 0011 | Value helpers force-inlined only in optimized builds; JS thread stack 128 → 192 MiB | Debug builds had grown from 43 to 54 KiB of native stack per JS call since 0006, aborting the host's stack-headroom test; back to 45 KiB. Release builds unaffected |
+| 0012 | Compiled scripts kept on disk, keyed by source and engine build; nested functions decoded on first use (`CHIDORI_CODE_CACHE`, `Engine::eval_with_code_cache`) | Cold load of the console bundle 37 → 7.2 ms (Bun 10.9 ms), the first phase faster than Bun. Mount and edits unchanged; about 1% more instructions at steady state (6.51 → 6.57 G) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
@@ -25,7 +27,7 @@ the Test262 gate (no regressions) and renders the same output as Bun.
 
 | Spec item | Status |
 | --- | --- |
-| Rule 1: compile a function on first call | Not done. Load is 37 ms here against Bun's 12 ms; compiling at load is most of the difference |
+| Rule 1: compile a function on first call | Not done for a first run: load is 37 ms against Bun's 11 ms, and 31 ms of it is compiling. From the second run on, the code cache (0012) loads in 7.2 ms and decodes a function only when it is first used |
 | Rule 1: detect `eval` from the syntax tree | Not done (the workload contains no `eval` text, so it does not affect these numbers) |
 | Rule 2: shape every object, closures and built-ins included | Done (0003) |
 | Rule 2: cache own, prototype-chain, getter, missing-key, string-method and property-adding accesses | Done (0003) |

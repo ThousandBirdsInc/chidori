@@ -1,0 +1,1631 @@
+From 68b9b9d1979b5fa8cad73e678cf1b2c28a92c0c4 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 07:54:17 +0000
+Subject: [PATCH] engine: keep compiled scripts on disk and decode functions on
+ first use
+
+Compiling was 31 of the 38 ms it takes to load the console bundle. A
+script's compiled form can now be kept in a directory, keyed by the
+source and by this build of the engine, and read back by a later
+process. Nested functions stay encoded until something looks inside
+them, normally their first call, so a load pays for the functions it
+runs rather than the functions it contains.
+
+Engine::eval_with_code_cache and codecache::compile_script_on_disk are
+the entry points; the example runner uses them when CHIDORI_CODE_CACHE
+names a directory. A file that is missing, damaged, from another build
+or for other source is ignored and the script compiles as before.
+CHIDORI_CODE_CACHE_STRESS=1 sends every script compile through the
+format, for running the test suites against it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ Cargo.lock                                    |  20 +-
+ crates/chidori-js/Cargo.toml                  |   4 +-
+ crates/chidori-js/bench/bench.sh              |  14 +-
+ crates/chidori-js/build.rs                    |  43 ++
+ crates/chidori-js/examples/run.rs             |   6 +-
+ crates/chidori-js/src/builtins/fundamental.rs |   2 +-
+ crates/chidori-js/src/bytecode.rs             |  55 +-
+ crates/chidori-js/src/codecache.rs            | 568 ++++++++++++++++++
+ crates/chidori-js/src/compiler.rs             |  13 +-
+ crates/chidori-js/src/exec.rs                 |  27 +-
+ crates/chidori-js/src/image.rs                |   8 +-
+ crates/chidori-js/src/jit.rs                  |   6 +-
+ crates/chidori-js/src/lib.rs                  |  19 +
+ crates/chidori-js/src/module.rs               |   4 +-
+ crates/chidori-js/src/reg.rs                  |  16 +-
+ crates/chidori-js/src/value.rs                |   6 +-
+ crates/chidori-js/src/vm.rs                   |   3 +-
+ crates/chidori-js/tests/code_cache.rs         | 143 +++++
+ 18 files changed, 885 insertions(+), 72 deletions(-)
+ create mode 100644 crates/chidori-js/build.rs
+ create mode 100644 crates/chidori-js/src/codecache.rs
+ create mode 100644 crates/chidori-js/tests/code_cache.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 6522ba8..1f79ba9 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -251,6 +251,15 @@ version = "0.22.1"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "72b3254f16251a8381aa12e40e3c4d2f0199f8c6508fbecb9d91f575e0fbb8c6"
+ 
++[[package]]
++name = "bincode"
++version = "1.3.3"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "b1f45e9417d87227c7a56d22e471c6206462cba514c7590c09aff4cf6d1ddcad"
++dependencies = [
++ "serde",
++]
++
+ [[package]]
+ name = "bitflags"
+ version = "1.3.2"
+@@ -425,6 +434,7 @@ dependencies = [
+ name = "chidori-js"
+ version = "0.5.0"
+ dependencies = [
++ "bincode",
+  "cranelift-codegen",
+  "cranelift-frontend",
+  "cranelift-jit",
+@@ -998,7 +1008,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
+ dependencies = [
+  "libc",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -2648,7 +2658,7 @@ dependencies = [
+  "once_cell",
+  "socket2",
+  "tracing",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -2931,7 +2941,7 @@ dependencies = [
+  "errno",
+  "libc",
+  "linux-raw-sys",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -3344,7 +3354,7 @@ dependencies = [
+  "getrandom 0.4.3",
+  "once_cell",
+  "rustix",
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+@@ -4017,7 +4027,7 @@ version = "0.1.11"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
+ dependencies = [
+- "windows-sys 0.52.0",
++ "windows-sys 0.61.2",
+ ]
+ 
+ [[package]]
+diff --git a/crates/chidori-js/Cargo.toml b/crates/chidori-js/Cargo.toml
+index b840b68..8a768db 100644
+--- a/crates/chidori-js/Cargo.toml
++++ b/crates/chidori-js/Cargo.toml
+@@ -66,7 +66,9 @@ miette = { version = "7", default-features = false }
+ indexmap = "2"
+ # Journal serialization + the host-effect value boundary (serde_json::Value) that
+ # matches the existing SnapshotCapableJsEngine seam.
+-serde = { version = "1", features = ["derive"] }
++serde = { version = "1", features = ["derive", "rc"] }
++# Encoding for the on-disk compiled-code cache (`src/codecache.rs`).
++bincode = "1.3"
+ serde_json = "1"
+ # Arbitrary-precision integers backing the JS BigInt primitive.
+ num-bigint = "0.5"
+diff --git a/crates/chidori-js/bench/bench.sh b/crates/chidori-js/bench/bench.sh
+index c316a17..b2e770b 100755
+--- a/crates/chidori-js/bench/bench.sh
++++ b/crates/chidori-js/bench/bench.sh
+@@ -47,6 +47,9 @@ check() { # name, command...
+   fi
+ }
+ check "chidori-js" "$chidori"
++rm -rf "$out/code-cache"
++check "chidori-js, filling the code cache" env CHIDORI_CODE_CACHE="$out/code-cache" "$chidori"
++check "chidori-js, from the code cache" env CHIDORI_CODE_CACHE="$out/code-cache" "$chidori"
+ if "$chidori" --help 2>/dev/null | grep -q -- --jit; then check "chidori-js --jit" "$chidori" --jit; fi
+ 
+ python3 - "$runs" "$out" "$chidori" <<'PY'
+@@ -60,12 +63,19 @@ def ms(cmd, env=None):
+                        env={**os.environ, **(env or {})})
+         ts.append((time.perf_counter() - t) * 1000)
+     return statistics.median(ts)
+-engines = [("Bun", ["bun"], None), ("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None)]
++# "code cache": compiled scripts kept on disk between runs (CHIDORI_CODE_CACHE);
++# the directory is filled by one untimed run of each script first.
++cache = {"CHIDORI_CODE_CACHE": os.path.join(out, "code-cache")}
++for f in ("load.js", "full.js"):
++    subprocess.run([chidori, os.path.join(out, f)], stdout=subprocess.DEVNULL, check=True,
++                   env={**os.environ, **cache})
++engines = [("Bun", ["bun"], None), ("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None),
++           ("chidori-js, code cache", [chidori], cache)]
+ rows = {"Load": "load.js", "Full run": "full.js"}
+ res = {r: [ms(cmd + [os.path.join(out, f)], env) for _, cmd, env in engines] for r, f in rows.items()}
+ res["Mount + edit"] = [f - l for f, l in zip(res["Full run"], res["Load"])]
+ print("| | " + " | ".join(n for n, _, _ in engines) + " |")
+ print("| --- |" + " --- |" * len(engines))
+ for r, vals in res.items():
+-    print(f"| {r} | " + " | ".join(f"{v:.0f} ms" for v in vals) + " |")
++    print(f"| {r} | " + " | ".join(f"{v:.1f} ms" if v < 100 else f"{v:.0f} ms" for v in vals) + " |")
+ PY
+diff --git a/crates/chidori-js/build.rs b/crates/chidori-js/build.rs
+new file mode 100644
+index 0000000..d468695
+--- /dev/null
++++ b/crates/chidori-js/build.rs
+@@ -0,0 +1,43 @@
++//! Emits `CHIDORI_JS_BUILD_ID`: a fingerprint of this crate's sources. The
++//! on-disk compiled-code cache (`src/codecache.rs`) stamps every file with
++//! it, so bytecode written by one build is never read by another.
++use std::hash::Hasher;
++use std::path::Path;
++
++fn walk(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
++    let Ok(rd) = std::fs::read_dir(dir) else {
++        return;
++    };
++    for e in rd.flatten() {
++        let p = e.path();
++        if p.is_dir() {
++            walk(&p, files);
++        } else if p.extension().is_some_and(|x| x == "rs") {
++            files.push(p);
++        }
++    }
++}
++
++fn main() {
++    println!("cargo:rerun-if-changed=src");
++    println!("cargo:rerun-if-changed=Cargo.toml");
++    let mut files = Vec::new();
++    walk(Path::new("src"), &mut files);
++    files.push("Cargo.toml".into());
++    files.sort();
++    #[allow(deprecated)]
++    let mut h = std::hash::SipHasher::new();
++    for f in &files {
++        h.write(f.to_string_lossy().as_bytes());
++        h.write(&std::fs::read(f).unwrap_or_default());
++    }
++    let features: Vec<String> = std::env::vars()
++        .filter(|(k, _)| k.starts_with("CARGO_FEATURE_"))
++        .map(|(k, _)| k)
++        .collect::<std::collections::BTreeSet<_>>()
++        .into_iter()
++        .collect();
++    h.write(features.join(",").as_bytes());
++    h.write(std::env::var("PROFILE").unwrap_or_default().as_bytes());
++    println!("cargo:rustc-env=CHIDORI_JS_BUILD_ID={:016x}", h.finish());
++}
+diff --git a/crates/chidori-js/examples/run.rs b/crates/chidori-js/examples/run.rs
+index dd0d46a..02926f6 100644
+--- a/crates/chidori-js/examples/run.rs
++++ b/crates/chidori-js/examples/run.rs
+@@ -10,7 +10,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+ fn main() {
+     let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+     let mut e = Engine::new();
+-    let result = e.eval(&src);
++    // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
++    let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
++        Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),
++        None => e.eval(&src),
++    };
+     if std::env::var_os("CHIDORI_GC_STATS").is_some() {
+         eprintln!(
+             "gc: {} collections, {} abandoned, {} objects tracked",
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 2850b90..a3d5966 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -2227,7 +2227,7 @@ fn install_function(vm: &mut Vm) {
+                 let b = o.borrow();
+                 match b.as_function() {
+                     Some(FunctionInner::Bytecode(bf)) => {
+-                        let p = &bf.proto;
++                        let p = bf.proto.get();
+                         p.source_text.zip(p.source_info.as_ref()).and_then(
+                             |((start, end), info)| info.slice(start, end).map(str::to_owned),
+                         )
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 3ab37f9..79c506d 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -11,7 +11,7 @@ use std::rc::Rc;
+ use crate::value::JsString;
+ 
+ /// A compile-time constant referenced by index from `OpLoadConst`.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub enum Const {
+     Undefined,
+     Null,
+@@ -22,7 +22,7 @@ pub enum Const {
+     /// it is a cheap clone.
+     String(JsString),
+     /// A nested function template (compiled). `OpClosure` instantiates it.
+-    Func(Rc<FuncProto>),
++    Func(crate::codecache::FuncRef),
+     /// A `BigInt` literal stored as its decimal string (parsed on load).
+     BigInt(Rc<str>),
+ }
+@@ -78,7 +78,7 @@ impl SourceInfo {
+ 
+ /// How a free variable referenced by a nested function is captured at closure
+ /// creation time.
+-#[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+ pub enum UpvalueSource {
+     /// Capture cell slot `index` from the *enclosing* frame's cell array.
+     ParentCell(u32),
+@@ -87,7 +87,7 @@ pub enum UpvalueSource {
+     ParentUpvalue(u32),
+ }
+ 
+-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum FuncKind {
+     Normal,
+     Arrow,
+@@ -149,7 +149,7 @@ impl FuncKind {
+ }
+ 
+ /// A compiled function (or the top-level script, which compiles as a function).
+-#[derive(Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Debug)]
+ pub struct FuncProto {
+     pub name: String,
+     pub code: Vec<Op>,
+@@ -210,6 +210,7 @@ pub struct FuncProto {
+     /// The compilation's shared source text + line index used to resolve
+     /// `pos` entries. `None` for synthetic protos and sources compiled
+     /// without text, which then fall back to the definition site.
++    #[serde(with = "crate::codecache::source_info")]
+     pub source_info: Option<Rc<SourceInfo>>,
+     /// Which source this function came from — the module key/path supplied to
+     /// [`crate::compiler::compile_module_labeled`] — rendered in stack frames
+@@ -263,6 +264,7 @@ pub struct FuncProto {
+     /// proto is shared across `Vm`s by the source→proto cache. Pure
+     /// performance side effect: never serialized, never observed by the
+     /// journal.
++    #[serde(with = "crate::codecache::ic_len")]
+     pub ic: Box<[IcEntry]>,
+     /// Scope snapshots for the direct-`eval` call sites in this function,
+     /// indexed by `Op::DirectEval`'s `scope` payload.
+@@ -288,6 +290,7 @@ pub struct FuncProto {
+     /// literal's static keys and a pre-built property map (placeholder
+     /// `undefined` values) that instantiation CLONES instead of re-hashing
+     /// and re-inserting every key per evaluation.
++    #[serde(with = "crate::codecache::obj_tpls")]
+     pub obj_tpls: Vec<std::rc::Rc<ObjTemplate>>,
+ }
+ 
+@@ -507,14 +510,14 @@ impl FuncProto {
+ /// (`None` for an illegal escape, which cooks to `undefined`) and the raw
+ /// strings. Used by [`Op::GetTemplateObject`] to build the cached, frozen
+ /// template object on first evaluation.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct TemplateParts {
+     pub cooked: Vec<Option<Rc<str>>>,
+     pub raw: Vec<Rc<str>>,
+ }
+ 
+ /// A local binding slot — either a plain stack slot or a heap cell (captured).
+-#[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+ pub enum Slot {
+     Local(u32),
+     Cell(u32),
+@@ -522,14 +525,14 @@ pub enum Slot {
+ 
+ /// Where a caller binding visible at a direct-`eval` call site lives in the
+ /// CALLER's frame (see [`EvalScopeDesc`]).
+-#[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+ pub enum EvalSlot {
+     Cell(u32),
+     Upvalue(u32),
+ }
+ 
+ /// The declared-name lists a script's `Op::GlobalDeclChecks` validates.
+-#[derive(Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Debug)]
+ pub struct GlobalDecls {
+     /// Script-level `let`/`const`/`class` names.
+     pub lex_names: Vec<String>,
+@@ -538,7 +541,7 @@ pub struct GlobalDecls {
+ }
+ 
+ /// One caller binding visible at a direct-`eval` call site.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct EvalBinding {
+     pub name: String,
+     pub slot: EvalSlot,
+@@ -561,7 +564,7 @@ pub struct EvalBinding {
+ }
+ 
+ /// The kind of a private class element, resolved lexically at compile time.
+-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
+ pub enum PrivKind {
+     Field,
+     Method,
+@@ -575,7 +578,7 @@ pub enum PrivKind {
+ /// direct-`eval` call site so the eval body can compile `this.#x` against the
+ /// caller's private scope (the runtime names come from the caller frame's
+ /// private environment chain).
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct EvalClassPriv {
+     /// The compile-time class id (`#name@<id>` storage-key suffix).
+     pub id: u32,
+@@ -586,7 +589,7 @@ pub struct EvalClassPriv {
+ /// runtime compiles the eval source against these bindings (they become the
+ /// eval body's upvalues, wired to the caller frame's live cells) and uses the
+ /// context flags for the spec's eval early errors and var-target selection.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct EvalScopeDesc {
+     pub bindings: Vec<EvalBinding>,
+     /// Enclosing class bodies' private names (outermost first); empty outside
+@@ -617,7 +620,7 @@ pub struct EvalScopeDesc {
+ /// Which comparison a fused [`Op::CmpBranchFalse`] performs. Each maps 1:1 to a
+ /// standalone comparison opcode and is evaluated with the identical helper, so
+ /// fusion never changes coercion or thrown-error behavior.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum CmpOp {
+     Eq,
+     Ne,
+@@ -631,7 +634,7 @@ pub enum CmpOp {
+ 
+ /// The instruction set. Jump targets are absolute indices into `code`, patched
+ /// by the compiler.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub enum Op {
+     // ---- constants / literals ----
+     LoadConst(u32),
+@@ -1325,7 +1328,7 @@ pub const KWIN_MASK: usize = KWIN - 1;
+ /// (`number_arith_raw`, `js_mod`, `to_int32`, …) so results are bit-identical
+ /// to the generic path on `Number` inputs — which the entry guard establishes
+ /// and the (closed-under-arithmetic) op set preserves.
+-#[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+ pub enum KOp {
+     /// `regs[dst] = regs[src]`
+     Mov { dst: u16, src: u16 },
+@@ -1618,7 +1621,7 @@ pub enum KOp {
+ /// the entry guard verifies each holds the very closure being invoked
+ /// (pointer identity), so a rebound/shadowed reference declines to the
+ /// generic path.
+-#[derive(Debug, Clone, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
+ pub enum SelfRefKind {
+     /// `function f() { … f() … }` — via the global binding `f`. (A
+     /// captured-cell reference is not a self-REF: callee-position upvalues
+@@ -1632,7 +1635,7 @@ pub enum SelfRefKind {
+ /// Present iff the kernel is recursive; such kernels run on the windowed
+ /// executor (`Vm::run_fn_kernel_rec`) or, under the `jit` feature, as
+ /// mutually-recursive native functions compiled against the resolved family.
+-#[derive(Debug, Clone, PartialEq)]
++#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
+ pub struct KernelRec {
+     /// Every way the body referenced the invoked function itself by NAME.
+     pub self_refs: Box<[SelfRefKind]>,
+@@ -1658,7 +1661,7 @@ pub struct KernelRec {
+ /// A numeric register's source: a frame local (read/write), a captured
+ /// upvalue cell (read-only snapshot), or — FUNCTION kernels only — a call
+ /// argument (read-only; the entry guard requires it present and a `Number`).
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum KSlot {
+     Local(u32),
+     Upvalue(u32),
+@@ -1680,7 +1683,7 @@ pub enum KSlot {
+ /// another class's (object, slot) — declining the activation otherwise.
+ /// Slot indices are stable for the activation because kernel regions
+ /// contain no calls and no property creation/deletion.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct KProp {
+     pub oslot: u16,
+     pub key: Box<str>,
+@@ -1693,7 +1696,7 @@ pub struct KProp {
+ /// region supplies — the entry guard requires the callee's function kernel
+ /// to consume no argument index at or beyond it (a shorter call would need
+ /// the generic `undefined` parameter).
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct KCallee {
+     pub source: KCalleeSrc,
+     pub min_argc: u16,
+@@ -1704,7 +1707,7 @@ pub struct KCallee {
+ /// region can rebind a global — `StoreGlobal` is not on the allowlist, and
+ /// a [`KProp`] store aimed at the same global-object property cannot pass
+ /// its own holds-a-Number entry check while this guard sees a closure.
+-#[derive(Clone, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
+ pub enum KCalleeSrc {
+     /// The closure is held in this oslot local (discovered like an array
+     /// base; in-region stores to it reject).
+@@ -1721,7 +1724,7 @@ pub enum KCalleeSrc {
+ /// from a register, an object read from an object slot, or a canonical Math
+ /// intrinsic (the entry guard proved the live values ARE the canonicals, so a
+ /// bail can reconstruct them from the realm).
+-#[derive(Clone, Copy, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
+ pub enum KShapeSlot {
+     Num(u16),
+     /// The canonical `Array.prototype.push` function object (the entry guard
+@@ -1749,7 +1752,7 @@ pub enum KShapeSlot {
+ /// global `Math` binding and each used method against the realm's canonical
+ /// objects (methods are writable — a monkeypatched `Math.max` makes the
+ /// kernel decline, it never runs the stale intrinsic).
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum KMath {
+     Abs,
+     Floor,
+@@ -1826,7 +1829,7 @@ impl KMath {
+ /// for that iteration and the kernel retries at the next back-edge arrival
+ /// (late entry: a `let x;` warming to a number on iteration 1 enters the
+ /// kernel from iteration 2).
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct Kernel {
+     pub code: Box<[KOp]>,
+     /// Numeric slots mirrored into registers `0..locals.len()`: frame locals
+@@ -1883,6 +1886,7 @@ pub struct Kernel {
+     /// observable — the native code computes bit-identical results, and a
+     /// cloned kernel simply compiles again on its own first activation.
+     #[cfg(feature = "jit")]
++    #[serde(skip)]
+     pub native: crate::jit::NativeCache,
+     /// Synthetic BATCH kernels built around this FUNCTION kernel by the
+     /// array-HOF batch driver (`jit` feature; see `crate::jit::BatchCache`),
+@@ -1890,6 +1894,7 @@ pub struct Kernel {
+     /// against exactly this kernel's proto. Empty for loop kernels and any
+     /// function kernel never used as a batchable callback.
+     #[cfg(feature = "jit")]
++    #[serde(skip)]
+     pub batch: crate::jit::BatchCache,
+     /// Named-property access classes ([`KOp::LoadProp`]/[`KOp::StoreProp`]),
+     /// entry-resolved to raw slot indices. See [`KProp`].
+diff --git a/crates/chidori-js/src/codecache.rs b/crates/chidori-js/src/codecache.rs
+new file mode 100644
+index 0000000..dc7089c
+--- /dev/null
++++ b/crates/chidori-js/src/codecache.rs
+@@ -0,0 +1,568 @@
++//! On-disk cache of compiled scripts.
++//!
++//! Compiling is most of what loading a program costs (parse, scope analysis,
++//! lowering and the register translation), and the result depends only on
++//! the source text and on this build of the engine. [`compile_script_on_disk`]
++//! therefore keeps the compiled form in a directory, keyed by both, and a
++//! later process reads it back instead of compiling again.
++//!
++//! A cache file is only ever an optimization. Anything wrong with one — a
++//! different build, a different source, a short or damaged file — makes the
++//! call compile from source as if the file were absent. Files are checksummed,
++//! and the decoder is ordinary safe Rust, so a damaged file cannot do worse
++//! than be rejected. The directory is trusted exactly as far as the source
++//! itself: whoever can write it can already choose what runs.
++
++use crate::bytecode::{FuncProto, IcEntry, ObjTemplate, SourceInfo};
++use crate::value::{JsString, Property, PropertyKey, Value};
++use std::cell::RefCell;
++use std::collections::HashMap;
++use std::hash::Hasher;
++use std::path::{Path, PathBuf};
++use std::rc::Rc;
++
++const MAGIC: &[u8; 8] = b"chdrjs\x00\x01";
++const BUILD_ID: &str = env!("CHIDORI_JS_BUILD_ID");
++/// Refuse absurd lengths in a file before allocating for them.
++const MAX_LEN: u32 = 1 << 24;
++
++thread_local! {
++    /// The decode in progress on this thread, if any.
++    static DECODE: RefCell<Option<Rc<DecodeCtx>>> = const { RefCell::new(None) };
++}
++
++/// What every function decoded from one cache file shares: the source info,
++/// and an interner so equal strings share one allocation, as they do after
++/// a compile.
++struct DecodeCtx {
++    source_info: Rc<SourceInfo>,
++    strings: RefCell<HashMap<String, JsString>>,
++    /// The functions of the file, each still encoded; a nested function is
++    /// stored as its index here.
++    table: Vec<u8>,
++    spans: Vec<(usize, usize)>,
++}
++
++impl DecodeCtx {
++    fn function(self: &Rc<Self>, index: usize) -> bincode::Result<FuncProto> {
++        let (start, end) = *self.spans.get(index).ok_or_else(|| -> bincode::Error {
++            serde::de::Error::custom("function index out of range")
++        })?;
++        let prev = DECODE.with(|st| st.replace(Some(self.clone())));
++        let proto = wire_decode(&self.table[start..end]);
++        DECODE.with(|st| *st.borrow_mut() = prev);
++        proto
++    }
++}
++
++thread_local! {
++    /// The encode in progress on this thread: the function table so far.
++    static ENCODE: RefCell<Option<Vec<Vec<u8>>>> = const { RefCell::new(None) };
++}
++
++/// A nested function inside a compiled script (`Const::Func`).
++///
++/// A compile produces these ready. A script read from the cache holds each
++/// one as its encoded bytes and decodes it the first time it is needed, so
++/// loading a program costs the functions it runs, not the functions it
++/// contains. Dereferences to the compiled function either way.
++#[derive(Clone)]
++pub struct FuncRef(Rc<FuncSlot>);
++
++struct FuncSlot {
++    ready: std::cell::OnceCell<Rc<FuncProto>>,
++    pending: RefCell<Option<(usize, Rc<DecodeCtx>)>>,
++    /// What creating a closure needs, for a function not yet decoded.
++    head: Option<FuncHead>,
++}
++
++/// The part of a function a closure is built from, stored beside its index
++/// so that creating a closure does not decode the function.
++#[derive(serde::Serialize, serde::Deserialize)]
++struct FuncHead {
++    name: String,
++    kind: crate::bytecode::FuncKind,
++    num_params: u32,
++    inherit_home: bool,
++    upvalues: Vec<crate::bytecode::UpvalueSource>,
++}
++
++impl FuncRef {
++    pub fn new(proto: Rc<FuncProto>) -> FuncRef {
++        FuncRef(Rc::new(FuncSlot {
++            ready: std::cell::OnceCell::from(proto),
++            pending: RefCell::new(None),
++            head: None,
++        }))
++    }
++
++    fn head(&self) -> Option<&FuncHead> {
++        match self.0.ready.get() {
++            Some(_) => None,
++            None => self.0.head.as_ref(),
++        }
++    }
++    /// `FuncProto::name`, without decoding.
++    pub fn name(&self) -> &str {
++        self.head()
++            .map_or_else(|| self.get().name.as_str(), |h| h.name.as_str())
++    }
++    /// `FuncProto::kind`, without decoding.
++    pub fn kind(&self) -> crate::bytecode::FuncKind {
++        self.head().map_or_else(|| self.get().kind, |h| h.kind)
++    }
++    /// `FuncProto::num_params`, without decoding.
++    pub fn num_params(&self) -> u32 {
++        self.head()
++            .map_or_else(|| self.get().num_params, |h| h.num_params)
++    }
++    /// `FuncProto::inherit_home`, without decoding.
++    pub fn inherit_home(&self) -> bool {
++        self.head()
++            .map_or_else(|| self.get().inherit_home, |h| h.inherit_home)
++    }
++    /// `FuncProto::upvalues`, without decoding.
++    pub fn upvalues(&self) -> &[crate::bytecode::UpvalueSource] {
++        self.head()
++            .map_or_else(|| self.get().upvalues.as_slice(), |h| h.upvalues.as_slice())
++    }
++    /// Whether two references name the same function.
++    pub fn ptr_eq(a: &FuncRef, b: &FuncRef) -> bool {
++        Rc::ptr_eq(&a.0, &b.0)
++    }
++
++    /// The compiled function, decoding it on first use.
++    pub fn get(&self) -> &Rc<FuncProto> {
++        self.0.ready.get_or_init(|| {
++            let (index, ctx) = self
++                .0
++                .pending
++                .borrow_mut()
++                .take()
++                .expect("a function reference is either ready or pending");
++            let proto = ctx.function(index);
++            // The whole file passed its checksum and was written by this
++            // build, so its parts decode; anything else is an engine bug.
++            Rc::new(proto.expect("checksummed compiled-code cache entry did not decode"))
++        })
++    }
++}
++
++/// A function object's hold on its compiled function
++/// (`BytecodeFunction::proto`).
++///
++/// Reading through it costs one test of a pointer the reader was loading
++/// anyway. Only a closure over a function still encoded in the cache takes
++/// the slow path, once, on the first look inside — normally its first call.
++#[derive(Clone)]
++pub struct ProtoCell {
++    ready: std::cell::OnceCell<Rc<FuncProto>>,
++    lazy: Option<FuncRef>,
++}
++
++impl ProtoCell {
++    #[inline(always)]
++    pub fn get(&self) -> &Rc<FuncProto> {
++        match self.ready.get() {
++            Some(p) => p,
++            None => self.decode(),
++        }
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn decode(&self) -> &Rc<FuncProto> {
++        self.ready.get_or_init(|| {
++            self.lazy
++                .as_ref()
++                .expect("a proto cell is either ready or lazy")
++                .get()
++                .clone()
++        })
++    }
++}
++
++impl std::ops::Deref for ProtoCell {
++    type Target = Rc<FuncProto>;
++    #[inline(always)]
++    fn deref(&self) -> &Rc<FuncProto> {
++        self.get()
++    }
++}
++
++impl From<FuncRef> for ProtoCell {
++    fn from(f: FuncRef) -> ProtoCell {
++        match f.0.ready.get() {
++            Some(p) => ProtoCell::from(p.clone()),
++            None => ProtoCell {
++                ready: std::cell::OnceCell::new(),
++                lazy: Some(f),
++            },
++        }
++    }
++}
++
++impl From<Rc<FuncProto>> for ProtoCell {
++    fn from(proto: Rc<FuncProto>) -> ProtoCell {
++        ProtoCell {
++            ready: std::cell::OnceCell::from(proto),
++            lazy: None,
++        }
++    }
++}
++
++impl From<Rc<FuncProto>> for FuncRef {
++    fn from(proto: Rc<FuncProto>) -> FuncRef {
++        FuncRef::new(proto)
++    }
++}
++
++impl std::ops::Deref for FuncRef {
++    type Target = Rc<FuncProto>;
++    fn deref(&self) -> &Rc<FuncProto> {
++        self.get()
++    }
++}
++
++impl std::fmt::Debug for FuncRef {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        match self.0.ready.get() {
++            Some(p) => p.fmt(f),
++            None => f.write_str("<function not yet decoded>"),
++        }
++    }
++}
++
++impl serde::Serialize for FuncRef {
++    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
++        // Children first, so a function's own index is known once it is done.
++        let bytes = wire_encode(self.get()).map_err(serde::ser::Error::custom)?;
++        let index = ENCODE.with(|st| {
++            st.borrow_mut().as_mut().map(|table| {
++                table.push(bytes);
++                table.len() - 1
++            })
++        });
++        let Some(index) = index else {
++            return Err(serde::ser::Error::custom("no encode in progress"));
++        };
++        let p = self.get();
++        let head = FuncHead {
++            name: p.name.clone(),
++            kind: p.kind,
++            num_params: p.num_params,
++            inherit_home: p.inherit_home,
++            upvalues: p.upvalues.clone(),
++        };
++        serde::Serialize::serialize(&(index as u32, head), s)
++    }
++}
++
++impl<'de> serde::Deserialize<'de> for FuncRef {
++    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
++        let (index, head) = <(u32, FuncHead) as serde::Deserialize>::deserialize(d)?;
++        let index = index as usize;
++        let ctx = DECODE
++            .with(|st| st.borrow().clone())
++            .ok_or_else(|| serde::de::Error::custom("no decode in progress"))?;
++        Ok(FuncRef(Rc::new(FuncSlot {
++            ready: std::cell::OnceCell::new(),
++            pending: RefCell::new(Some((index, ctx))),
++            head: Some(head),
++        })))
++    }
++}
++
++/// The byte encoding: variable-length integers, since most operands and
++/// every enum tag are small.
++fn wire() -> impl bincode::Options {
++    use bincode::Options;
++    bincode::options()
++        .with_varint_encoding()
++        .allow_trailing_bytes()
++}
++
++fn wire_encode(proto: &FuncProto) -> bincode::Result<Vec<u8>> {
++    use bincode::Options;
++    // `serialize_into`, not `serialize`: the latter first walks the value to
++    // size its buffer, and a second walk would enter every nested function
++    // in the table twice.
++    let mut out = Vec::new();
++    wire().serialize_into(&mut out, proto)?;
++    Ok(out)
++}
++
++fn wire_decode(bytes: &[u8]) -> bincode::Result<FuncProto> {
++    use bincode::Options;
++    wire().deserialize(bytes)
++}
++
++/// A fresh, empty inline-cache entry, as the compiler makes them.
++fn empty_ic() -> IcEntry {
++    IcEntry {
++        own_slot: std::cell::Cell::new(u32::MAX),
++        proto_slot: std::cell::Cell::new(u32::MAX),
++        ..IcEntry::default()
++    }
++}
++
++#[derive(serde::Serialize, serde::Deserialize)]
++enum StrWire {
++    Str(String),
++    Units(Vec<u16>),
++}
++
++impl serde::Serialize for JsString {
++    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
++        if self.is_well_formed() {
++            s.serialize_newtype_variant("StrWire", 0, "Str", self.as_str())
++        } else {
++            StrWire::Units(self.code_units().collect()).serialize(s)
++        }
++    }
++}
++
++impl<'de> serde::Deserialize<'de> for JsString {
++    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
++        Ok(match <StrWire as serde::Deserialize>::deserialize(d)? {
++            StrWire::Units(u) => JsString::from_code_units(&u),
++            StrWire::Str(s) => match DECODE.with(|st| st.borrow().clone()) {
++                Some(ctx) => {
++                    let mut strings = ctx.strings.borrow_mut();
++                    match strings.get(&s) {
++                        Some(j) => j.clone(),
++                        None => {
++                            let j = JsString::new(&s);
++                            strings.insert(s, j.clone());
++                            j
++                        }
++                    }
++                }
++                None => JsString::new(&s),
++            },
++        })
++    }
++}
++
++/// Inline caches are runtime state: only their count is stored.
++pub(crate) mod ic_len {
++    use super::*;
++    pub fn serialize<S: serde::Serializer>(v: &[IcEntry], s: S) -> Result<S::Ok, S::Error> {
++        s.serialize_u32(v.len() as u32)
++    }
++    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Box<[IcEntry]>, D::Error> {
++        let n = <u32 as serde::Deserialize>::deserialize(d)?;
++        if n > MAX_LEN {
++            return Err(serde::de::Error::custom("inline-cache count out of range"));
++        }
++        Ok((0..n).map(|_| empty_ic()).collect())
++    }
++}
++
++/// Object-literal templates are stored as their key lists; every value is
++/// the `undefined` placeholder the compiler puts there.
++pub(crate) mod obj_tpls {
++    use super::*;
++    pub fn serialize<S: serde::Serializer>(v: &[Rc<ObjTemplate>], s: S) -> Result<S::Ok, S::Error> {
++        let keys: Vec<Vec<&JsString>> = v
++            .iter()
++            .map(|t| {
++                t.map
++                    .keys()
++                    .filter_map(|k| match k {
++                        PropertyKey::Str(s) => Some(s),
++                        PropertyKey::Sym(_) => None,
++                    })
++                    .collect()
++            })
++            .collect();
++        serde::Serialize::serialize(&keys, s)
++    }
++    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
++        d: D,
++    ) -> Result<Vec<Rc<ObjTemplate>>, D::Error> {
++        let keys = <Vec<Vec<JsString>> as serde::Deserialize>::deserialize(d)?;
++        Ok(keys
++            .into_iter()
++            .map(|ks| {
++                let mut map = crate::fxhash::FxIndexMap::default();
++                map.reserve(ks.len());
++                for k in ks {
++                    map.insert(PropertyKey::Str(k), Property::data(Value::Undefined));
++                }
++                Rc::new(ObjTemplate {
++                    has_idx_keys: map.keys().any(|k| k.array_index().is_some()),
++                    map,
++                    shape_cache: Default::default(),
++                })
++            })
++            .collect())
++    }
++}
++
++/// Whether a function carries source info is stored; the info itself is
++/// rebuilt from the source and shared by every function of the decode.
++pub(crate) mod source_info {
++    use super::*;
++    pub fn serialize<S: serde::Serializer>(
++        v: &Option<Rc<SourceInfo>>,
++        s: S,
++    ) -> Result<S::Ok, S::Error> {
++        s.serialize_bool(v.is_some())
++    }
++    pub fn deserialize<'de, D: serde::Deserializer<'de>>(
++        d: D,
++    ) -> Result<Option<Rc<SourceInfo>>, D::Error> {
++        let has = <bool as serde::Deserialize>::deserialize(d)?;
++        Ok(if has {
++            DECODE.with(|st| st.borrow().as_ref().map(|ctx| ctx.source_info.clone()))
++        } else {
++            None
++        })
++    }
++}
++
++/// A `typeof` result name: stored as text, read back as the same static
++/// the compiler uses.
++pub(crate) mod typeof_tag {
++    pub fn serialize<S: serde::Serializer>(v: &&'static str, s: S) -> Result<S::Ok, S::Error> {
++        s.serialize_str(v)
++    }
++    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
++        let s = <String as serde::Deserialize>::deserialize(d)?;
++        crate::names::typeof_tag(&s).ok_or_else(|| serde::de::Error::custom("unknown typeof name"))
++    }
++}
++
++fn hash64(seed: u64, parts: &[&[u8]]) -> u64 {
++    let mut h = crate::fxhash::FxHasher::default();
++    h.write_u64(seed);
++    for p in parts {
++        h.write_u64(p.len() as u64);
++        h.write(p);
++    }
++    h.finish()
++}
++
++fn cache_path(dir: &Path, src: &str) -> PathBuf {
++    let a = hash64(
++        0x9e37_79b9_7f4a_7c15,
++        &[BUILD_ID.as_bytes(), src.as_bytes()],
++    );
++    let b = hash64(
++        0xc2b2_ae3d_27d4_eb4f,
++        &[src.as_bytes(), BUILD_ID.as_bytes()],
++    );
++    dir.join(format!("{a:016x}{b:016x}.cjs"))
++}
++
++/// Encode a compiled script for [`decode`].
++///
++/// Layout after the header: the function count, each function's length,
++/// then the functions back to back. The script itself is the last one.
++pub fn encode(proto: &FuncProto, src: &str) -> Result<Vec<u8>, String> {
++    let prev = ENCODE.with(|st| st.replace(Some(Vec::new())));
++    let root = wire_encode(proto);
++    let table = ENCODE.with(|st| std::mem::replace(&mut *st.borrow_mut(), prev));
++    let mut table = table.unwrap_or_default();
++    table.push(root.map_err(|e| e.to_string())?);
++
++    let mut body = Vec::with_capacity(table.iter().map(|f| f.len() + 4).sum::<usize>() + 4);
++    body.extend_from_slice(&(table.len() as u32).to_le_bytes());
++    for f in &table {
++        body.extend_from_slice(&(f.len() as u32).to_le_bytes());
++    }
++    for f in &table {
++        body.extend_from_slice(f);
++    }
++
++    let mut out = Vec::with_capacity(body.len() + 64);
++    out.extend_from_slice(MAGIC);
++    out.extend_from_slice(BUILD_ID.as_bytes());
++    out.extend_from_slice(&(src.len() as u64).to_le_bytes());
++    out.extend_from_slice(&hash64(1, &[src.as_bytes()]).to_le_bytes());
++    out.extend_from_slice(&hash64(2, &[&body]).to_le_bytes());
++    out.extend_from_slice(&body);
++    Ok(out)
++}
++
++/// Decode what [`encode`] produced for this same `src` under this same
++/// build. `None` for anything else. Nested functions stay encoded until
++/// first used ([`FuncRef`]).
++pub fn decode(bytes: &[u8], src: &str) -> Option<FuncProto> {
++    let rest = bytes.strip_prefix(MAGIC.as_slice())?;
++    let rest = rest.strip_prefix(BUILD_ID.as_bytes())?;
++    let (len, rest) = rest.split_first_chunk::<8>()?;
++    let (src_hash, rest) = rest.split_first_chunk::<8>()?;
++    let (body_hash, body) = rest.split_first_chunk::<8>()?;
++    if u64::from_le_bytes(*len) != src.len() as u64
++        || u64::from_le_bytes(*src_hash) != hash64(1, &[src.as_bytes()])
++        || u64::from_le_bytes(*body_hash) != hash64(2, &[body])
++    {
++        return None;
++    }
++    let (count, mut rest) = body.split_first_chunk::<4>()?;
++    let count = u32::from_le_bytes(*count);
++    if count == 0 || count > MAX_LEN {
++        return None;
++    }
++    let mut spans = Vec::with_capacity(count as usize);
++    let mut at = 0usize;
++    for _ in 0..count {
++        let (n, r) = rest.split_first_chunk::<4>()?;
++        rest = r;
++        let end = at.checked_add(u32::from_le_bytes(*n) as usize)?;
++        spans.push((at, end));
++        at = end;
++    }
++    if at != rest.len() {
++        return None;
++    }
++    let ctx = Rc::new(DecodeCtx {
++        source_info: Rc::new(SourceInfo::new(Rc::from(src))),
++        strings: RefCell::new(HashMap::new()),
++        table: rest.to_vec(),
++        spans,
++    });
++    ctx.function(count as usize - 1).ok()
++}
++
++/// As [`crate::compiler::compile_script`], keeping the compiled form in
++/// `dir` so a later process (or thread) loads it instead of compiling.
++/// Failing to read or write the cache is never an error: the script is
++/// compiled from source.
++pub fn compile_script_on_disk(src: &str, dir: &Path) -> Result<Rc<FuncProto>, String> {
++    let path = cache_path(dir, src);
++    if let Ok(bytes) = std::fs::read(&path) {
++        if let Some(proto) = decode(&bytes, src) {
++            return Ok(Rc::new(proto));
++        }
++    }
++    let proto = crate::compiler::compile_script(src)?;
++    if let Ok(bytes) = encode(&proto, src) {
++        // Write beside the target and rename, so a reader never sees a
++        // partial file and concurrent writers cannot interleave.
++        let tmp = path.with_extension(format!("tmp{}", std::process::id()));
++        if std::fs::create_dir_all(dir).is_ok()
++            && std::fs::write(&tmp, bytes).is_ok()
++            && std::fs::rename(&tmp, &path).is_err()
++        {
++            let _ = std::fs::remove_file(&tmp);
++        }
++    }
++    Ok(Rc::new(proto))
++}
++
++/// `CHIDORI_CODE_CACHE_STRESS=1`: every script compile is encoded and decoded
++/// again before it runs, so whatever executes came through the cache format,
++/// nested functions decoded on demand. A testing aid: with it set, the test
++/// suites and Test262 exercise the cache on every program they run.
++pub(crate) fn stress_round_trip(proto: FuncProto, src: &str) -> Result<FuncProto, String> {
++    static STRESS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    if !*STRESS.get_or_init(|| std::env::var_os("CHIDORI_CODE_CACHE_STRESS").is_some()) {
++        return Ok(proto);
++    }
++    let bytes = encode(&proto, src)?;
++    decode(&bytes, src)
++        .ok_or_else(|| "code cache: a script did not survive a round trip".to_string())
++}
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index d20551f..7ecde83 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -233,7 +233,8 @@ fn render_diagnostics(
+ }
+ 
+ pub fn compile_script(src: &str) -> Result<FuncProto, String> {
+-    compile_script_impl(src, false, true, true, &ScriptOptions::default())
++    let proto = compile_script_impl(src, false, true, true, &ScriptOptions::default())?;
++    crate::codecache::stress_round_trip(proto, src)
+ }
+ 
+ /// Compile a script through a thread-local source→proto cache, so repeated
+@@ -7693,7 +7694,7 @@ impl Compiler {
+         self.exit_scope();
+         let fc = self.fns.pop().unwrap();
+         let proto = self.finish(fc);
+-        let idx = self.konst(Const::Func(Rc::new(proto)));
++        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
+         self.emit(Op::Closure(idx));
+         Ok(())
+     }
+@@ -8338,7 +8339,7 @@ impl Compiler {
+         self.exit_scope();
+         let fc = self.fns.pop().unwrap();
+         let proto = self.finish(fc);
+-        let idx = self.konst(Const::Func(Rc::new(proto)));
++        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
+         self.emit(Op::Closure(idx));
+         Ok(())
+     }
+@@ -8429,7 +8430,7 @@ impl Compiler {
+         self.exit_scope();
+         let fc = self.fns.pop().unwrap();
+         let proto = self.finish(fc);
+-        let idx = self.konst(Const::Func(Rc::new(proto)));
++        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
+         self.emit(Op::Closure(idx));
+         Ok(())
+     }
+@@ -8639,7 +8640,7 @@ impl Compiler {
+         self.exit_scope();
+         let fc = self.fns.pop().unwrap();
+         let proto = self.finish(fc);
+-        let idx = self.konst(Const::Func(Rc::new(proto)));
++        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
+         self.emit(Op::Closure(idx));
+         Ok(())
+     }
+@@ -8689,7 +8690,7 @@ impl Compiler {
+         self.exit_scope();
+         let fc = self.fns.pop().unwrap();
+         let proto = self.finish(fc);
+-        let idx = self.konst(Const::Func(Rc::new(proto)));
++        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
+         self.emit(Op::Closure(idx)); // [ctor, block]
+         self.emit(Op::SetHomeObjectAt(1));
+         self.emit(Op::LoadCell(ctor_cell)); // [ctor, block, ctor(this)]
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 60b30c1..8525534 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3309,7 +3309,7 @@ impl Vm {
+ 
+     fn make_arguments_object_impl(&mut self, frame: &Frame) -> Value {
+         let map: Vec<Option<Rc<RefCell<Value>>>> = {
+-            let p = &frame.func.proto;
++            let p = frame.func.proto.get();
+             if p.mapped_param_cells.is_empty() {
+                 Vec::new()
+             } else {
+@@ -3371,7 +3371,7 @@ impl Vm {
+         );
+         // callee: mapped (sloppy + simple parameter list) exposes the function;
+         // unmapped poisons it with the %ThrowTypeError% accessor.
+-        let p = &frame.func.proto;
++        let p = frame.func.proto.get();
+         let simple_params = !p.has_rest
+             && (p.num_params as usize) == p.param_names.len()
+             && p.param_names.iter().all(|n| !n.is_empty());
+@@ -3478,7 +3478,7 @@ impl Vm {
+         // frame's surplus (kept from a larger function, see `init_frame`) is
+         // `undefined` already and is not walked.
+         let used = {
+-            let p = &frame.func.proto;
++            let p = frame.func.proto.get();
+             let regs = p.reg.as_ref().map_or(0, |r| r.num_regs as usize);
+             regs.max(p.num_locals as usize)
+         };
+@@ -3649,7 +3649,7 @@ impl Vm {
+         new_target: Value,
+     ) {
+         f.ip = 0;
+-        let proto = &bf.proto;
++        let proto = bf.proto.get();
+         // Only the leading slots up to the last live cell (`cells_live`); a
+         // localized index among them gets the shared never-read placeholder.
+         for i in 0..proto.cells_live as usize {
+@@ -4326,7 +4326,7 @@ impl Vm {
+             upvalues.push(cell);
+         }
+         let bf = Rc::new(BytecodeFunction {
+-            proto: Rc::new(compiled.proto),
++            proto: Rc::new(compiled.proto).into(),
+             upvalues,
+             home_object: frame.func.home_object,
+             is_class_ctor: false,
+@@ -5059,14 +5059,14 @@ impl Vm {
+             _ => return Err(self.throw_type("internal: bad closure const")),
+         };
+         let upvalues = proto
+-            .upvalues
++            .upvalues()
+             .iter()
+             .map(|src| match src {
+                 UpvalueSource::ParentCell(idx) => frame.cells[*idx as usize].clone(),
+                 UpvalueSource::ParentUpvalue(idx) => frame.func.upvalues[*idx as usize].clone(),
+             })
+             .collect();
+-        let inherit_home = proto.kind.is_arrow() || proto.inherit_home;
++        let inherit_home = proto.kind().is_arrow() || proto.inherit_home();
+         let f = self.make_closure(proto, upvalues);
+         // Capture the active with-scope chain (closures defined inside
+         // `with` resolve free identifiers against it after the block)
+@@ -8965,16 +8965,17 @@ impl Vm {
+ 
+     pub fn make_closure(
+         &self,
+-        proto: Rc<crate::bytecode::FuncProto>,
++        proto: impl Into<crate::codecache::FuncRef>,
+         upvalues: Vec<Rc<RefCell<Value>>>,
+     ) -> JsObject {
++        let proto: crate::codecache::FuncRef = proto.into();
+         // `num_params` already holds ExpectedArgumentCount (leading params before
+         // the first default/rest), so it is the function's `length` directly.
+-        let length = proto.num_params;
+-        let name = proto.name.clone();
+-        let kind = proto.kind;
++        let length = proto.num_params();
++        let name = proto.name().to_string();
++        let kind = proto.kind();
+         let bf = Rc::new(BytecodeFunction {
+-            proto,
++            proto: proto.into(),
+             upvalues,
+             home_object: None,
+             is_class_ctor: kind.is_class_ctor(),
+@@ -9697,7 +9698,7 @@ fn js_mod_slow(a: f64, b: f64) -> f64 {
+ }
+ 
+ /// Binary arithmetic/bitwise operations dispatched by kind (Number or BigInt).
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum ArithKind {
+     Sub,
+     Mul,
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index a8344c0..f7ac77c 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -181,7 +181,7 @@ fn index_protos(root: &Rc<FuncProto>, unit: u32) -> HashMap<usize, ProtoRef> {
+             if let Const::Func(child) = k {
+                 let mut child_path = path.clone();
+                 child_path.push(i as u32);
+-                stack.push((child.clone(), child_path));
++                stack.push((child.get().clone(), child_path));
+             }
+         }
+     }
+@@ -192,7 +192,7 @@ fn resolve_proto(root: &Rc<FuncProto>, path: &[u32]) -> Option<Rc<FuncProto>> {
+     let mut cur = root.clone();
+     for step in path {
+         let next = match cur.consts.get(*step as usize) {
+-            Some(Const::Func(f)) => f.clone(),
++            Some(Const::Func(f)) => f.get().clone(),
+             _ => return None,
+         };
+         cur = next;
+@@ -223,7 +223,7 @@ fn unit_digest(root: &Rc<FuncProto>) -> u64 {
+                 Const::Func(child) => {
+                     h.u8(1);
+                     h.u32(i as u32);
+-                    stack.push(child.clone());
++                    stack.push(child.get().clone());
+                 }
+                 Const::String(s) => {
+                     h.u8(2);
+@@ -2185,7 +2185,7 @@ impl<'a> Decoder<'a> {
+             None => None,
+         };
+         let bf = Rc::new(BytecodeFunction {
+-            proto,
++            proto: proto.into(),
+             upvalues,
+             home_object,
+             is_class_ctor: img.is_class_ctor,
+diff --git a/crates/chidori-js/src/jit.rs b/crates/chidori-js/src/jit.rs
+index 3d24887..d90fe2d 100644
+--- a/crates/chidori-js/src/jit.rs
++++ b/crates/chidori-js/src/jit.rs
+@@ -859,7 +859,7 @@ pub(crate) fn native_for_loop(
+     let native = k.native.get_or_init(|| {
+         let specs: Vec<(Rc<crate::bytecode::FuncProto>, u32)> = callee_bfs
+             .iter()
+-            .map(|(bf, wb)| (bf.proto.clone(), *wb))
++            .map(|(bf, wb)| (bf.proto.get().clone(), *wb))
+             .collect();
+         match compile(k, &specs, elem_kinds, entry_regs) {
+             Some(n) => {
+@@ -909,7 +909,7 @@ pub(crate) fn native_for_batch(
+     let native = k.native.get_or_init(|| {
+         let specs: Vec<(Rc<crate::bytecode::FuncProto>, u32)> = callee_bfs
+             .iter()
+-            .map(|(bf, wb)| (bf.proto.clone(), *wb))
++            .map(|(bf, wb)| (bf.proto.get().clone(), *wb))
+             .collect();
+         match compile_inner(k, &specs, elem_kinds, &[], bool_ret_callees, true) {
+             Some(n) => {
+@@ -1768,7 +1768,7 @@ fn compile_family(fam: &crate::exec::RecFamily) -> Option<NativeKernel> {
+     Some(NativeKernel(Rc::new(Compiled {
+         module: Some(module),
+         entry,
+-        callees: fam.funcs.iter().map(|f| f.proto.clone()).collect(),
++        callees: fam.funcs.iter().map(|f| f.proto.get().clone()).collect(),
+         family_map: fam.callee_map.clone(),
+         min_regs: KWIN,
+     })))
+diff --git a/crates/chidori-js/src/lib.rs b/crates/chidori-js/src/lib.rs
+index 618bba1..2a80e41 100644
+--- a/crates/chidori-js/src/lib.rs
++++ b/crates/chidori-js/src/lib.rs
+@@ -24,6 +24,7 @@
+ 
+ pub mod builtins;
+ pub mod bytecode;
++pub mod codecache;
+ pub mod compiler;
+ pub mod convert;
+ pub mod dom;
+@@ -197,6 +198,24 @@ impl Engine {
+         Ok(result)
+     }
+ 
++    /// As [`Engine::eval`], keeping the compiled script in `cache_dir` so a
++    /// later process loads it instead of compiling
++    /// ([`codecache::compile_script_on_disk`]).
++    pub fn eval_with_code_cache(
++        &mut self,
++        src: &str,
++        cache_dir: &std::path::Path,
++    ) -> Result<Value, String> {
++        let proto = codecache::compile_script_on_disk(src, cache_dir)?;
++        let func = self.vm.make_closure(proto, Vec::new());
++        let result = self
++            .vm
++            .call_entry(Value::Object(func), Value::Undefined, &[])
++            .map_err(|e| self.vm.error_to_string(&e))?;
++        let _ = self.vm.run_jobs_until_blocked();
++        Ok(result)
++    }
++
+     /// Console output collected so far.
+     pub fn console(&self) -> &[String] {
+         &self.vm.console_log
+diff --git a/crates/chidori-js/src/module.rs b/crates/chidori-js/src/module.rs
+index ab7ca8e..b877d3d 100644
+--- a/crates/chidori-js/src/module.rs
++++ b/crates/chidori-js/src/module.rs
+@@ -290,7 +290,7 @@ impl Vm {
+             };
+             for (cell_idx, const_idx) in &hoisted {
+                 let proto = match consts.consts.get(*const_idx as usize) {
+-                    Some(crate::bytecode::Const::Func(p)) => p.clone(),
++                    Some(crate::bytecode::Const::Func(p)) => p.get().clone(),
+                     _ => continue,
+                 };
+                 let upvalues: Vec<Rc<RefCell<Value>>> = {
+@@ -655,7 +655,7 @@ impl Vm {
+             (b.compiled.proto.clone(), b.cells.clone())
+         };
+         let bf = Rc::new(BytecodeFunction {
+-            proto,
++            proto: proto.into(),
+             upvalues: Vec::new(),
+             home_object: None,
+             is_class_ctor: false,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 43d1a94..4e89491 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -76,9 +76,13 @@ use std::collections::HashMap;
+ use crate::bytecode::{CmpOp, IcEntry, Op};
+ use crate::exec::ArithKind;
+ 
++/// One of the eight `typeof` result names (`names::typeof_tag`). An alias so
++/// the serialization derive on [`ROp`] does not take it for borrowed input.
++pub type TypeofTag = &'static str;
++
+ /// Compiled register program for one function. Stored on
+ /// [`crate::bytecode::FuncProto::reg`]; executed by `Vm::run_reg_frame`.
+-#[derive(Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Debug)]
+ pub struct RegProto {
+     pub code: Vec<ROp>,
+     /// Per-op budget charge, index-parallel to `code`: the EXACT number of
+@@ -109,6 +113,7 @@ pub struct RegProto {
+     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
+     /// indexed by the op's `ic` payload. Same key-verified discipline as
+     /// [`crate::bytecode::FuncProto::ic`].
++    #[serde(with = "crate::codecache::ic_len")]
+     pub ic: Box<[IcEntry]>,
+     /// Per-op source position, index-parallel to `code`: the
+     /// [`crate::bytecode::FuncProto::pos`] entry of the stack op each
+@@ -141,7 +146,7 @@ pub struct RegProto {
+ pub const TAKE: u16 = 0x8000;
+ 
+ /// Unary value ops sharing one register shape (`dst = op(src)`).
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum RUnary {
+     Neg,
+     Pos,
+@@ -157,7 +162,7 @@ pub enum RUnary {
+ 
+ /// Property-definition kinds sharing one register shape (`DefineProp`),
+ /// mapping 1:1 onto the six stack `Define*` ops.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum DefKind {
+     Field,
+     Method,
+@@ -171,7 +176,7 @@ pub enum DefKind {
+ /// frame's register file (`frame.locals`); `target` fields are absolute
+ /// indices into [`RegProto::code`]; `name`/`konst`/`idx` fields index the
+ /// function's const table exactly like their stack twins.
+-#[derive(Clone, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub enum ROp {
+     // ---- moves / constants / frame values ----
+     /// Embedded loop kernel (§6.10.2): attempt the unboxed kernel at
+@@ -453,7 +458,8 @@ pub enum ROp {
+     /// `(type_of == tag) == br_on_eq`.
+     TypeofBr {
+         src: u16,
+-        tag: &'static str,
++        #[serde(with = "crate::codecache::typeof_tag")]
++        tag: TypeofTag,
+         br_on_eq: bool,
+         target: u32,
+     },
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 9cc2e78..6baa067 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -17,8 +17,6 @@ use std::cell::RefCell;
+ use std::fmt;
+ use std::rc::Rc;
+ 
+-use crate::bytecode::FuncProto;
+-
+ /// A JS string: a sequence of UTF-16 code units (the spec's string model),
+ /// stored as WTF-8 bytes so lone surrogates and astral `.length`/indexing are
+ /// representable. The overwhelmingly common case — a string with no unpaired
+@@ -2571,7 +2569,9 @@ pub struct NativeFunction {
+ 
+ #[derive(Clone)]
+ pub struct BytecodeFunction {
+-    pub proto: Rc<FuncProto>,
++    /// The compiled function. One read from the on-disk cache is decoded the
++    /// first time anything looks inside it, normally its first call.
++    pub proto: crate::codecache::ProtoCell,
+     /// Captured variables (closure environment), one cell per upvalue descriptor.
+     pub upvalues: Vec<Rc<RefCell<Value>>>,
+     /// For methods: the object the method was defined on (used by `super`).
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 8d3446a..ac63f50 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -661,7 +661,8 @@ impl Vm {
+                 proto: Rc::new(crate::bytecode::FuncProto::empty(
+                     "",
+                     crate::bytecode::FuncKind::Normal,
+-                )),
++                ))
++                .into(),
+                 upvalues: Vec::new(),
+                 home_object: None,
+                 is_class_ctor: false,
+diff --git a/crates/chidori-js/tests/code_cache.rs b/crates/chidori-js/tests/code_cache.rs
+new file mode 100644
+index 0000000..6224dc0
+--- /dev/null
++++ b/crates/chidori-js/tests/code_cache.rs
+@@ -0,0 +1,143 @@
++//! The on-disk compiled-code cache (`src/codecache.rs`): a script read back
++//! from the cache behaves exactly as one compiled from source, and anything
++//! wrong with a cache file means "compile from source", never an error.
++
++use chidori_js::codecache::{decode, encode};
++use chidori_js::compiler::compile_script;
++use chidori_js::{Engine, Value};
++use std::rc::Rc;
++
++/// One program touching the things the encoding has to carry: nested and
++/// never-called functions, closures, classes, generators, async functions,
++/// object-literal templates, template literals, regular expressions, BigInt,
++/// a string with an unpaired surrogate, switch and try/catch/finally,
++/// `typeof` tests, `arguments`, destructuring and default parameters.
++const PROGRAM: &str = r##"
++var out = [];
++function never(a) { function inner() { return a + 1; } return inner; }
++function counter() { var n = 0; return function () { n += 1; return n; }; }
++var c = counter(); c(); out.push(c());
++class P { constructor(x) { this.x = x; } get d() { return this.x * 2; } static of(x) { return new P(x); } #h = 7; h() { return this.#h; } }
++class Q extends P { constructor(x) { super(x + 1); } d2() { return super.d + 1; } }
++out.push(P.of(3).d, new Q(3).d2(), new P(1).h());
++function* g(n) { for (var i = 0; i < n; i++) yield i * i; }
++out.push([...g(4)].join("-"));
++var o = { a: 1, b: "two", c: [3], d: { e: 4 } };
++out.push(JSON.stringify(o), `t${o.a}-${o.b}`);
++out.push("a1b22".replace(/\d+/g, function (m) { return "<" + m + ">"; }));
++out.push(String(10n ** 20n), "\uD83D".length, "\uD83D".charCodeAt(0));
++function sw(x) { switch (typeof x) { case "number": return "n"; case "string": return "s"; default: return "?"; } }
++out.push(sw(1) + sw("a") + sw(null));
++function tf() { try { throw new Error("boom"); } catch (e) { return e.message; } finally { out.push("fin"); } }
++out.push(tf());
++function args() { "use strict"; return arguments.length + ":" + arguments[1]; }
++out.push(args(1, 2, 3));
++function dflt({ a, b = 2 } = {}, ...rest) { return a + b + rest.length; }
++out.push(dflt({ a: 1 }, 9, 9));
++var later = "";
++Promise.resolve(5).then(function (v) { later = "p" + v; });
++(async function () { out.push("async"); })();
++out.join("|")
++"##;
++
++fn run(proto: chidori_js::bytecode::FuncProto) -> String {
++    let mut e = Engine::new();
++    let f = e.vm.make_closure(Rc::new(proto), Vec::new());
++    let v =
++        e.vm.call_entry(Value::Object(f), Value::Undefined, &[])
++            .unwrap_or_else(|err| panic!("threw: {}", e.vm.error_to_string(&err)));
++    let _ = e.vm.run_jobs_until_blocked();
++    let later = e.eval("later").map(|v| e.vm.to_string_lossy(&v));
++    format!("{} / {:?}", e.vm.to_string_lossy(&v), later)
++}
++
++#[test]
++fn a_decoded_script_behaves_as_the_compiled_one() {
++    let fresh = compile_script(PROGRAM).expect("compiles");
++    let bytes = encode(&fresh, PROGRAM).expect("encodes");
++    let cached = decode(&bytes, PROGRAM).expect("decodes");
++    let expected = run(fresh);
++    assert!(expected.contains("fin|boom"), "program ran: {expected}");
++    assert_eq!(run(cached), expected);
++}
++
++#[test]
++fn errors_from_a_decoded_script_keep_their_positions() {
++    let src = "function f() {\n  return undefinedName + 1;\n}\nf();";
++    let stack_of = |proto| {
++        let mut e = Engine::new();
++        let f = e.vm.make_closure(Rc::new(proto), Vec::new());
++        let err =
++            e.vm.call_entry(Value::Object(f), Value::Undefined, &[])
++                .expect_err("throws");
++        e.vm.error_to_string(&err)
++    };
++    let fresh = compile_script(src).unwrap();
++    let cached = decode(&encode(&fresh, src).unwrap(), src).unwrap();
++    let expected = stack_of(fresh);
++    assert!(expected.contains("undefinedName"), "{expected}");
++    assert_eq!(stack_of(cached), expected);
++}
++
++#[test]
++fn a_cache_file_is_rejected_for_other_source_or_damage() {
++    let proto = compile_script(PROGRAM).unwrap();
++    let bytes = encode(&proto, PROGRAM).unwrap();
++    assert!(decode(&bytes, "1 + 1").is_none(), "different source");
++    assert!(
++        decode(&bytes[..bytes.len() - 1], PROGRAM).is_none(),
++        "truncated"
++    );
++    assert!(decode(&bytes[..10], PROGRAM).is_none(), "header only");
++    assert!(decode(b"", PROGRAM).is_none(), "empty");
++    for at in [0, 9, 20, 40, bytes.len() / 2, bytes.len() - 1] {
++        let mut bad = bytes.clone();
++        bad[at] ^= 0x40;
++        assert!(decode(&bad, PROGRAM).is_none(), "flipped byte {at}");
++    }
++}
++
++#[test]
++fn the_directory_is_filled_once_and_survives_garbage() {
++    let dir = std::env::temp_dir().join(format!("chidori-js-code-cache-{}", std::process::id()));
++    let _ = std::fs::remove_dir_all(&dir);
++    let entries = |d: &std::path::Path| {
++        std::fs::read_dir(d)
++            .map(|rd| rd.flatten().map(|e| e.path()).collect::<Vec<_>>())
++            .unwrap_or_default()
++    };
++
++    let eval = |src: &str| {
++        let mut e = Engine::new();
++        let v = e.eval_with_code_cache(src, &dir).expect("runs");
++        e.vm.to_string_lossy(&v)
++    };
++    let first = eval(PROGRAM);
++    let files = entries(&dir);
++    assert_eq!(files.len(), 1, "one cache file per script");
++    let written = std::fs::read(&files[0]).unwrap();
++    assert_eq!(eval(PROGRAM), first, "second run, from the cache");
++    assert_eq!(
++        std::fs::read(&files[0]).unwrap(),
++        written,
++        "a hit rewrites nothing"
++    );
++
++    // A damaged file is replaced by a fresh compile.
++    std::fs::write(&files[0], b"not a cache file").unwrap();
++    assert_eq!(eval(PROGRAM), first);
++    assert_eq!(std::fs::read(&files[0]).unwrap(), written);
++
++    // A syntax error is reported as usual and caches nothing.
++    let mut e = Engine::new();
++    assert!(e.eval_with_code_cache("var = ;", &dir).is_err());
++    assert_eq!(entries(&dir).len(), 1);
++
++    // An unwritable location still runs the script.
++    let mut e = Engine::new();
++    let v = e
++        .eval_with_code_cache("6 * 7", std::path::Path::new("/proc/no-such-dir/cache"))
++        .unwrap();
++    assert_eq!(e.vm.to_string_lossy(&v), "42");
++    let _ = std::fs::remove_dir_all(&dir);
++}
+-- 
+2.43.0
+
