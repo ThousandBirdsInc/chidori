@@ -2324,7 +2324,7 @@ impl Emitter<'_> {
 
             // ---- calls ----
             Call(argc) | CallMethodless(argc) => {
-                let has_this = matches!(op, Call(_));
+                let mut has_this = matches!(op, Call(_));
                 let argc = *argc as usize;
                 let base = self.entries.len() - argc;
                 for pos in base..self.entries.len() {
@@ -2332,7 +2332,18 @@ impl Emitter<'_> {
                 }
                 let at = self.canon(base);
                 self.entries.truncate(base);
-                let this = if has_this { self.pop_reg_take() } else { 0 };
+                // A plain call's receiver is a literal `undefined` still on
+                // the virtual stack: the op supplies it itself (`has_this:
+                // false`) instead of a register write to read it back from.
+                let this = if !has_this {
+                    0
+                } else if matches!(self.entries.last(), Some(Entry::Undef)) {
+                    self.entries.pop();
+                    has_this = false;
+                    0
+                } else {
+                    self.pop_reg_take()
+                };
                 let func = self.pop_reg_take();
                 let dst = self.dst();
                 self.push_def(ROp::Call {
