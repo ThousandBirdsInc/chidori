@@ -54,6 +54,10 @@ pub struct Realm {
     /// an unmodified RegExp runs the matcher directly; empty means "never
     /// take the direct path".
     pub regexp_pristine: Vec<JsObject>,
+    /// `RegExp.prototype`'s shape when the functions above were pinned, and
+    /// the slot of each: while the prototype still has this shape the check
+    /// reads eleven slots instead of probing eleven keys.
+    pub regexp_pristine_shape: Option<(Rc<crate::shape::Shape>, Vec<u32>)>,
     /// The canonical `String.prototype.charCodeAt`, pinned at install for
     /// the kernel `CharCodeAt` entry guard (and bail-shape reconstruction).
     pub string_char_code_at: Option<JsObject>,
@@ -322,6 +326,7 @@ impl Realm {
             array_pop: None,
             array_values: None,
             regexp_pristine: Vec::new(),
+            regexp_pristine_shape: None,
             builtin_iter_next: Vec::new(),
             object_proto: bare(),
             function_proto: bare(),

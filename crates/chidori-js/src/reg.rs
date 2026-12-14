@@ -233,6 +233,15 @@ pub enum ROp {
     Arguments {
         dst: u16,
     },
+    /// `Op::ArgsLength`: the argument count, without an arguments object.
+    ArgsLength {
+        dst: u16,
+    },
+    /// `Op::ArgsGet`: `arguments[key]`, without an arguments object.
+    ArgsGet {
+        dst: u16,
+        key: u16,
+    },
     /// OrdinaryCallBindThis (sloppy): rebind `regs[reg]` in place.
     BindThisSloppy {
         reg: u16,
@@ -681,9 +690,10 @@ fn effect(op: &Op) -> Option<(u32, u32)> {
         Nop => (0, 0),
         LoadConst(_) | LoadUndefined | LoadHole | LoadNull | LoadTrue | LoadFalse | LoadThis
         | LoadNewTarget | LoadArg(_) | LoadRestArgs(_) | LoadLocal(_) | LoadCell(_)
-        | LoadUpvalue(_) | LoadGlobal(_) | LoadGlobalTypeof(_) | LoadArguments
+        | LoadUpvalue(_) | LoadGlobal(_) | LoadGlobalTypeof(_) | LoadArguments | ArgsLength
         | ArrayPushElision => (0, 1),
         RequireObjectCoercible | RequireIterResult => (0, 0),
+        ArgsGet => (1, 1),
         BindThisSloppy => (1, 1),
         StoreLocal(_)
         | StoreLocalChecked(_)
@@ -1403,6 +1413,8 @@ fn rop_set_dst(op: &mut ROp, new_dst: u16) -> bool {
         | ROp::Arg { dst, .. }
         | ROp::RestArgs { dst, .. }
         | ROp::Arguments { dst }
+        | ROp::ArgsLength { dst }
+        | ROp::ArgsGet { dst, .. }
         | ROp::LoadCell { dst, .. }
         | ROp::AddCellK { dst, .. }
         | ROp::ArithCellK { dst, .. }
@@ -1725,6 +1737,17 @@ impl Emitter<'_> {
             LoadArguments => {
                 let dst = self.dst();
                 self.push_def(ROp::Arguments { dst });
+                self.push_temp();
+            }
+            ArgsLength => {
+                let dst = self.dst();
+                self.push_def(ROp::ArgsLength { dst });
+                self.push_temp();
+            }
+            ArgsGet => {
+                let key = self.pop_reg_take();
+                let dst = self.dst();
+                self.push_def(ROp::ArgsGet { dst, key });
                 self.push_temp();
             }
             RequireObjectCoercible => {

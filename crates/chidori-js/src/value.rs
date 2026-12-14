@@ -1056,10 +1056,7 @@ impl PropertyKey {
         // the raw byte view before materializing the validated `&str` (the
         // prototype walks in `protos_allow_*_index_create` probe every own
         // key of `Array.prototype`-class objects through here).
-        if !s.wtf8_bytes().first().is_some_and(u8::is_ascii_digit) {
-            return None;
-        }
-        canonical_index(s.as_str())
+        canonical_index_bytes(s.wtf8_bytes())
     }
 }
 
@@ -1092,6 +1089,27 @@ pub const MAX_STRING_LEN: usize = 1 << 28; // 268M code units
 
 /// Canonical numeric index per spec `CanonicalNumericIndexString` restricted to
 /// array indices (used for ordering and array fast-paths).
+/// [`canonical_index`] over raw key bytes: a canonical index is all ASCII
+/// digits, so it is decided without validating the key as UTF-8.
+pub fn canonical_index_bytes(b: &[u8]) -> Option<u32> {
+    match b {
+        [] => None,
+        [b'0'] => Some(0),
+        [b'0', ..] => None,
+        _ if b.len() > 10 => None,
+        _ => {
+            let mut n: u64 = 0;
+            for &c in b {
+                if !c.is_ascii_digit() {
+                    return None;
+                }
+                n = n * 10 + u64::from(c - b'0');
+            }
+            (n < u64::from(u32::MAX)).then_some(n as u32)
+        }
+    }
+}
+
 pub fn canonical_index(s: &str) -> Option<u32> {
     if s == "0" {
         return Some(0);

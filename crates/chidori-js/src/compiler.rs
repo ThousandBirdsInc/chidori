@@ -955,6 +955,19 @@ struct FnCtx {
     param_props: Vec<String>,
     mapped_param_cells: Vec<Option<u32>>,
     uses_arguments: bool,
+    /// The implicit `arguments` cell of a function that may get by without
+    /// its arguments object (strict, no direct eval): the prologue holds two
+    /// `Nop`s at `args_prologue` instead of the object's creation, and
+    /// `arguments.length` / `arguments[i]` reads are emitted as direct
+    /// argument-list ops recorded in `args_sites`. Any OTHER resolution of
+    /// the binding sets `args_touched`, and `finish` then rewrites the
+    /// prologue and every site, in place, to the ordinary object form.
+    args_cell: Option<u32>,
+    args_prologue: usize,
+    /// `(position of the object-load placeholder, position of the read op,
+    /// the "length" const for a `.length` read or `u32::MAX` for `[i]`)`.
+    args_sites: Vec<(usize, usize, u32)>,
+    args_touched: std::cell::Cell<bool>,
     /// Cell index of the implicit `this` binding (for non-arrow functions).
     this_cell: Option<u32>,
     #[allow(dead_code)] // Reserved for new.target support; written but not yet read.
@@ -1061,6 +1074,10 @@ impl FnCtx {
             param_props: Vec::new(),
             mapped_param_cells: Vec::new(),
             uses_arguments: false,
+            args_cell: None,
+            args_prologue: 0,
+            args_sites: Vec::new(),
+            args_touched: std::cell::Cell::new(false),
             this_cell: None,
             new_target_cell: None,
             arguments_cell: None,
@@ -1615,6 +1632,17 @@ impl Compiler {
     }
 
     fn find_cell(&self, fi: usize, name: &str) -> Option<u32> {
+        let cell = self.peek_cell(fi, name)?;
+        // A general reference to the implicit `arguments` binding: the
+        // object has to exist after all (see `FnCtx::args_cell`).
+        if self.fns[fi].args_cell == Some(cell) {
+            self.fns[fi].args_touched.set(true);
+        }
+        Some(cell)
+    }
+
+    /// `find_cell` without the "arguments object is needed" side effect.
+    fn peek_cell(&self, fi: usize, name: &str) -> Option<u32> {
         for scope in self.fns[fi].scopes.iter().rev() {
             for b in scope.bindings.iter().rev() {
                 if b.name == name {
@@ -1623,6 +1651,26 @@ impl Compiler {
             }
         }
         None
+    }
+
+    /// Whether `obj` is a plain reference to the current function's own
+    /// implicit `arguments` binding that can be read without the object:
+    /// the function is an elision candidate (`args_cell`), the name is not
+    /// shadowed, and no `with` object could intercept it.
+    fn args_direct(&self, obj: &Expression) -> bool {
+        let Expression::Identifier(id) = obj else {
+            return false;
+        };
+        if id.name != "arguments" || self.in_field_initializer {
+            return false;
+        }
+        let top = self.fns.len() - 1;
+        let Some(ac) = self.fns[top].args_cell else {
+            return false;
+        };
+        !self.fns[top].args_touched.get()
+            && self.peek_cell(top, "arguments") == Some(ac)
+            && !self.in_with("arguments")
     }
 
     fn resolve_upvalue(&mut self, fi: usize, name: &str) -> Option<u32> {
@@ -2449,6 +2497,24 @@ impl Compiler {
     }
 
     fn finish(&self, mut fc: FnCtx) -> FuncProto {
+        // The arguments object turned out to be needed: put its creation
+        // back and turn every direct read into the ordinary property read
+        // (each rewrite is op-for-op, so no position or jump moves).
+        if let Some(ac) = fc.args_cell {
+            if fc.args_touched.get() {
+                fc.uses_arguments = true;
+                fc.code[fc.args_prologue] = Op::LoadArguments;
+                fc.code[fc.args_prologue + 1] = Op::InitCell(ac);
+                for &(at_obj, at_op, k) in &fc.args_sites {
+                    fc.code[at_obj] = Op::LoadCell(ac);
+                    fc.code[at_op] = if k == u32::MAX {
+                        Op::GetPropDynamic
+                    } else {
+                        Op::GetProp(k)
+                    };
+                }
+            }
+        }
         // The per-op position table rides along with `code` through the
         // passes below: localization and kernelization rewrite ops in place
         // (lengths and indices unchanged), fusion shortens the code and
@@ -4780,6 +4846,24 @@ impl Compiler {
                 let key = self.private_storage_key(p.left.name.as_str())?;
                 let k = self.str_const(&key);
                 self.emit(Op::PrivateHasOwn(k));
+            }
+            Expression::StaticMemberExpression(m)
+                if !m.optional && m.property.name == "length" && self.args_direct(&m.object) =>
+            {
+                // `arguments.length` off the frame; the `Nop` keeps the slot
+                // the object load takes if the elision is undone.
+                let at_obj = self.emit(Op::Nop);
+                let k = self.str_const("length");
+                let at_op = self.emit(Op::ArgsLength);
+                self.cur().args_sites.push((at_obj, at_op, k));
+            }
+            Expression::ComputedMemberExpression(m)
+                if !m.optional && self.args_direct(&m.object) =>
+            {
+                let at_obj = self.emit(Op::Nop);
+                self.compile_expr(&m.expression)?;
+                let at_op = self.emit(Op::ArgsGet);
+                self.cur().args_sites.push((at_obj, at_op, u32::MAX));
             }
             Expression::StaticMemberExpression(m) => {
                 if matches!(m.object, Expression::Super(_)) {
@@ -7387,10 +7471,23 @@ impl Compiler {
             // doesn't, so a function containing eval always materializes it.
             let end = body.map(|b| b.span.end).unwrap_or(params.span.end);
             if self.region_has_arguments(params.span.start, end) || self.cur_ref().contains_eval {
-                self.cur().uses_arguments = true;
                 let ac = self.declare("arguments", false);
-                self.emit(Op::LoadArguments);
-                self.emit(Op::InitCell(ac));
+                if self.cur_ref().strict && !self.cur_ref().contains_eval {
+                    // Elision candidate: a strict function's arguments
+                    // object is unmapped, so `arguments.length` and
+                    // `arguments[i]` are plain reads of the argument list.
+                    // The object is created only if the body turns out to
+                    // reference `arguments` any other way (`finish`).
+                    let at = self.emit(Op::Nop);
+                    self.emit(Op::Nop);
+                    let fc = self.cur();
+                    fc.args_cell = Some(ac);
+                    fc.args_prologue = at;
+                } else {
+                    self.cur().uses_arguments = true;
+                    self.emit(Op::LoadArguments);
+                    self.emit(Op::InitCell(ac));
+                }
             }
         }
         // Functions containing direct eval get an eval-vars object (sloppy

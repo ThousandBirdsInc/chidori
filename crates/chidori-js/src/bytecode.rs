@@ -1284,6 +1284,16 @@ pub enum Op {
     Nop,
     /// Create the `arguments` object from current frame.
     LoadArguments,
+    /// `[] -> [n]`: `arguments.length` read straight off the frame's argument
+    /// list. Emitted only where the compiler proved the function's
+    /// `arguments` object is never otherwise observed (so it is never
+    /// built); see `Compiler::args_direct`.
+    ArgsLength,
+    /// `[key] -> [value]`: `arguments[key]` read straight off the frame's
+    /// argument list — same proof as [`Op::ArgsLength`]. A key that is not
+    /// an in-range index takes the ordinary lookup on a freshly built
+    /// (unmapped) arguments object.
+    ArgsGet,
     /// A typed loop kernel sits at this loop header (see [`Kernel`] and
     /// `kernel.rs`). The payload indexes [`FuncProto::kernels`]. Placed by the
     /// kernelization pass REPLACING the original header op (which is preserved

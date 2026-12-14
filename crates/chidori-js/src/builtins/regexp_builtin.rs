@@ -22,6 +22,7 @@ use crate::regexp::{
 };
 use crate::value::*;
 use crate::vm::Vm;
+use std::rc::Rc;
 
 pub fn install(vm: &mut Vm) {
     let proto = vm.realm.regexp_proto;
@@ -170,34 +171,57 @@ pub const PRISTINE_KEYS: [&str; 10] = [
 
 /// The function a prototype property resolves to without running code: a
 /// data property's value, or an accessor's getter.
-fn pristine_target(proto: &JsObject, key: &PropertyKey) -> Option<JsObject> {
+fn pristine_target(proto: &JsObject, key: &PropertyKey, pin_index: usize) -> Option<JsObject> {
     let b = proto.borrow();
-    match &b.own_get(key)?.kind {
-        PropertyKind::Data {
-            value: Value::Object(f),
-            ..
-        } => Some(*f),
-        PropertyKind::Accessor {
-            get: Some(Value::Object(f)),
-            ..
-        } => Some(*f),
-        _ => None,
-    }
+    prop_target(b.own_get(key)?, pin_index)
 }
 
 fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
     let mut fns = Vec::with_capacity(PRISTINE_KEYS.len() + 1);
-    for name in PRISTINE_KEYS {
-        match pristine_target(proto, &PropertyKey::str(name)) {
+    for (i, name) in PRISTINE_KEYS.iter().enumerate() {
+        match pristine_target(proto, &PropertyKey::str(name), i) {
             Some(f) => fns.push(f),
             None => return,
         }
     }
-    match pristine_target(proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone())) {
+    let replace_key = PropertyKey::Sym(vm.realm.symbol_replace.clone());
+    match pristine_target(proto, &replace_key, PRISTINE_KEYS.len()) {
         Some(f) => fns.push(f),
         None => return,
     }
+    // Slot of each pinned member, for the shape-verified form of the check.
+    let pinned_shape = {
+        let b = proto.borrow();
+        b.own_shape().and_then(|shape| {
+            let mut slots = Vec::with_capacity(fns.len());
+            for name in PRISTINE_KEYS {
+                slots.push(shape.lookup(&PropertyKey::str(name))?);
+            }
+            slots.push(shape.lookup(&PropertyKey::Sym(vm.realm.symbol_replace.clone()))?);
+            Some((shape.clone(), slots))
+        })
+    };
+    vm.realm.regexp_pristine_shape = pinned_shape;
     vm.realm.regexp_pristine = fns;
+}
+
+/// The function a pinned member must hold, without running code: `exec` and
+/// `@@replace` (first and last in pin order) are data properties, the rest
+/// are accessors and it is their getter. A member that changed kind does not
+/// count, even if it holds the same function.
+fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
+    let accessor = pin_index != 0 && pin_index != PRISTINE_KEYS.len();
+    match &prop.kind {
+        PropertyKind::Data {
+            value: Value::Object(f),
+            ..
+        } if !accessor => Some(*f),
+        PropertyKind::Accessor {
+            get: Some(Value::Object(f)),
+            ..
+        } if accessor => Some(*f),
+        _ => None,
+    }
 }
 
 /// Whether `rx` is a RegExp a replace can run without consulting any user
@@ -227,12 +251,26 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
     if pinned.len() != PRISTINE_KEYS.len() + 1 {
         return None;
     }
-    for (name, want) in PRISTINE_KEYS.iter().zip(pinned) {
-        if !pristine_target(&proto, &PropertyKey::str(name))?.same(want) {
+    // Same shape as at install: every pinned key still sits at its slot, so
+    // only the values (and their data/accessor kind) need comparing.
+    if let Some((shape, slots)) = &vm.realm.regexp_pristine_shape {
+        let b = proto.borrow();
+        if b.own_shape().is_some_and(|s| Rc::ptr_eq(s, shape)) {
+            for (i, (slot, want)) in slots.iter().zip(pinned).enumerate() {
+                if !prop_target(b.own_prop_at(*slot as usize)?, i)?.same(want) {
+                    return None;
+                }
+            }
+            return Some(last_index);
+        }
+    }
+    for (i, (name, want)) in PRISTINE_KEYS.iter().zip(pinned).enumerate() {
+        if !pristine_target(&proto, &PropertyKey::str(name), i)?.same(want) {
             return None;
         }
     }
-    let replace = pristine_target(&proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone()))?;
+    let replace_key = PropertyKey::Sym(vm.realm.symbol_replace.clone());
+    let replace = pristine_target(&proto, &replace_key, PRISTINE_KEYS.len())?;
     if !replace.same(&pinned[PRISTINE_KEYS.len()]) {
         return None;
     }

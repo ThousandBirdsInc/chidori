@@ -3285,6 +3285,29 @@ impl Vm {
     /// accessor otherwise. A mapped frame's indices ALIAS the parameter
     /// cells (reads/writes flow both ways) via the `Internal::Arguments` map.
     fn make_arguments_object(&mut self, frame: &Frame) -> Value {
+        self.make_arguments_object_impl(frame)
+    }
+
+    /// `Op::ArgsGet` / `ROp::ArgsGet` body: `arguments[key]` for a function
+    /// whose arguments object is never built. An in-range integer key reads
+    /// the argument list; anything else (a name, an out-of-range index — a
+    /// lookup that continues to `Object.prototype`) goes through a freshly
+    /// built arguments object, which is unmapped here because only strict
+    /// functions take this path.
+    pub(crate) fn args_get(&mut self, frame: &Frame, key: &Value) -> Result<Value, Value> {
+        if let Value::Number(n) = key {
+            let i = *n as usize;
+            if i as f64 == *n {
+                if let Some(v) = frame.args.get(i) {
+                    return Ok(v.clone());
+                }
+            }
+        }
+        let obj = self.make_arguments_object_impl(frame);
+        self.elem_get(&obj, key)
+    }
+
+    fn make_arguments_object_impl(&mut self, frame: &Frame) -> Value {
         let map: Vec<Option<Rc<RefCell<Value>>>> = {
             let p = &frame.func.proto;
             if p.mapped_param_cells.is_empty() {
@@ -3444,7 +3467,6 @@ impl Vm {
             }
             return;
         }
-        frame.func = self.dummy_bf.clone();
         frame.stack.clear();
         // The register file is cleared IN PLACE and keeps its length: a slot
         // that already holds `undefined` (most of them at return) costs a
@@ -3452,7 +3474,21 @@ impl Vm {
         // a function with the same register count skips the refill
         // entirely (`init_frame` resizes only on a length change). Nothing
         // else differs from `clear()`: no value outlives the return.
-        for slot in frame.locals.iter_mut() {
+        // Only the registers this function addresses can be live: a pooled
+        // frame's surplus (kept from a larger function, see `init_frame`) is
+        // `undefined` already and is not walked.
+        let used = {
+            let p = &frame.func.proto;
+            let regs = p.reg.as_ref().map_or(0, |r| r.num_regs as usize);
+            regs.max(p.num_locals as usize)
+        };
+        frame.func = self.dummy_bf.clone();
+        debug_assert!(frame
+            .locals
+            .iter()
+            .skip(used)
+            .all(|v| matches!(v, Value::Undefined)));
+        for slot in frame.locals.iter_mut().take(used) {
             if !matches!(slot, Value::Undefined) {
                 *slot = Value::Undefined;
             }
@@ -5621,7 +5657,11 @@ impl Vm {
         let proto = frame.func.proto.clone();
         // Registers 0..num_locals are the localized bindings (already sized
         // by `init_frame`); the rest are the canonical operand slots.
-        frame.locals.resize(reg.num_regs as usize, Value::Undefined);
+        // Grow-only, like `init_frame`: a pooled frame that last served a
+        // larger function keeps its longer (all-`undefined`) register file.
+        if frame.locals.len() < reg.num_regs as usize {
+            frame.locals.resize(reg.num_regs as usize, Value::Undefined);
+        }
         // Budget + cooperative cancellation mirror the stack loop's
         // `counting` protocol (one predicted branch when neither is
         // installed). Each register op charges its EXACT stack-op units
@@ -6464,6 +6504,12 @@ impl Vm {
             }
             ROp::Arguments { dst } => {
                 let v = self.make_arguments_object(frame);
+                wr!(*dst, v);
+            }
+            ROp::ArgsLength { dst } => wr!(*dst, Value::Number(frame.args.len() as f64)),
+            ROp::ArgsGet { dst, key } => {
+                let key = rd!(*key);
+                let v = self.args_get(frame, &key)?;
                 wr!(*dst, v);
             }
             ROp::BindThisSloppy { reg: r } => {
@@ -7639,6 +7685,12 @@ impl Vm {
             Op::LoadArguments => {
                 let o = self.make_arguments_object(frame);
                 push!(o);
+            }
+            Op::ArgsLength => push!(Value::Number(frame.args.len() as f64)),
+            Op::ArgsGet => {
+                let key = pop!();
+                let v = self.args_get(frame, &key)?;
+                push!(v);
             }
 
             Op::LoadGlobalTypeof(i) => {
