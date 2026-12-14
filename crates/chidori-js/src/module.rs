@@ -290,7 +290,7 @@ impl Vm {
             };
             for (cell_idx, const_idx) in &hoisted {
                 let proto = match consts.consts.get(*const_idx as usize) {
-                    Some(crate::bytecode::Const::Func(p)) => p.clone(),
+                    Some(crate::bytecode::Const::Func(p)) => p.get().clone(),
                     _ => continue,
                 };
                 let upvalues: Vec<Rc<RefCell<Value>>> = {
@@ -655,7 +655,7 @@ impl Vm {
             (b.compiled.proto.clone(), b.cells.clone())
         };
         let bf = Rc::new(BytecodeFunction {
-            proto,
+            proto: proto.into(),
             upvalues: Vec::new(),
             home_object: None,
             is_class_ctor: false,

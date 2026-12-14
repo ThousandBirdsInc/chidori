@@ -233,7 +233,8 @@ fn render_diagnostics(
 }
 
 pub fn compile_script(src: &str) -> Result<FuncProto, String> {
-    compile_script_impl(src, false, true, true, &ScriptOptions::default())
+    let proto = compile_script_impl(src, false, true, true, &ScriptOptions::default())?;
+    crate::codecache::stress_round_trip(proto, src)
 }
 
 /// Compile a script through a thread-local source→proto cache, so repeated
@@ -7693,7 +7694,7 @@ impl Compiler {
         self.exit_scope();
         let fc = self.fns.pop().unwrap();
         let proto = self.finish(fc);
-        let idx = self.konst(Const::Func(Rc::new(proto)));
+        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
         self.emit(Op::Closure(idx));
         Ok(())
     }
@@ -8338,7 +8339,7 @@ impl Compiler {
         self.exit_scope();
         let fc = self.fns.pop().unwrap();
         let proto = self.finish(fc);
-        let idx = self.konst(Const::Func(Rc::new(proto)));
+        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
         self.emit(Op::Closure(idx));
         Ok(())
     }
@@ -8429,7 +8430,7 @@ impl Compiler {
         self.exit_scope();
         let fc = self.fns.pop().unwrap();
         let proto = self.finish(fc);
-        let idx = self.konst(Const::Func(Rc::new(proto)));
+        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
         self.emit(Op::Closure(idx));
         Ok(())
     }
@@ -8639,7 +8640,7 @@ impl Compiler {
         self.exit_scope();
         let fc = self.fns.pop().unwrap();
         let proto = self.finish(fc);
-        let idx = self.konst(Const::Func(Rc::new(proto)));
+        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
         self.emit(Op::Closure(idx));
         Ok(())
     }
@@ -8689,7 +8690,7 @@ impl Compiler {
         self.exit_scope();
         let fc = self.fns.pop().unwrap();
         let proto = self.finish(fc);
-        let idx = self.konst(Const::Func(Rc::new(proto)));
+        let idx = self.konst(Const::Func(crate::codecache::FuncRef::new(Rc::new(proto))));
         self.emit(Op::Closure(idx)); // [ctor, block]
         self.emit(Op::SetHomeObjectAt(1));
         self.emit(Op::LoadCell(ctor_cell)); // [ctor, block, ctor(this)]

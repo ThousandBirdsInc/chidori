@@ -3309,7 +3309,7 @@ impl Vm {
 
     fn make_arguments_object_impl(&mut self, frame: &Frame) -> Value {
         let map: Vec<Option<Rc<RefCell<Value>>>> = {
-            let p = &frame.func.proto;
+            let p = frame.func.proto.get();
             if p.mapped_param_cells.is_empty() {
                 Vec::new()
             } else {
@@ -3371,7 +3371,7 @@ impl Vm {
         );
         // callee: mapped (sloppy + simple parameter list) exposes the function;
         // unmapped poisons it with the %ThrowTypeError% accessor.
-        let p = &frame.func.proto;
+        let p = frame.func.proto.get();
         let simple_params = !p.has_rest
             && (p.num_params as usize) == p.param_names.len()
             && p.param_names.iter().all(|n| !n.is_empty());
@@ -3478,7 +3478,7 @@ impl Vm {
         // frame's surplus (kept from a larger function, see `init_frame`) is
         // `undefined` already and is not walked.
         let used = {
-            let p = &frame.func.proto;
+            let p = frame.func.proto.get();
             let regs = p.reg.as_ref().map_or(0, |r| r.num_regs as usize);
             regs.max(p.num_locals as usize)
         };
@@ -3649,7 +3649,7 @@ impl Vm {
         new_target: Value,
     ) {
         f.ip = 0;
-        let proto = &bf.proto;
+        let proto = bf.proto.get();
         // Only the leading slots up to the last live cell (`cells_live`); a
         // localized index among them gets the shared never-read placeholder.
         for i in 0..proto.cells_live as usize {
@@ -4326,7 +4326,7 @@ impl Vm {
             upvalues.push(cell);
         }
         let bf = Rc::new(BytecodeFunction {
-            proto: Rc::new(compiled.proto),
+            proto: Rc::new(compiled.proto).into(),
             upvalues,
             home_object: frame.func.home_object,
             is_class_ctor: false,
@@ -5059,14 +5059,14 @@ impl Vm {
             _ => return Err(self.throw_type("internal: bad closure const")),
         };
         let upvalues = proto
-            .upvalues
+            .upvalues()
             .iter()
             .map(|src| match src {
                 UpvalueSource::ParentCell(idx) => frame.cells[*idx as usize].clone(),
                 UpvalueSource::ParentUpvalue(idx) => frame.func.upvalues[*idx as usize].clone(),
             })
             .collect();
-        let inherit_home = proto.kind.is_arrow() || proto.inherit_home;
+        let inherit_home = proto.kind().is_arrow() || proto.inherit_home();
         let f = self.make_closure(proto, upvalues);
         // Capture the active with-scope chain (closures defined inside
         // `with` resolve free identifiers against it after the block)
@@ -8965,16 +8965,17 @@ impl Vm {
 
     pub fn make_closure(
         &self,
-        proto: Rc<crate::bytecode::FuncProto>,
+        proto: impl Into<crate::codecache::FuncRef>,
         upvalues: Vec<Rc<RefCell<Value>>>,
     ) -> JsObject {
+        let proto: crate::codecache::FuncRef = proto.into();
         // `num_params` already holds ExpectedArgumentCount (leading params before
         // the first default/rest), so it is the function's `length` directly.
-        let length = proto.num_params;
-        let name = proto.name.clone();
-        let kind = proto.kind;
+        let length = proto.num_params();
+        let name = proto.name().to_string();
+        let kind = proto.kind();
         let bf = Rc::new(BytecodeFunction {
-            proto,
+            proto: proto.into(),
             upvalues,
             home_object: None,
             is_class_ctor: kind.is_class_ctor(),
@@ -9697,7 +9698,7 @@ fn js_mod_slow(a: f64, b: f64) -> f64 {
 }
 
 /// Binary arithmetic/bitwise operations dispatched by kind (Number or BigInt).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ArithKind {
     Sub,
     Mul,

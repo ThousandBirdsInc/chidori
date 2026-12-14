@@ -66,7 +66,9 @@ miette = { version = "7", default-features = false }
 indexmap = "2"
 # Journal serialization + the host-effect value boundary (serde_json::Value) that
 # matches the existing SnapshotCapableJsEngine seam.
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
+# Encoding for the on-disk compiled-code cache (`src/codecache.rs`).
+bincode = "1.3"
 serde_json = "1"
 # Arbitrary-precision integers backing the JS BigInt primitive.
 num-bigint = "0.5"

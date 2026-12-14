@@ -10,7 +10,11 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() {
     let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     let mut e = Engine::new();
-    let result = e.eval(&src);
+    // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
+    let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
+        Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),
+        None => e.eval(&src),
+    };
     if std::env::var_os("CHIDORI_GC_STATS").is_some() {
         eprintln!(
             "gc: {} collections, {} abandoned, {} objects tracked",

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use crate::value::JsString;
 
 /// A compile-time constant referenced by index from `OpLoadConst`.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Const {
     Undefined,
     Null,
@@ -22,7 +22,7 @@ pub enum Const {
     /// it is a cheap clone.
     String(JsString),
     /// A nested function template (compiled). `OpClosure` instantiates it.
-    Func(Rc<FuncProto>),
+    Func(crate::codecache::FuncRef),
     /// A `BigInt` literal stored as its decimal string (parsed on load).
     BigInt(Rc<str>),
 }
@@ -78,7 +78,7 @@ impl SourceInfo {
 
 /// How a free variable referenced by a nested function is captured at closure
 /// creation time.
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub enum UpvalueSource {
     /// Capture cell slot `index` from the *enclosing* frame's cell array.
     ParentCell(u32),
@@ -87,7 +87,7 @@ pub enum UpvalueSource {
     ParentUpvalue(u32),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum FuncKind {
     Normal,
     Arrow,
@@ -149,7 +149,7 @@ impl FuncKind {
 }
 
 /// A compiled function (or the top-level script, which compiles as a function).
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct FuncProto {
     pub name: String,
     pub code: Vec<Op>,
@@ -210,6 +210,7 @@ pub struct FuncProto {
     /// The compilation's shared source text + line index used to resolve
     /// `pos` entries. `None` for synthetic protos and sources compiled
     /// without text, which then fall back to the definition site.
+    #[serde(with = "crate::codecache::source_info")]
     pub source_info: Option<Rc<SourceInfo>>,
     /// Which source this function came from — the module key/path supplied to
     /// [`crate::compiler::compile_module_labeled`] — rendered in stack frames
@@ -263,6 +264,7 @@ pub struct FuncProto {
     /// proto is shared across `Vm`s by the source→proto cache. Pure
     /// performance side effect: never serialized, never observed by the
     /// journal.
+    #[serde(with = "crate::codecache::ic_len")]
     pub ic: Box<[IcEntry]>,
     /// Scope snapshots for the direct-`eval` call sites in this function,
     /// indexed by `Op::DirectEval`'s `scope` payload.
@@ -288,6 +290,7 @@ pub struct FuncProto {
     /// literal's static keys and a pre-built property map (placeholder
     /// `undefined` values) that instantiation CLONES instead of re-hashing
     /// and re-inserting every key per evaluation.
+    #[serde(with = "crate::codecache::obj_tpls")]
     pub obj_tpls: Vec<std::rc::Rc<ObjTemplate>>,
 }
 
@@ -507,14 +510,14 @@ impl FuncProto {
 /// (`None` for an illegal escape, which cooks to `undefined`) and the raw
 /// strings. Used by [`Op::GetTemplateObject`] to build the cached, frozen
 /// template object on first evaluation.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TemplateParts {
     pub cooked: Vec<Option<Rc<str>>>,
     pub raw: Vec<Rc<str>>,
 }
 
 /// A local binding slot — either a plain stack slot or a heap cell (captured).
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub enum Slot {
     Local(u32),
     Cell(u32),
@@ -522,14 +525,14 @@ pub enum Slot {
 
 /// Where a caller binding visible at a direct-`eval` call site lives in the
 /// CALLER's frame (see [`EvalScopeDesc`]).
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub enum EvalSlot {
     Cell(u32),
     Upvalue(u32),
 }
 
 /// The declared-name lists a script's `Op::GlobalDeclChecks` validates.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct GlobalDecls {
     /// Script-level `let`/`const`/`class` names.
     pub lex_names: Vec<String>,
@@ -538,7 +541,7 @@ pub struct GlobalDecls {
 }
 
 /// One caller binding visible at a direct-`eval` call site.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct EvalBinding {
     pub name: String,
     pub slot: EvalSlot,
@@ -561,7 +564,7 @@ pub struct EvalBinding {
 }
 
 /// The kind of a private class element, resolved lexically at compile time.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PrivKind {
     Field,
     Method,
@@ -575,7 +578,7 @@ pub enum PrivKind {
 /// direct-`eval` call site so the eval body can compile `this.#x` against the
 /// caller's private scope (the runtime names come from the caller frame's
 /// private environment chain).
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct EvalClassPriv {
     /// The compile-time class id (`#name@<id>` storage-key suffix).
     pub id: u32,
@@ -586,7 +589,7 @@ pub struct EvalClassPriv {
 /// runtime compiles the eval source against these bindings (they become the
 /// eval body's upvalues, wired to the caller frame's live cells) and uses the
 /// context flags for the spec's eval early errors and var-target selection.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct EvalScopeDesc {
     pub bindings: Vec<EvalBinding>,
     /// Enclosing class bodies' private names (outermost first); empty outside
@@ -617,7 +620,7 @@ pub struct EvalScopeDesc {
 /// Which comparison a fused [`Op::CmpBranchFalse`] performs. Each maps 1:1 to a
 /// standalone comparison opcode and is evaluated with the identical helper, so
 /// fusion never changes coercion or thrown-error behavior.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CmpOp {
     Eq,
     Ne,
@@ -631,7 +634,7 @@ pub enum CmpOp {
 
 /// The instruction set. Jump targets are absolute indices into `code`, patched
 /// by the compiler.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum Op {
     // ---- constants / literals ----
     LoadConst(u32),
@@ -1325,7 +1328,7 @@ pub const KWIN_MASK: usize = KWIN - 1;
 /// (`number_arith_raw`, `js_mod`, `to_int32`, …) so results are bit-identical
 /// to the generic path on `Number` inputs — which the entry guard establishes
 /// and the (closed-under-arithmetic) op set preserves.
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub enum KOp {
     /// `regs[dst] = regs[src]`
     Mov { dst: u16, src: u16 },
@@ -1618,7 +1621,7 @@ pub enum KOp {
 /// the entry guard verifies each holds the very closure being invoked
 /// (pointer identity), so a rebound/shadowed reference declines to the
 /// generic path.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum SelfRefKind {
     /// `function f() { … f() … }` — via the global binding `f`. (A
     /// captured-cell reference is not a self-REF: callee-position upvalues
@@ -1632,7 +1635,7 @@ pub enum SelfRefKind {
 /// Present iff the kernel is recursive; such kernels run on the windowed
 /// executor (`Vm::run_fn_kernel_rec`) or, under the `jit` feature, as
 /// mutually-recursive native functions compiled against the resolved family.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, Clone, PartialEq)]
 pub struct KernelRec {
     /// Every way the body referenced the invoked function itself by NAME.
     pub self_refs: Box<[SelfRefKind]>,
@@ -1658,7 +1661,7 @@ pub struct KernelRec {
 /// A numeric register's source: a frame local (read/write), a captured
 /// upvalue cell (read-only snapshot), or — FUNCTION kernels only — a call
 /// argument (read-only; the entry guard requires it present and a `Number`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KSlot {
     Local(u32),
     Upvalue(u32),
@@ -1680,7 +1683,7 @@ pub enum KSlot {
 /// another class's (object, slot) — declining the activation otherwise.
 /// Slot indices are stable for the activation because kernel regions
 /// contain no calls and no property creation/deletion.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct KProp {
     pub oslot: u16,
     pub key: Box<str>,
@@ -1693,7 +1696,7 @@ pub struct KProp {
 /// region supplies — the entry guard requires the callee's function kernel
 /// to consume no argument index at or beyond it (a shorter call would need
 /// the generic `undefined` parameter).
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct KCallee {
     pub source: KCalleeSrc,
     pub min_argc: u16,
@@ -1704,7 +1707,7 @@ pub struct KCallee {
 /// region can rebind a global — `StoreGlobal` is not on the allowlist, and
 /// a [`KProp`] store aimed at the same global-object property cannot pass
 /// its own holds-a-Number entry check while this guard sees a closure.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum KCalleeSrc {
     /// The closure is held in this oslot local (discovered like an array
     /// base; in-region stores to it reject).
@@ -1721,7 +1724,7 @@ pub enum KCalleeSrc {
 /// from a register, an object read from an object slot, or a canonical Math
 /// intrinsic (the entry guard proved the live values ARE the canonicals, so a
 /// bail can reconstruct them from the realm).
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub enum KShapeSlot {
     Num(u16),
     /// The canonical `Array.prototype.push` function object (the entry guard
@@ -1749,7 +1752,7 @@ pub enum KShapeSlot {
 /// global `Math` binding and each used method against the realm's canonical
 /// objects (methods are writable — a monkeypatched `Math.max` makes the
 /// kernel decline, it never runs the stale intrinsic).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KMath {
     Abs,
     Floor,
@@ -1826,7 +1829,7 @@ impl KMath {
 /// for that iteration and the kernel retries at the next back-edge arrival
 /// (late entry: a `let x;` warming to a number on iteration 1 enters the
 /// kernel from iteration 2).
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct Kernel {
     pub code: Box<[KOp]>,
     /// Numeric slots mirrored into registers `0..locals.len()`: frame locals
@@ -1883,6 +1886,7 @@ pub struct Kernel {
     /// observable — the native code computes bit-identical results, and a
     /// cloned kernel simply compiles again on its own first activation.
     #[cfg(feature = "jit")]
+    #[serde(skip)]
     pub native: crate::jit::NativeCache,
     /// Synthetic BATCH kernels built around this FUNCTION kernel by the
     /// array-HOF batch driver (`jit` feature; see `crate::jit::BatchCache`),
@@ -1890,6 +1894,7 @@ pub struct Kernel {
     /// against exactly this kernel's proto. Empty for loop kernels and any
     /// function kernel never used as a batchable callback.
     #[cfg(feature = "jit")]
+    #[serde(skip)]
     pub batch: crate::jit::BatchCache,
     /// Named-property access classes ([`KOp::LoadProp`]/[`KOp::StoreProp`]),
     /// entry-resolved to raw slot indices. See [`KProp`].

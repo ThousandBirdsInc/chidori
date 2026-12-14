@@ -76,9 +76,13 @@ use std::collections::HashMap;
 use crate::bytecode::{CmpOp, IcEntry, Op};
 use crate::exec::ArithKind;
 
+/// One of the eight `typeof` result names (`names::typeof_tag`). An alias so
+/// the serialization derive on [`ROp`] does not take it for borrowed input.
+pub type TypeofTag = &'static str;
+
 /// Compiled register program for one function. Stored on
 /// [`crate::bytecode::FuncProto::reg`]; executed by `Vm::run_reg_frame`.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct RegProto {
     pub code: Vec<ROp>,
     /// Per-op budget charge, index-parallel to `code`: the EXACT number of
@@ -109,6 +113,7 @@ pub struct RegProto {
     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
     /// indexed by the op's `ic` payload. Same key-verified discipline as
     /// [`crate::bytecode::FuncProto::ic`].
+    #[serde(with = "crate::codecache::ic_len")]
     pub ic: Box<[IcEntry]>,
     /// Per-op source position, index-parallel to `code`: the
     /// [`crate::bytecode::FuncProto::pos`] entry of the stack op each
@@ -141,7 +146,7 @@ pub struct RegProto {
 pub const TAKE: u16 = 0x8000;
 
 /// Unary value ops sharing one register shape (`dst = op(src)`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RUnary {
     Neg,
     Pos,
@@ -157,7 +162,7 @@ pub enum RUnary {
 
 /// Property-definition kinds sharing one register shape (`DefineProp`),
 /// mapping 1:1 onto the six stack `Define*` ops.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DefKind {
     Field,
     Method,
@@ -171,7 +176,7 @@ pub enum DefKind {
 /// frame's register file (`frame.locals`); `target` fields are absolute
 /// indices into [`RegProto::code`]; `name`/`konst`/`idx` fields index the
 /// function's const table exactly like their stack twins.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum ROp {
     // ---- moves / constants / frame values ----
     /// Embedded loop kernel (§6.10.2): attempt the unboxed kernel at
@@ -453,7 +458,8 @@ pub enum ROp {
     /// `(type_of == tag) == br_on_eq`.
     TypeofBr {
         src: u16,
-        tag: &'static str,
+        #[serde(with = "crate::codecache::typeof_tag")]
+        tag: TypeofTag,
         br_on_eq: bool,
         target: u32,
     },

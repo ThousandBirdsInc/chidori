@@ -661,7 +661,8 @@ impl Vm {
                 proto: Rc::new(crate::bytecode::FuncProto::empty(
                     "",
                     crate::bytecode::FuncKind::Normal,
-                )),
+                ))
+                .into(),
                 upvalues: Vec::new(),
                 home_object: None,
                 is_class_ctor: false,

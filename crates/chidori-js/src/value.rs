@@ -17,8 +17,6 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use crate::bytecode::FuncProto;
-
 /// A JS string: a sequence of UTF-16 code units (the spec's string model),
 /// stored as WTF-8 bytes so lone surrogates and astral `.length`/indexing are
 /// representable. The overwhelmingly common case — a string with no unpaired
@@ -2571,7 +2569,9 @@ pub struct NativeFunction {
 
 #[derive(Clone)]
 pub struct BytecodeFunction {
-    pub proto: Rc<FuncProto>,
+    /// The compiled function. One read from the on-disk cache is decoded the
+    /// first time anything looks inside it, normally its first call.
+    pub proto: crate::codecache::ProtoCell,
     /// Captured variables (closure environment), one cell per upvalue descriptor.
     pub upvalues: Vec<Rc<RefCell<Value>>>,
     /// For methods: the object the method was defined on (used by `super`).

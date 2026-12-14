@@ -47,6 +47,9 @@ check() { # name, command...
   fi
 }
 check "chidori-js" "$chidori"
+rm -rf "$out/code-cache"
+check "chidori-js, filling the code cache" env CHIDORI_CODE_CACHE="$out/code-cache" "$chidori"
+check "chidori-js, from the code cache" env CHIDORI_CODE_CACHE="$out/code-cache" "$chidori"
 if "$chidori" --help 2>/dev/null | grep -q -- --jit; then check "chidori-js --jit" "$chidori" --jit; fi
 
 python3 - "$runs" "$out" "$chidori" <<'PY'
@@ -60,12 +63,19 @@ def ms(cmd, env=None):
                        env={**os.environ, **(env or {})})
         ts.append((time.perf_counter() - t) * 1000)
     return statistics.median(ts)
-engines = [("Bun", ["bun"], None), ("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None)]
+# "code cache": compiled scripts kept on disk between runs (CHIDORI_CODE_CACHE);
+# the directory is filled by one untimed run of each script first.
+cache = {"CHIDORI_CODE_CACHE": os.path.join(out, "code-cache")}
+for f in ("load.js", "full.js"):
+    subprocess.run([chidori, os.path.join(out, f)], stdout=subprocess.DEVNULL, check=True,
+                   env={**os.environ, **cache})
+engines = [("Bun", ["bun"], None), ("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None),
+           ("chidori-js, code cache", [chidori], cache)]
 rows = {"Load": "load.js", "Full run": "full.js"}
 res = {r: [ms(cmd + [os.path.join(out, f)], env) for _, cmd, env in engines] for r, f in rows.items()}
 res["Mount + edit"] = [f - l for f, l in zip(res["Full run"], res["Load"])]
 print("| | " + " | ".join(n for n, _, _ in engines) + " |")
 print("| --- |" + " --- |" * len(engines))
 for r, vals in res.items():
-    print(f"| {r} | " + " | ".join(f"{v:.0f} ms" for v in vals) + " |")
+    print(f"| {r} | " + " | ".join(f"{v:.1f} ms" if v < 100 else f"{v:.0f} ms" for v in vals) + " |")
 PY

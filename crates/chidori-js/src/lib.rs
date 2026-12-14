@@ -24,6 +24,7 @@
 
 pub mod builtins;
 pub mod bytecode;
+pub mod codecache;
 pub mod compiler;
 pub mod convert;
 pub mod dom;
@@ -188,6 +189,24 @@ impl Engine {
     /// is unchanged; only the compile step is memoized.
     pub fn eval_cached(&mut self, src: &str) -> Result<Value, String> {
         let proto = compiler::compile_script_cached(src)?;
+        let func = self.vm.make_closure(proto, Vec::new());
+        let result = self
+            .vm
+            .call_entry(Value::Object(func), Value::Undefined, &[])
+            .map_err(|e| self.vm.error_to_string(&e))?;
+        let _ = self.vm.run_jobs_until_blocked();
+        Ok(result)
+    }
+
+    /// As [`Engine::eval`], keeping the compiled script in `cache_dir` so a
+    /// later process loads it instead of compiling
+    /// ([`codecache::compile_script_on_disk`]).
+    pub fn eval_with_code_cache(
+        &mut self,
+        src: &str,
+        cache_dir: &std::path::Path,
+    ) -> Result<Value, String> {
+        let proto = codecache::compile_script_on_disk(src, cache_dir)?;
         let func = self.vm.make_closure(proto, Vec::new());
         let result = self
             .vm

@@ -859,7 +859,7 @@ pub(crate) fn native_for_loop(
     let native = k.native.get_or_init(|| {
         let specs: Vec<(Rc<crate::bytecode::FuncProto>, u32)> = callee_bfs
             .iter()
-            .map(|(bf, wb)| (bf.proto.clone(), *wb))
+            .map(|(bf, wb)| (bf.proto.get().clone(), *wb))
             .collect();
         match compile(k, &specs, elem_kinds, entry_regs) {
             Some(n) => {
@@ -909,7 +909,7 @@ pub(crate) fn native_for_batch(
     let native = k.native.get_or_init(|| {
         let specs: Vec<(Rc<crate::bytecode::FuncProto>, u32)> = callee_bfs
             .iter()
-            .map(|(bf, wb)| (bf.proto.clone(), *wb))
+            .map(|(bf, wb)| (bf.proto.get().clone(), *wb))
             .collect();
         match compile_inner(k, &specs, elem_kinds, &[], bool_ret_callees, true) {
             Some(n) => {
@@ -1768,7 +1768,7 @@ fn compile_family(fam: &crate::exec::RecFamily) -> Option<NativeKernel> {
     Some(NativeKernel(Rc::new(Compiled {
         module: Some(module),
         entry,
-        callees: fam.funcs.iter().map(|f| f.proto.clone()).collect(),
+        callees: fam.funcs.iter().map(|f| f.proto.get().clone()).collect(),
         family_map: fam.callee_map.clone(),
         min_regs: KWIN,
     })))

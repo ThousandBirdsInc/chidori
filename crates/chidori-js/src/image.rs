@@ -181,7 +181,7 @@ fn index_protos(root: &Rc<FuncProto>, unit: u32) -> HashMap<usize, ProtoRef> {
             if let Const::Func(child) = k {
                 let mut child_path = path.clone();
                 child_path.push(i as u32);
-                stack.push((child.clone(), child_path));
+                stack.push((child.get().clone(), child_path));
             }
         }
     }
@@ -192,7 +192,7 @@ fn resolve_proto(root: &Rc<FuncProto>, path: &[u32]) -> Option<Rc<FuncProto>> {
     let mut cur = root.clone();
     for step in path {
         let next = match cur.consts.get(*step as usize) {
-            Some(Const::Func(f)) => f.clone(),
+            Some(Const::Func(f)) => f.get().clone(),
             _ => return None,
         };
         cur = next;
@@ -223,7 +223,7 @@ fn unit_digest(root: &Rc<FuncProto>) -> u64 {
                 Const::Func(child) => {
                     h.u8(1);
                     h.u32(i as u32);
-                    stack.push(child.clone());
+                    stack.push(child.get().clone());
                 }
                 Const::String(s) => {
                     h.u8(2);
@@ -2185,7 +2185,7 @@ impl<'a> Decoder<'a> {
             None => None,
         };
         let bf = Rc::new(BytecodeFunction {
-            proto,
+            proto: proto.into(),
             upvalues,
             home_object,
             is_class_ctor: img.is_class_ctor,

@@ -2227,7 +2227,7 @@ fn install_function(vm: &mut Vm) {
                 let b = o.borrow();
                 match b.as_function() {
                     Some(FunctionInner::Bytecode(bf)) => {
-                        let p = &bf.proto;
+                        let p = bf.proto.get();
                         p.source_text.zip(p.source_info.as_ref()).and_then(
                             |((start, end), info)| info.slice(start, end).map(str::to_owned),
                         )
