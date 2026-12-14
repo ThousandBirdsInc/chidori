@@ -614,14 +614,25 @@ const CORPUS: &[&str] = &[
 
 #[test]
 fn kernel_differential_corpus() {
-    for (n, src) in CORPUS.iter().enumerate() {
-        let with = run(src, true);
-        let without = run(src, false);
-        assert_eq!(
-            with, without,
-            "kernels changed observable behavior for corpus[{n}]:\n{src}"
-        );
-    }
+    // On its own thread with a roomy stack: the kernels-OFF runs hold real
+    // interpreter frames, and an unoptimized build's frames are fat enough
+    // (~50 KB per JS call) that the corpus's ~40-deep recursions sit right
+    // at the default 2 MB test-thread stack.
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            for (n, src) in CORPUS.iter().enumerate() {
+                let with = run(src, true);
+                let without = run(src, false);
+                assert_eq!(
+                    with, without,
+                    "kernels changed observable behavior for corpus[{n}]:\n{src}"
+                );
+            }
+        })
+        .expect("spawn corpus thread")
+        .join()
+        .expect("corpus thread");
 }
 
 /// The production compile of the canonical counting loop actually installs a

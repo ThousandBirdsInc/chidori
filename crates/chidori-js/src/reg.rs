@@ -1049,14 +1049,16 @@ pub fn regify(
     // Depths are deterministic per label (mismatch = malformed input: bail);
     // TDZ sets grow monotonically under union, so this converges.
     //
-    // TWO passes. Pass A draws only the NORMAL control-flow edges, recording
-    // which ips are normally reachable: an `EndFinally` in an unwind-only
+    // TWO passes. Pass A draws only the NORMAL control-flow edges (plus
+    // catch entries, whose code completes normally), recording which ips
+    // are normally reachable: an `EndFinally` in an unwind-only
     // finally pad (a for-of close pad — no normal edge ever enters it) can
     // never fall through (the unwind that entered the pad always parked a
     // completion first), so its dead fall-through edge must not constrain
-    // the join after the pad. Pass B re-runs the flow with the handler
-    // edges (catch at `depth + 1` — the exception register — and finally at
-    // the push-time depth, both with the conservative TDZ set), treating a
+    // the join after the pad. Pass B re-runs the flow with the finally
+    // edges too (catch at `depth + 1` — the exception register — and
+    // finally at the push-time depth, both with the conservative TDZ set),
+    // treating a
     // normally-unreachable `EndFinally` as terminal.
     let dataflow = |handler_edges: bool,
                     endfin_linear: &dyn Fn(u32) -> bool|
@@ -1136,14 +1138,17 @@ pub fn regify(
                     }
                     Some(())
                 };
-                if handler_edges {
-                    if let Op::PushTryHandler { catch, finally } = op {
-                        if *catch != u32::MAX {
-                            edge(*catch, depth + 1, &all_tdz)?;
-                        }
-                        if *finally != u32::MAX {
-                            edge(*finally, depth, &all_tdz)?;
-                        }
+                if let Op::PushTryHandler { catch, finally } = op {
+                    // A catch clause is entered by a throw but LEAVES like
+                    // any other code, so what follows it — the finalizer of
+                    // a `try/catch/finally` whose try body always throws,
+                    // and the code after that — is normally reachable: its
+                    // edge is drawn in both passes.
+                    if *catch != u32::MAX {
+                        edge(*catch, depth + 1, &all_tdz)?;
+                    }
+                    if handler_edges && *finally != u32::MAX {
+                        edge(*finally, depth, &all_tdz)?;
                     }
                 }
                 if matches!(op, Op::EndFinally) && !endfin_linear(ip) {
@@ -1171,7 +1176,7 @@ pub fn regify(
         }
         Some((label_states, visited))
     };
-    // Pass A: normal edges only; every EndFinally provisionally falls through.
+    // Pass A: no finally edges; every EndFinally provisionally falls through.
     let (_, normal_visited) = dataflow(false, &|_| true)?;
     // Pass B: handler edges; an EndFinally falls through iff its pad is ever
     // entered on the normal path.

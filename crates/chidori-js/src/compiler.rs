@@ -4427,6 +4427,14 @@ impl Compiler {
             // Throw in the try body lands here (exception on stack).
             let catch_ip = self.here();
             self.patch_jump(push, catch_ip);
+            // The exception is parked in a temp BEFORE the handler below is
+            // installed, so that handler — and the finalizer it routes to —
+            // sees the same operand depth as the try body's did.
+            let exc = h.param.as_ref().map(|_| self.temp());
+            match exc {
+                Some(t) => self.emit(Op::InitCell(t)),
+                None => self.emit(Op::Pop),
+            };
             // A finally-only handler so an abrupt completion in the catch body
             // also runs the finalizer.
             let ip = self.emit(Op::PushTryHandler {
@@ -4439,10 +4447,9 @@ impl Compiler {
             // compile_try_catch_only).
             self.zero_completion();
             self.enter_scope(false);
-            if let Some(param) = &h.param {
+            if let (Some(param), Some(t)) = (&h.param, exc) {
+                self.emit(Op::LoadCell(t));
                 self.bind_pattern(&param.pattern, false)?;
-            } else {
-                self.emit(Op::Pop);
             }
             // Block env nested inside the parameter env — see
             // compile_try_catch_only.
@@ -4501,7 +4508,13 @@ impl Compiler {
     }
 
     fn compile_switch(&mut self, s: &SwitchStatement) -> R {
-        self.compile_expr(&s.discriminant)?; // discriminant on stack
+        // The discriminant lives in a temp, not on the operand stack: a
+        // `continue` or labelled `break` that leaves the switch then needs no
+        // cleanup, and every join in the function keeps one operand depth
+        // (which the register translation requires).
+        self.compile_expr(&s.discriminant)?;
+        let disc = self.temp();
+        self.emit(Op::InitCell(disc));
         self.enter_scope(false);
         // BlockDeclarationInstantiation covers the WHOLE CaseBlock before any
         // case selector evaluates: a selector expression already sees the
@@ -4514,7 +4527,7 @@ impl Compiler {
         let mut default_index: Option<usize> = None;
         for (idx, case) in s.cases.iter().enumerate() {
             if let Some(test) = &case.test {
-                self.emit(Op::Dup);
+                self.emit(Op::LoadCell(disc));
                 self.compile_expr(test)?;
                 self.emit(Op::StrictEq);
                 let jt = self.emit(Op::JumpIfTrue(0));
@@ -4544,7 +4557,6 @@ impl Compiler {
             None => self.patch_jump(to_default, end),
         }
         self.pop_loop(end, end);
-        self.emit(Op::Pop); // pop discriminant
         self.exit_scope();
         Ok(())
     }

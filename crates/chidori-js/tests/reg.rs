@@ -312,6 +312,24 @@ const CORPUS: &[&str] = &[
     "let gs = 0; const gso = { get v() { return ++gs; }, set v(x) { gs = x; } }; gso.v; gso.v; gso.v = 10; console.log(gso.v);",
     // Number formatting edge cases through ToString sites.
     "console.log(`${-0} ${1e21} ${0.1 + 0.2} ${2 ** 53}`);",
+    // ---- switch: the discriminant is a temp, so jumps may leave freely ----
+    "function sc(x) { let log = ''; for (let i = 0; i < 4; i++) { switch (x + i) { case 1: log += 'a'; continue; case 2: log += 'b'; break; case 3: log += 'c'; default: log += 'd'; } log += '.'; } return log; } console.log(sc(0), sc(1), sc(5));",
+    "function sl(x) { let a = ''; outer: { switch (x) { case 1: a += 'one'; break outer; case 2: a += 'two'; default: a += 'dflt'; } a += '+tail'; } return a; } console.log(sl(1), sl(2), sl(3));",
+    "function nest(x, y) { let r = ''; l: for (let i = 0; i < 3; i++) { switch (x) { case 0: switch (y + i) { case 1: r += 'p'; continue l; case 2: r += 'q'; break l; } r += 'r'; break; default: r += 's'; } r += '|'; } return r; } console.log(nest(0, 0), nest(0, 5), nest(1, 0));",
+    "function sw(v) { switch (typeof v) { case 'number': return v + 1; case 'string': return v + '!'; } return null; } console.log(sw(1), sw('a'), sw(true));",
+    "function side() { let n = 0; const d = () => ++n; switch (d()) { case d(): return 'no' + n; case 1: return 'yes' + n; } return 'none' + n; } console.log(side());",
+    "function* sg(x) { switch (x) { case 1: yield 'a'; case 2: yield 'b'; break; default: yield 'c'; } yield 'end'; } console.log([...sg(1)].join(), [...sg(2)].join(), [...sg(9)].join());",
+    "function st(x) { let log = ''; for (let i = 0; i < 3; i++) { try { switch (x + i) { case 1: continue; case 2: throw new Error('two'); } log += 'n'; } catch (e) { log += 'c'; } finally { log += 'f'; } } return log; } console.log(st(0), st(1));",
+    "function ts(x) { let log = ''; for (let i = 0; i < 3; i++) { switch (x) { case 1: try { if (i === 1) continue; log += 't'; } finally { log += 'f'; } break; default: log += 'd'; } log += '.'; } return log; } console.log(ts(1), ts(2));",
+    // ---- try/catch/finally: the exception is parked before the catch body's handler ----
+    "function t1(f) { let log = ''; try { f(); log += 'ok'; } catch (e) { log += 'c:' + e; } finally { log += ' f'; } return log; } console.log(t1(() => 1), t1(() => { throw 'x'; }));",
+    "function t2() { try { throw 1; } catch { return 'caught'; } finally { console.log('fin'); } } console.log(t2());",
+    "function t3() { try { throw { a: 1, b: [2, 3] }; } catch ({ a, b: [, c] }) { return a + c; } finally { console.log('fin3'); } } console.log(t3());",
+    "function t4() { try { try { throw 'in'; } catch (e) { throw e + '+re'; } finally { console.log('inner fin'); } } catch (e2) { return e2; } finally { console.log('outer fin'); } } console.log(t4());",
+    "function t5() { let log = ''; for (let i = 0; i < 4; i++) { try { if (i === 1) throw i; log += 't' + i; } catch (e) { log += 'c' + e; if (e === 1) continue; } finally { log += 'f'; if (i === 2) break; } log += '.'; } return log; } console.log(t5());",
+    "function t6() { try { return 'try'; } catch (e) { return 'catch'; } finally { console.log('f6'); } } function t7() { try { throw 0; } catch (e) { return 'catch'; } finally { return 'finally'; } } console.log(t6(), t7());",
+    "function t8() { let e = 'outer'; try { throw 'inner'; } catch (e) { e += '!'; console.log(e); } finally { console.log(e); } return e; } console.log(t8());",
+    "function t9(f) { try { f(); } catch (err) { try { throw err + 1; } catch (err2) { return err2; } finally { console.log('nested'); } } finally { console.log('done'); } return 'none'; } console.log(t9(() => { throw 1; }), t9(() => 0));",
 ];
 
 #[test]
@@ -574,6 +592,12 @@ fn structural_translation_pins() {
         ("try/catch", "tc", "function tc() { try { return this.x; } catch (e) { return 2; } } tc();"),
         ("try/finally", "tf", "function tf(f) { try { return f(); } finally { console.log('x'); } } tf(() => 1);"),
         ("for-of", "fo", "function fo(a) { let s = 0; for (const v of a) s += v; return s; } fo([1]);"),
+        // Shapes that used to leave a value on the operand stack across a
+        // jump (the switch discriminant, the caught exception) and so
+        // failed the translator's one-depth-per-join check.
+        ("switch+continue", "sc", "function sc(x) { for (let i = 0; i < 3; i++) { switch (x) { case 1: continue; case 2: return 5; } x++; } return x; } sc(0);"),
+        ("switch+labelled break", "sl", "function sl(x) { let a; e: { switch (x) { case 1: a = 1; break e; default: a = 2; } a += 10; } return a; } sl(1);"),
+        ("try/catch/finally", "tcf", "function tcf(f) { try { f(); } catch (e) { f(e); } finally { f(1); } return 3; } tcf(() => 1);"),
         ("destructuring", "ad", "function ad(a) { const [x, , y = 9] = a; return x + y; } ad([1, 2]);"),
     ] {
         let proto = compile_script(src).expect("compiles");
