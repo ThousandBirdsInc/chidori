@@ -237,6 +237,50 @@ pub fn compile_script(src: &str) -> Result<FuncProto, String> {
     crate::codecache::stress_round_trip(proto, src)
 }
 
+/// Which optimizing tiers compilations on this thread may use.
+///
+/// Every tier is a pure optimization: a program must behave identically —
+/// same results, same errors, same host-call sequence — whichever tiers
+/// compile it. The policy exists so that guarantee can be TESTED end to end
+/// (record a durable run under one policy, replay it under another; see
+/// `tests/tier_identity.rs`). Production never changes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TierPolicy {
+    /// Unboxed loop and function kernels (`kernel.rs`).
+    pub kernels: bool,
+    /// The register tier (`reg.rs`).
+    pub registers: bool,
+}
+
+impl TierPolicy {
+    /// Every tier on: what production runs.
+    pub const ALL: TierPolicy = TierPolicy {
+        kernels: true,
+        registers: true,
+    };
+    /// The stack interpreter alone: the reference behavior.
+    pub const NONE: TierPolicy = TierPolicy {
+        kernels: false,
+        registers: false,
+    };
+}
+
+thread_local! {
+    static TIER_POLICY: std::cell::Cell<TierPolicy> = const { std::cell::Cell::new(TierPolicy::ALL) };
+}
+
+/// The tier policy in force on this thread.
+pub fn tier_policy() -> TierPolicy {
+    TIER_POLICY.with(|p| p.get())
+}
+
+/// Set this thread's tier policy, returning the previous one. While a policy
+/// other than [`TierPolicy::ALL`] is in force the compile caches are bypassed,
+/// so a proto compiled under one policy is never handed out under another.
+pub fn set_tier_policy(policy: TierPolicy) -> TierPolicy {
+    TIER_POLICY.with(|p| p.replace(policy))
+}
+
 /// Compile a script through a thread-local source→proto cache, so repeated
 /// compilations of the same source (a durable restore/resume re-compiling its
 /// bundle, or the fixed runtime prelude scripts evaluated on every fresh
@@ -272,6 +316,13 @@ fn compile_script_cached_impl(src: &str, bundle: bool) -> Result<Rc<FuncProto>, 
     thread_local! {
         static SCRIPT_CACHE: std::cell::RefCell<std::collections::HashMap<String, Rc<FuncProto>>> =
             std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if tier_policy() != TierPolicy::ALL {
+        return Ok(Rc::new(if bundle && src.starts_with(BUNDLE_LANG_PRAGMA) {
+            compile_script_with(src, &ScriptOptions::from_bundle(src))?
+        } else {
+            compile_script(src)?
+        }));
     }
     SCRIPT_CACHE.with(|cache| {
         if let Some(proto) = cache.borrow().get(src) {
@@ -329,6 +380,9 @@ pub fn compile_module_with_cached(
         static MODULE_CACHE: std::cell::RefCell<
             std::collections::HashMap<ModuleKey, crate::module::CompiledModule>,
         > = std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+    if tier_policy() != TierPolicy::ALL {
+        return compile_module_with(src, label, options);
     }
     MODULE_CACHE.with(|cache| {
         let key = (label.map(str::to_string), src.to_string(), options.clone());
@@ -1276,8 +1330,8 @@ impl Compiler {
             in_field_initializer: false,
             fuse: true,
             localize: true,
-            kernelize: !cfg!(feature = "op-histogram"),
-            regify: !cfg!(feature = "op-histogram"),
+            kernelize: tier_policy().kernels && !cfg!(feature = "op-histogram"),
+            regify: tier_policy().registers && !cfg!(feature = "op-histogram"),
             lang: SourceLang::Js,
             ts: ts::TsInfo::default(),
             jsx: jsx::JsxPragmas::default(),

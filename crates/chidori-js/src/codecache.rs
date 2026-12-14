@@ -532,6 +532,9 @@ pub fn decode(bytes: &[u8], src: &str) -> Option<FuncProto> {
 /// Failing to read or write the cache is never an error: the script is
 /// compiled from source.
 pub fn compile_script_on_disk(src: &str, dir: &Path) -> Result<Rc<FuncProto>, String> {
+    if crate::compiler::tier_policy() != crate::compiler::TierPolicy::ALL {
+        return Ok(Rc::new(crate::compiler::compile_script(src)?));
+    }
     let path = cache_path(dir, src);
     if let Ok(bytes) = std::fs::read(&path) {
         if let Some(proto) = decode(&bytes, src) {

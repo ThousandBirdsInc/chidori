@@ -6,6 +6,7 @@
 # every engine executes the same bytes:
 #   load  — evaluate the shim, React, ReactDOM and the app
 #   full  — load, mount the app, then run a scripted series of edits
+# Bun is also timed pinned to one core, the like-for-like engine comparison.
 #
 #   crates/chidori-js/bench/bench.sh [runs]     (default 10; reports the median)
 #
@@ -69,8 +70,16 @@ cache = {"CHIDORI_CODE_CACHE": os.path.join(out, "code-cache")}
 for f in ("load.js", "full.js"):
     subprocess.run([chidori, os.path.join(out, f)], stdout=subprocess.DEVNULL, check=True,
                    env={**os.environ, **cache})
-engines = [("Bun", ["bun"], None), ("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None),
-           ("chidori-js, code cache", [chidori], cache)]
+# Bun compiles and collects on other threads (about 2.7 cores' worth on this
+# workload); chidori-js runs on one. "Bun, 1 core" pins Bun to a single core,
+# which is the engine-to-engine comparison.
+import shutil
+one_core = ["taskset", "-c", "0"] if shutil.which("taskset") else None
+engines = [("Bun", ["bun"], None)]
+if one_core:
+    engines.append(("Bun, 1 core", one_core + ["bun"], None))
+engines += [("Bun, JIT off", ["bun"], {"BUN_JSC_useJIT": "0"}), ("chidori-js", [chidori], None),
+            ("chidori-js, code cache", [chidori], cache)]
 rows = {"Load": "load.js", "Full run": "full.js"}
 res = {r: [ms(cmd + [os.path.join(out, f)], env) for _, cmd, env in engines] for r, f in rows.items()}
 res["Mount + edit"] = [f - l for f, l in zip(res["Full run"], res["Load"])]
