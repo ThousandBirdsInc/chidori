@@ -12,6 +12,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0003 | Every object shaped; shared closure layouts; polymorphic caches for prototype chains, getters, absent keys, non-plain receivers and property adds | Full run 6356 → about 6100–6240 ms (−3%); closure loop 2880 → 1906 ms; linked-node build 941 → 661 ms; constructor + method 796 → 547 ms; `Object.assign` / `Object.keys` about 7% slower |
 | 0004 | Tracing garbage collector replaces reference counting: copyable object handles, mark-sweep at function entry, loop back-edges and between microtasks; safe Rust throughout | Full run about 6100–6240 → 5767 ms (−6%); peak memory 310 → 260 MB; 13 collections during the run |
 | 0005 | Property caches: add-entries keyed by prototype chain, string-method lookups cached, 32 entries per site, direct `str.length` | Full run 5761 → 5466 ms (−5%) |
+| 0006 | Register loop: uncounted values copied inline, register writes skip the drop of uncounted values, cached shapes compared by id | 3% fewer instructions on mount + 10 edits (callgrind 8.69 → 8.41 G) |
+| 0007 | `String.prototype.replace` with an unmodified RegExp runs the matcher directly | A further 4.5% fewer instructions (8.41 → 8.03 G); full run with 0006 and 0007: 5466 → 4771 ms (−13%) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
@@ -24,13 +26,13 @@ the Test262 gate (no regressions) and renders the same output as Bun.
 | Rule 1: detect `eval` from the syntax tree | Not done (the workload contains no `eval` text, so it does not affect these numbers) |
 | Rule 2: shape every object, closures and built-ins included | Done (0003) |
 | Rule 2: cache own, prototype-chain, getter, missing-key, string-method and property-adding accesses | Done (0003) |
-| Rule 2: native path for `String.prototype.replace` with a RegExp | Not done; it is about 1% of this run |
+| Rule 2: native path for `String.prototype.replace` with a RegExp | Done (0007); it was about 4% of this run |
 | Rule 3 step 1: measure value sizes | Done: `Value` 32 bytes, property slot 72, object header 144, frame 488 |
 | Rule 3 step 2: stop avoidable reference counting | Done for objects (0004): handles are copied, not counted. Strings, shapes and compiled code are still counted |
 | Rule 3 step 3: traced heap (safe Rust) | Done (0004). Handles are references to recycled heap slots rather than indexes, so no VM is needed to read one |
 | Rule 3 step 4: one-word values | Not done |
 
-The goal is not met: the full run is 5.8 s against Bun's 0.21–0.39 s and
+The goal is not met: the full run is 4.8 s against Bun's 0.21–0.39 s and
 0.88–0.97 s for Bun with its JIT off. The profile is flat — no single
 function is above 5% of instructions apart from the interpreter loop — so
 the remaining factor is the cost of each operation, which rule 3 step 4

@@ -1,0 +1,482 @@
+From 58f78c7e4aebbe61f5e027ec90b97e64332f12a8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 03:55:36 +0000
+Subject: [PATCH 7/7] engine: run String.prototype.replace on an unmodified
+ RegExp directly
+
+When the search value is a RegExp with the realm's prototype, no own
+properties beyond its internal slots and a writable numeric lastIndex,
+and RegExp.prototype still holds the built-in exec, flags, flag getters
+and @@replace, the matcher runs straight over the code units. The
+generic protocol (and its match arrays, flags lookups and lastIndex
+round trips) is kept for everything else, including named groups.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ .../chidori-js/src/builtins/regexp_builtin.rs | 251 ++++++++++++++++++
+ crates/chidori-js/src/builtins/string.rs      |   5 +
+ crates/chidori-js/src/gc.rs                   |   2 +
+ crates/chidori-js/src/realm.rs                |   8 +
+ .../chidori-js/tests/regexp_replace_direct.rs | 118 ++++++++
+ 5 files changed, 384 insertions(+)
+ create mode 100644 crates/chidori-js/tests/regexp_replace_direct.rs
+
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index c6299bb..c7b13e5 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -150,6 +150,252 @@ pub fn install(vm: &mut Vm) {
+     define_flag_getter(vm, &proto, "sticky", 'y');
+ 
+     install_symbol_protocol(vm, &proto);
++    pin_pristine(vm, &proto);
++}
++
++/// The string-keyed `RegExp.prototype` members a replace reads, in the order
++/// they are pinned in `Realm::regexp_pristine` (`@@replace` follows them).
++pub const PRISTINE_KEYS: [&str; 10] = [
++    "exec",
++    "flags",
++    "hasIndices",
++    "global",
++    "ignoreCase",
++    "multiline",
++    "dotAll",
++    "unicode",
++    "unicodeSets",
++    "sticky",
++];
++
++/// The function a prototype property resolves to without running code: a
++/// data property's value, or an accessor's getter.
++fn pristine_target(proto: &JsObject, key: &PropertyKey) -> Option<JsObject> {
++    let b = proto.borrow();
++    match &b.own_get(key)?.kind {
++        PropertyKind::Data {
++            value: Value::Object(f),
++            ..
++        } => Some(*f),
++        PropertyKind::Accessor {
++            get: Some(Value::Object(f)),
++            ..
++        } => Some(*f),
++        _ => None,
++    }
++}
++
++fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
++    let mut fns = Vec::with_capacity(PRISTINE_KEYS.len() + 1);
++    for name in PRISTINE_KEYS {
++        match pristine_target(proto, &PropertyKey::str(name)) {
++            Some(f) => fns.push(f),
++            None => return,
++        }
++    }
++    match pristine_target(proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone())) {
++        Some(f) => fns.push(f),
++        None => return,
++    }
++    vm.realm.regexp_pristine = fns;
++}
++
++/// Whether `rx` is a RegExp a replace can run without consulting any user
++/// code: its prototype is the realm's `RegExp.prototype`, that prototype
++/// still holds every pinned built-in, and the object itself carries nothing
++/// but its internal slots and a writable numeric `lastIndex`. Returns that
++/// `lastIndex`.
++fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
++    let proto = vm.realm.regexp_proto;
++    let last_index = {
++        let b = rx.borrow();
++        if b.own_len() != 4 || !b.proto.is_some_and(|p| p.same(&proto)) {
++            return None;
++        }
++        if !b.own_contains_key(&PropertyKey::str(REGEXP_MARK)) {
++            return None;
++        }
++        match &b.own_get(&PropertyKey::str("lastIndex"))?.kind {
++            PropertyKind::Data {
++                value: Value::Number(n),
++                writable: true,
++            } => *n,
++            _ => return None,
++        }
++    };
++    let pinned = &vm.realm.regexp_pristine;
++    if pinned.len() != PRISTINE_KEYS.len() + 1 {
++        return None;
++    }
++    for (name, want) in PRISTINE_KEYS.iter().zip(pinned) {
++        if !pristine_target(&proto, &PropertyKey::str(name))?.same(want) {
++            return None;
++        }
++    }
++    let replace = pristine_target(&proto, &PropertyKey::Sym(vm.realm.symbol_replace.clone()))?;
++    if !replace.same(&pinned[PRISTINE_KEYS.len()]) {
++        return None;
++    }
++    Some(last_index)
++}
++
++/// `RegExp.prototype[@@replace]` for the case where nothing it does is
++/// observable except its result and the final `lastIndex`: an unmodified
++/// RegExp (see [`pristine_last_index`]) without named groups, a primitive
++/// subject string, and a replacement that is a function or a primitive
++/// string. The matcher runs straight over the code units; the generic
++/// protocol's match arrays, `flags`/`exec` lookups and per-match `lastIndex`
++/// round trips are skipped. `None` declines to the generic path, having
++/// changed nothing.
++pub fn replace_pristine(
++    vm: &mut Vm,
++    rx: &JsObject,
++    s: &JsString,
++    repl: &Value,
++) -> Option<Result<Value, Value>> {
++    let functional = match repl {
++        Value::String(_) => false,
++        Value::Object(_) if vm.is_callable(repl) => true,
++        _ => return None,
++    };
++    let last_index = pristine_last_index(vm, rx)?;
++    let (source, flags) = regexp_source_flags(rx);
++    if !regexp_group_names(&source, &flags).is_empty() {
++        return None;
++    }
++    Some(replace_pristine_run(
++        vm, rx, s, repl, functional, last_index, &source, &flags,
++    ))
++}
++
++#[allow(clippy::too_many_arguments)]
++fn replace_pristine_run(
++    vm: &mut Vm,
++    rx: &JsObject,
++    s: &JsString,
++    repl: &Value,
++    functional: bool,
++    last_index: f64,
++    source: &str,
++    flags: &str,
++) -> Result<Value, Value> {
++    let global = flags.contains('g');
++    let sticky = flags.contains('y');
++    let unicode = flags.contains('u') || flags.contains('v');
++    let units = s.to_utf16_vec();
++    let rxv = Value::Object(*rx);
++    let li_key = PropertyKey::str("lastIndex");
++
++    // Every match is found before any replacement runs, exactly as the
++    // generic protocol orders it, so a replacer function cannot disturb the
++    // scan.
++    let mut matches: Vec<ReMatch> = Vec::new();
++    if global {
++        let mut li = 0usize;
++        loop {
++            vm.native_tick()?;
++            if li > units.len() {
++                break;
++            }
++            let m = match regex_exec(source, flags, &units, li) {
++                Ok(m) => m,
++                Err(e) => {
++                    vm.set_prop_strict(&rxv, &li_key, Value::Number(li as f64))?;
++                    return Err(vm.throw_range(e.message()));
++                }
++            };
++            let Some(m) = m else { break };
++            li = if m.end == m.start {
++                advance_string_index(&units, m.end, unicode)
++            } else {
++                m.end
++            };
++            matches.push(m);
++        }
++        // A global scan always ends on a failed exec, which resets lastIndex.
++        vm.set_prop_strict(&rxv, &li_key, Value::Number(0.0))?;
++    } else {
++        vm.native_tick()?;
++        // ToLength of the (numeric) lastIndex; only a sticky regexp uses it.
++        let start = if sticky {
++            if last_index.is_nan() || last_index <= 0.0 {
++                0
++            } else if last_index >= usize::MAX as f64 {
++                usize::MAX
++            } else {
++                last_index as usize
++            }
++        } else {
++            0
++        };
++        let m = if start > units.len() {
++            None
++        } else {
++            regex_exec(source, flags, &units, start).map_err(|e| vm.throw_range(e.message()))?
++        };
++        if sticky {
++            let next = m.as_ref().map_or(0, |m| m.end);
++            vm.set_prop_strict(&rxv, &li_key, Value::Number(next as f64))?;
++        }
++        matches.extend(m);
++    }
++    if matches.is_empty() {
++        return Ok(Value::String(s.clone()));
++    }
++
++    let templ: Vec<u16> = match repl {
++        Value::String(t) if !functional => t.to_utf16_vec(),
++        _ => Vec::new(),
++    };
++    let literal = !functional && !templ.contains(&(b'$' as u16));
++    let mut out: Vec<u16> = Vec::with_capacity(units.len());
++    let mut next_pos = 0usize;
++    for m in &matches {
++        let position = m.start;
++        let replacement: Vec<u16> = if functional {
++            let mut args: Vec<Value> = Vec::with_capacity(m.groups.len() + 2);
++            args.push(Value::String(JsString::from_code_units(
++                &units[m.start..m.end],
++            )));
++            for g in m.groups.iter().skip(1) {
++                args.push(match g {
++                    Some((a, b)) => Value::String(JsString::from_code_units(&units[*a..*b])),
++                    None => Value::Undefined,
++                });
++            }
++            args.push(Value::Number(position as f64));
++            args.push(Value::String(s.clone()));
++            let r = vm.call(repl.clone(), Value::Undefined, &args)?;
++            vm.to_js_string(&r)?.to_utf16_vec()
++        } else if literal {
++            Vec::new()
++        } else {
++            let captures: Vec<Option<Vec<u16>>> = m
++                .groups
++                .iter()
++                .skip(1)
++                .map(|g| g.map(|(a, b)| units[a..b].to_vec()))
++                .collect();
++            get_substitution(
++                vm,
++                &units[m.start..m.end],
++                &units,
++                position,
++                &captures,
++                &Value::Undefined,
++                &templ,
++            )?
++        };
++        if position >= next_pos {
++            out.extend_from_slice(&units[next_pos..position]);
++            out.extend_from_slice(if literal { &templ } else { &replacement });
++            next_pos = m.end;
++        }
++    }
++    if next_pos < units.len() {
++        out.extend_from_slice(&units[next_pos..]);
++    }
++    Ok(Value::String(JsString::from_code_units(&out)))
+ }
+ 
+ /// Install `RegExp.prototype[@@match/@@matchAll/@@replace/@@search/@@split]`.
+@@ -175,6 +421,11 @@ fn install_symbol_protocol(vm: &mut Vm, proto: &JsObject) {
+     // [Symbol.replace](string, replaceValue) — generic over the receiver.
+     let f = vm.new_native("[Symbol.replace]", 2, |vm, this, args| {
+         require_object(vm, &this, "Symbol.replace")?;
++        if let (Value::Object(rx), Some(Value::String(s))) = (&this, args.first()) {
++            if let Some(r) = replace_pristine(vm, rx, s, &arg(args, 1)) {
++                return r;
++            }
++        }
+         let s = vm.to_js_string(&arg(args, 0))?;
+         sym_replace_generic(vm, &this, &s, &arg(args, 1))
+     });
+diff --git a/crates/chidori-js/src/builtins/string.rs b/crates/chidori-js/src/builtins/string.rs
+index 627a66e..2dd92ca 100644
+--- a/crates/chidori-js/src/builtins/string.rs
++++ b/crates/chidori-js/src/builtins/string.rs
+@@ -715,6 +715,11 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         }
+         let search = arg(args, 0);
+         let repl = arg(args, 1);
++        if let (Value::Object(rx), Value::String(s)) = (&search, &this) {
++            if let Some(r) = super::regexp_builtin::replace_pristine(vm, rx, s, &repl) {
++                return r;
++            }
++        }
+         if matches!(search, Value::Object(_)) {
+             let key = PropertyKey::Sym(vm.realm.symbol_replace.clone());
+             if let Some(m) = get_method(vm, &search, &key)? {
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 7a2d54d..d669cf4 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -898,6 +898,7 @@ impl Trace for Realm {
+             array_push,
+             array_pop,
+             array_values,
++            regexp_pristine,
+             string_char_code_at,
+             builtin_iter_next,
+             object_proto,
+@@ -980,6 +981,7 @@ impl Trace for Realm {
+         array_push.trace(t);
+         array_pop.trace(t);
+         array_values.trace(t);
++        regexp_pristine.trace(t);
+         string_char_code_at.trace(t);
+         builtin_iter_next.trace(t);
+         object_proto.trace(t);
+diff --git a/crates/chidori-js/src/realm.rs b/crates/chidori-js/src/realm.rs
+index 7e840f8..42a2185 100644
+--- a/crates/chidori-js/src/realm.rs
++++ b/crates/chidori-js/src/realm.rs
+@@ -47,6 +47,13 @@ pub struct Realm {
+     /// the live `@@iterator` against it: a replaced `@@iterator` (or a replaced
+     /// `%ArrayIteratorPrototype%.next`) must take the observable generic path.
+     pub array_values: Option<JsObject>,
++    /// The built-in functions a RegExp replace consults on `RegExp.prototype`
++    /// (`exec`, the `flags` getter, the per-flag getters and `@@replace`, in
++    /// [`crate::builtins::regexp_builtin::PRISTINE_KEYS`] order), pinned at
++    /// install. While the prototype still holds exactly these, a replace on
++    /// an unmodified RegExp runs the matcher directly; empty means "never
++    /// take the direct path".
++    pub regexp_pristine: Vec<JsObject>,
+     /// The canonical `String.prototype.charCodeAt`, pinned at install for
+     /// the kernel `CharCodeAt` entry guard (and bail-shape reconstruction).
+     pub string_char_code_at: Option<JsObject>,
+@@ -314,6 +321,7 @@ impl Realm {
+             string_char_code_at: None,
+             array_pop: None,
+             array_values: None,
++            regexp_pristine: Vec::new(),
+             builtin_iter_next: Vec::new(),
+             object_proto: bare(),
+             function_proto: bare(),
+diff --git a/crates/chidori-js/tests/regexp_replace_direct.rs b/crates/chidori-js/tests/regexp_replace_direct.rs
+new file mode 100644
+index 0000000..b7a726c
+--- /dev/null
++++ b/crates/chidori-js/tests/regexp_replace_direct.rs
+@@ -0,0 +1,118 @@
++//! `String.prototype.replace` with an unmodified RegExp runs the matcher
++//! directly instead of the `@@replace` → `exec` → match-array protocol. These
++//! pins hold the direct path to the protocol's observable behaviour, and check
++//! that anything a program could observe the protocol through (a patched
++//! `exec`, an own property, a subclass, named groups) still goes the long way.
++
++use chidori_js::Engine;
++
++fn eval_console(src: &str) -> String {
++    let mut e = Engine::new();
++    match e.eval(src) {
++        Ok(_) => e.console().join("\n"),
++        Err(err) => format!("ERR: {err}"),
++    }
++}
++
++#[test]
++fn templates_and_replacer_functions_match_the_protocol() {
++    let out = eval_console(
++        r##"
++        console.log("a-b-c".replace(/-/g, "+"));
++        console.log("a-b-c".replace(/-/, "+"));
++        console.log("john smith".replace(/(\w+)\s(\w+)/, "$2, $1 [$&] $$ $` $'"));
++        console.log("abc".replace(/x*/g, "_"));
++        console.log("a\u{1F600}b".replace(/(?:)/gu, "-") === "-a-\u{1F600}-b-");
++        const seen = [];
++        console.log("x1y22".replace(/(\d)(\d)?/g, (...a) => { seen.push(a); return "#"; }));
++        console.log(JSON.stringify(seen));
++        console.log("abc".replace(/z/g, "!"), "aaa".replaceAll(/a/g, "b"));
++        "##,
++    );
++    assert_eq!(
++        out,
++        [
++            "a+b+c",
++            "a+b-c",
++            "smith, john [john smith] $  ",
++            "_a_b_c_",
++            "true",
++            "x#y#",
++            r#"[["1","1",null,1,"x1y22"],["22","2","2",3,"x1y22"]]"#,
++            "abc bbb",
++        ]
++        .join("\n")
++    );
++}
++
++#[test]
++fn last_index_follows_the_flags() {
++    let out = eval_console(
++        r#"
++        const g = /a/g; g.lastIndex = 2;
++        console.log("aaa".replace(g, "b"), g.lastIndex);
++        const plain = /a/; plain.lastIndex = 2;
++        console.log("aaa".replace(plain, "b"), plain.lastIndex);
++        const y = /a/y; y.lastIndex = 1;
++        console.log("aaa".replace(y, "b"), y.lastIndex);
++        console.log("aba".replace(y, "c"), y.lastIndex);
++        y.lastIndex = 1;
++        console.log("aba".replace(y, "c"), y.lastIndex);
++        const frozen = Object.freeze(/a/g);
++        try { "aaa".replace(frozen, "b"); console.log("no throw"); }
++        catch (e) { console.log(e instanceof TypeError); }
++        "#,
++    );
++    assert_eq!(
++        out,
++        ["bbb 0", "baa 2", "aba 2", "abc 3", "aba 0", "true"].join("\n")
++    );
++}
++
++#[test]
++fn observable_customisation_still_uses_the_protocol() {
++    let out = eval_console(
++        r#"
++        const own = /a/g;
++        own.exec = function (s) { console.log("own exec"); return null; };
++        console.log("aaa".replace(own, "b"));
++
++        class Sub extends RegExp {
++          exec(s) { console.log("sub exec"); return super.exec(s); }
++        }
++        console.log("aaa".replace(new Sub("a"), "b"));
++
++        console.log("2020-01".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>"));
++        console.log("ab".replace(/(?<x>a)/, (...a) => typeof a[a.length - 1]));
++
++        const flagged = /a/g;
++        Object.defineProperty(flagged, "flags", { value: "" });
++        console.log("aaa".replace(flagged, "b"), flagged.lastIndex);
++
++        const orig = RegExp.prototype.exec;
++        RegExp.prototype.exec = function (s) { console.log("patched"); return orig.call(this, s); };
++        console.log("aaa".replace(/a/, "b"));
++        RegExp.prototype.exec = orig;
++        console.log("aaa".replace(/a/, "b"));
++        "#,
++    );
++    assert_eq!(
++        out,
++        [
++            "own exec", "aaa", "sub exec", "baa", "01/2020", "objectb", "baa 1", "patched", "baa",
++            "baa",
++        ]
++        .join("\n")
++    );
++}
++
++#[test]
++fn a_replacer_cannot_disturb_the_scan() {
++    let out = eval_console(
++        r#"
++        const re = /a/g;
++        console.log("aaa".replace(re, () => { re.lastIndex = 99; return "b"; }), re.lastIndex);
++        "#,
++    );
++    assert_eq!(out, "bbb 99");
++}
+-- 
+2.43.0
+
