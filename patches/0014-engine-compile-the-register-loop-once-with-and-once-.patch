@@ -1,0 +1,111 @@
+From 1cdb45bbaaac815dbb925f4a38ec02f8291e60b2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 14 Dec 2026 09:35:23 +0000
+Subject: [PATCH 14/17] engine: compile the register loop once with and once
+ without budget checks
+
+Every register op began by testing whether an op budget or an interrupt
+flag was installed. The loop is now built in two copies selected once per
+activation, so an unbudgeted run carries neither test. The activation also
+borrows the function's code from its caller instead of taking two more
+references to it per call.
+
+Console bundle, short workload: 6.354 -> 6.241 G instructions (-1.8%).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 35 +++++++++++++++++++++++++++--------
+ 1 file changed, 27 insertions(+), 8 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 0b7a965..0da4855 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3975,8 +3975,7 @@ impl Vm {
+             debug_assert!(
+                 frame.ip == 0 && frame.pending_throw.is_none() && frame.pending_return.is_none()
+             );
+-            let reg = reg.clone();
+-            self.run_reg_frame(frame, &reg)
++            self.run_reg_frame(frame, &proto, reg)
+         } else {
+             self.run_stack_frame(frame)
+         };
+@@ -5701,7 +5700,29 @@ impl Vm {
+     /// no try-handlers (functions with handlers decline translation), so a
+     /// thrown error always tears the frame down; and no suspension ops
+     /// translate, so this never returns `Flow::Suspend`.
+-    fn run_reg_frame(&mut self, mut frame: Box<Frame>, reg: &crate::reg::RegProto) -> Flow {
++    /// Run a register-tier frame. The loop exists in two copies: one that
++    /// charges the op budget and polls for interruption before every op,
++    /// and one with neither check compiled in, chosen once per activation.
++    #[inline]
++    fn run_reg_frame(
++        &mut self,
++        frame: Box<Frame>,
++        proto: &Rc<crate::bytecode::FuncProto>,
++        reg: &crate::reg::RegProto,
++    ) -> Flow {
++        if self.op_budget.is_some() || self.interrupt.is_some() {
++            self.run_reg_frame_impl::<true>(frame, proto, reg)
++        } else {
++            self.run_reg_frame_impl::<false>(frame, proto, reg)
++        }
++    }
++
++    fn run_reg_frame_impl<const COUNTING: bool>(
++        &mut self,
++        mut frame: Box<Frame>,
++        proto: &Rc<crate::bytecode::FuncProto>,
++        reg: &crate::reg::RegProto,
++    ) -> Flow {
+         use crate::reg::{ROp, RUnary};
+         macro_rules! done {
+             ($flow:expr) => {{
+@@ -5710,7 +5731,6 @@ impl Vm {
+                 return outcome;
+             }};
+         }
+-        let proto = frame.func.proto.clone();
+         // Registers 0..num_locals are the localized bindings (already sized
+         // by `init_frame`); the rest are the canonical operand slots.
+         // Grow-only, like `init_frame`: a pooled frame that last served a
+@@ -5740,7 +5760,6 @@ impl Vm {
+         // per-op check would have, and no op the stack tier would not have
+         // reached can run. Pure stack ops charge at the NEXT anchor on
+         // their path (see `RegProto::costs` for why that is exact).
+-        let counting = self.op_budget.is_some() || self.interrupt.is_some();
+         let costs = &reg.costs[..];
+         let mut poll: u32 = 0;
+         let code = &reg.code[..];
+@@ -5763,7 +5782,7 @@ impl Vm {
+             }};
+         }
+         loop {
+-            if counting {
++            if COUNTING {
+                 if let Some(budget) = self.op_budget.as_mut() {
+                     let cost = u64::from(costs[pc]);
+                     if *budget < cost {
+@@ -5992,7 +6011,7 @@ impl Vm {
+                     wr!(*dst, v);
+                 }
+                 ROp::LoadGlobal { dst, name, ic } => {
+-                    let name = Self::const_name_proto(&proto, *name);
++                    let name = Self::const_name_proto(proto, *name);
+                     let v = tryv!(self.ic_load_global(name, reg.ic.get(*ic as usize)));
+                     wr!(*dst, v);
+                 }
+@@ -6501,7 +6520,7 @@ impl Vm {
+                 // loop's native stack frame small (same split — and same
+                 // reason — as `step`/`step_cold`).
+                 cold => {
+-                    tryv!(self.rstep_cold(&mut frame, reg, &proto, cold));
++                    tryv!(self.rstep_cold(&mut frame, reg, proto, cold));
+                     regs = win!();
+                 }
+             }
+-- 
+2.43.0
+

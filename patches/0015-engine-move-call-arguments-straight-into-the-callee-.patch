@@ -1,7 +1,7 @@
 From c76b30787d3b3d12977ab71b4080b39244759e21 Mon Sep 17 00:00:00 2001
 From: Claude <noreply@anthropic.com>
 Date: Mon, 14 Dec 2026 09:35:32 +0000
-Subject: [PATCH 14/16] engine: move call arguments straight into the callee's
+Subject: [PATCH 15/17] engine: move call arguments straight into the callee's
  parameter registers
 
 A direct call copied each argument into the callee frame's argument
