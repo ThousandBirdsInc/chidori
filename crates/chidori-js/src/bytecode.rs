@@ -337,6 +337,93 @@ pub struct IcEntry {
     pub own_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
     /// As `own_shape`, for the prototype holder's `proto_slot`.
     pub proto_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+    /// Polymorphic caches for everything the monomorphic fields above do
+    /// not cover; allocated on a site's first such access. See [`IcExt`].
+    pub ext: std::cell::RefCell<Option<Box<IcExt>>>,
+}
+
+/// The polymorphic part of an inline-cache site.
+#[derive(Default)]
+pub struct IcExt {
+    /// Read-side entries: further receiver shapes, properties found any
+    /// number of levels up the prototype chain, getters, keys absent from
+    /// the whole chain, and receivers that are not plain objects
+    /// (functions, arrays, primitives).
+    pub chain: Vec<ChainIc>,
+    /// Write-side entries: further receiver shapes for in-place writes, and
+    /// shape transitions for writes that ADD a property.
+    pub sets: Vec<SetIc>,
+    /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
+    /// site is megamorphic and stops caching.
+    pub fills: u16,
+    /// Next entry to replace once a list is full.
+    pub victim: u8,
+}
+
+impl std::fmt::Debug for IcExt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "IcExt({} reads, {} writes)",
+            self.chain.len(),
+            self.sets.len()
+        )
+    }
+}
+
+/// Entries kept per polymorphic cache; the oldest is replaced.
+pub const IC_WAYS: usize = 4;
+/// Refill budget of a site's polymorphic caches (see [`IcExt::fills`]).
+pub const IC_MAX_FILLS: u16 = 200;
+/// Longest prototype chain a cache entry records.
+pub const IC_MAX_DEPTH: usize = 8;
+
+/// One level of a cached prototype-chain walk: what must still be true of
+/// the object found at that level for the cached outcome to stand.
+pub enum ChainLevel {
+    /// A shaped object: shape identity pins its exact key list, whichever
+    /// object it is.
+    Shape(Rc<crate::shape::Shape>),
+    /// A dictionary-mode object (built-in prototypes, constructors): pinned
+    /// by identity plus the dictionary epoch (`value::dict_epoch`). Held
+    /// weakly — the weak count keeps the address from being reused.
+    Dict(std::rc::Weak<std::cell::RefCell<crate::value::ObjectData>>),
+}
+
+/// A cached `[[Get]]` outcome: starting at the receiver (or, for a primitive
+/// receiver, its wrapper prototype), `levels` are the objects walked, none
+/// but the last holding the key. `slot` is the key's slot on the last level,
+/// or [`ChainIc::ABSENT`] when the chain ends without it.
+pub struct ChainIc {
+    pub levels: Box<[ChainLevel]>,
+    pub slot: u32,
+    /// `value::dict_epoch()` at fill; checked only when `has_dict`.
+    pub epoch: u64,
+    pub has_dict: bool,
+}
+
+impl ChainIc {
+    pub const ABSENT: u32 = u32::MAX;
+}
+
+/// A cached `[[Set]]` outcome for a plain-object receiver at shape `from`.
+pub struct SetIc {
+    pub from: Rc<crate::shape::Shape>,
+    pub kind: SetIcKind,
+}
+
+pub enum SetIcKind {
+    /// The receiver owns the key at this slot.
+    Own(u32),
+    /// The receiver lacks the key and so does its whole prototype chain
+    /// (`protos`, starting at the receiver's prototype): the write appends
+    /// the property, moving the receiver to shape `to`.
+    Add {
+        to: Rc<crate::shape::Shape>,
+        protos: Box<[ChainLevel]>,
+        epoch: u64,
+        has_dict: bool,
+    },
 }
 
 impl FuncProto {

@@ -1,0 +1,471 @@
+//! Polymorphic inline caches: prototype-chain reads and property-adding
+//! writes.
+//!
+//! The monomorphic fields of [`IcEntry`] answer "the receiver's own data
+//! property at a known slot". Everything else a property site commonly does
+//! is cached here, as a short list of entries per site ([`IcExt`]):
+//!
+//! - a property found any number of levels up the prototype chain (methods
+//!   on instances that have own fields, inherited methods two classes up);
+//! - a getter anywhere on that chain;
+//! - a key that is absent from the whole chain (`props.key`, `x.then`);
+//! - receivers that are not plain objects: functions and constructors
+//!   (`Object.keys`, `React.createElement`), arrays, and primitives, whose
+//!   lookup starts at the wrapper prototype (`str.replace`, `n.toFixed`);
+//! - further receiver shapes at a site that sees more than one;
+//! - writes that ADD a property (`this.x = …` in a constructor), as a cached
+//!   shape transition.
+//!
+//! A cached outcome is a fact about KEY LAYOUT only: "walking the chain from
+//! the receiver, these levels do not hold the key and this one holds it at
+//! slot N". Each level is pinned either by shape identity (a shape is an
+//! exact key list, so any object of that shape will do) or, for
+//! dictionary-mode objects such as built-in prototypes, by object identity
+//! plus the dictionary epoch (`value::dict_epoch`), which moves whenever a
+//! watched dictionary object gains or loses a key. A hit re-walks the live
+//! chain checking each level, then reads the property's CURRENT kind and
+//! value, so value updates, attribute changes and prototype swaps can never
+//! produce a stale answer — only a miss, which falls back to the ordinary
+//! lookup. Keys with exotic own behavior on some object kind (`length`,
+//! array indices, canonical numeric strings) are never cached here, and
+//! neither is any chain that passes through a Proxy or a module namespace.
+
+use std::rc::Rc;
+
+use crate::bytecode::{
+    ChainIc, ChainLevel, IcEntry, IcExt, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS, IC_WAYS,
+};
+use crate::value::{
+    dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
+};
+use crate::vm::Vm;
+
+/// Outcome of consulting a site's read entries.
+pub(crate) enum ChainHit {
+    Value(Value),
+    /// An accessor: call this getter with the original receiver. Returned
+    /// rather than called so no cache borrow spans the (re-entrant) call.
+    Getter(Value),
+    Miss,
+}
+
+/// Whether `name` has only ordinary own-property behavior on every object
+/// kind (so a chain walk may treat every non-Proxy level as a plain map).
+#[inline]
+fn plain_name(name: &str) -> bool {
+    name != "length"
+        && crate::value::canonical_index(name).is_none()
+        && !crate::vm::is_canonical_numeric(name)
+}
+
+#[inline]
+fn exotic_lookup(b: &ObjectData) -> bool {
+    matches!(
+        b.internal,
+        Internal::Proxy(_) | Internal::ModuleNamespace(_)
+    )
+}
+
+#[inline]
+fn level_ok(level: &ChainLevel, obj: &JsObject, b: &ObjectData) -> bool {
+    match level {
+        ChainLevel::Shape(s) => {
+            b.own_shape().is_some_and(|c| Rc::ptr_eq(c, s)) && !exotic_lookup(b)
+        }
+        ChainLevel::Dict(w) => {
+            std::ptr::eq(w.as_ptr(), Rc::as_ptr(&obj.0)) && b.own_shape().is_none()
+        }
+    }
+}
+
+#[inline]
+fn same_level(a: &ChainLevel, b: &ChainLevel) -> bool {
+    match (a, b) {
+        (ChainLevel::Shape(x), ChainLevel::Shape(y)) => Rc::ptr_eq(x, y),
+        (ChainLevel::Dict(x), ChainLevel::Dict(y)) => x.ptr_eq(y),
+        _ => false,
+    }
+}
+
+#[inline]
+fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+    if slot == ChainIc::ABSENT {
+        // The cached chain ended here; it still must.
+        return if b.proto.is_none() {
+            ChainHit::Value(Value::Undefined)
+        } else {
+            ChainHit::Miss
+        };
+    }
+    match b.own_prop_at(slot as usize).map(|p| &p.kind) {
+        Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
+        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(g.clone()),
+        Some(PropertyKind::Accessor { get: None, .. }) => ChainHit::Value(Value::Undefined),
+        None => ChainHit::Miss,
+    }
+}
+
+/// Consult the read entries for a lookup starting at `start`.
+#[inline]
+pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
+    'entries: for e in &ext.chain {
+        if e.has_dict && e.epoch != dict_epoch() {
+            continue;
+        }
+        let last = e.levels.len() - 1;
+        let mut cur = {
+            let b = start.borrow();
+            if !level_ok(&e.levels[0], start, &b) {
+                continue;
+            }
+            if last == 0 {
+                match read_slot(&b, e.slot) {
+                    ChainHit::Miss => continue,
+                    hit => return hit,
+                }
+            }
+            match &b.proto {
+                Some(p) => p.clone(),
+                None => continue,
+            }
+        };
+        for (i, level) in e.levels.iter().enumerate().skip(1) {
+            let next = {
+                let b = cur.borrow();
+                if !level_ok(level, &cur, &b) {
+                    continue 'entries;
+                }
+                if i == last {
+                    match read_slot(&b, e.slot) {
+                        ChainHit::Miss => continue 'entries,
+                        hit => return hit,
+                    }
+                }
+                match &b.proto {
+                    Some(p) => p.clone(),
+                    None => continue 'entries,
+                }
+            };
+            cur = next;
+        }
+    }
+    ChainHit::Miss
+}
+
+/// Whether the live chain starting at `first` is exactly `levels` and then
+/// ends — the "key is absent from every prototype" half of an add entry.
+#[inline]
+fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
+    let mut cur = first.cloned();
+    for level in levels {
+        let Some(c) = cur else { return false };
+        let next = {
+            let b = c.borrow();
+            if !level_ok(level, &c, &b) {
+                return false;
+            }
+            b.proto.clone()
+        };
+        cur = next;
+    }
+    cur.is_none()
+}
+
+/// Consult the write entries for a plain-object receiver (already mutably
+/// borrowed as `b`). `Ok(())` means the write was performed.
+#[inline]
+pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool {
+    let Some(shape) = b.own_shape() else {
+        return false;
+    };
+    let Some(e) = ext.sets.iter().find(|e| Rc::ptr_eq(&e.from, shape)) else {
+        return false;
+    };
+    match &e.kind {
+        SetIcKind::Own(slot) => {
+            if let Some(prop) = b.own_prop_at_mut(*slot as usize) {
+                if let PropertyKind::Data {
+                    value: cell,
+                    writable: true,
+                } = &mut prop.kind
+                {
+                    *cell = value.clone();
+                    return true;
+                }
+            }
+            false
+        }
+        SetIcKind::Add {
+            to,
+            protos,
+            epoch,
+            has_dict,
+        } => {
+            b.extensible
+                && (!*has_dict || *epoch == dict_epoch())
+                && protos_match(b.proto.as_ref(), protos)
+                && b.own_append_cached(&e.from, to, value.clone()).is_ok()
+        }
+    }
+}
+
+/// Run `f` on the site's extension if it may still take new entries.
+fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
+    let mut slot = ic.ext.borrow_mut();
+    let ext = slot.get_or_insert_with(Default::default);
+    if ext.fills >= IC_MAX_FILLS {
+        return;
+    }
+    ext.fills += 1;
+    if ext.fills == IC_MAX_FILLS {
+        // Megamorphic: stop paying for entries that keep missing.
+        ext.chain = Vec::new();
+        ext.sets = Vec::new();
+        return;
+    }
+    f(ext);
+}
+
+fn fillable(ic: &IcEntry) -> bool {
+    ic.ext
+        .borrow()
+        .as_ref()
+        .is_none_or(|e| e.fills < IC_MAX_FILLS)
+}
+
+fn push_chain(ic: &IcEntry, entry: ChainIc) {
+    with_fillable(ic, |ext| {
+        if let Some(old) = ext
+            .chain
+            .iter_mut()
+            .find(|o| same_level(&o.levels[0], &entry.levels[0]))
+        {
+            *old = entry;
+        } else if ext.chain.len() < IC_WAYS {
+            ext.chain.push(entry);
+        } else {
+            let v = ext.victim as usize % IC_WAYS;
+            ext.victim = ext.victim.wrapping_add(1);
+            ext.chain[v] = entry;
+        }
+    });
+}
+
+fn push_set(ic: &IcEntry, entry: SetIc) {
+    with_fillable(ic, |ext| {
+        if let Some(old) = ext
+            .sets
+            .iter_mut()
+            .find(|o| Rc::ptr_eq(&o.from, &entry.from))
+        {
+            *old = entry;
+        } else if ext.sets.len() < IC_WAYS {
+            ext.sets.push(entry);
+        } else {
+            let v = ext.victim as usize % IC_WAYS;
+            ext.victim = ext.victim.wrapping_add(1);
+            ext.sets[v] = entry;
+        }
+    });
+}
+
+/// Record `obj` as a chain level. Dictionary objects are collected in
+/// `dicts` to be watched once the walk holds no borrow.
+fn record_level(
+    obj: &JsObject,
+    b: &ObjectData,
+    levels: &mut Vec<ChainLevel>,
+    dicts: &mut Vec<JsObject>,
+) {
+    match b.own_shape() {
+        Some(s) => levels.push(ChainLevel::Shape(s.clone())),
+        None => {
+            levels.push(ChainLevel::Dict(Rc::downgrade(&obj.0)));
+            dicts.push(obj.clone());
+        }
+    }
+}
+
+impl Vm {
+    /// The object a named lookup on `base` starts at: the object itself, or
+    /// a primitive's wrapper prototype. `None` for values with no properties
+    /// (the caller's ordinary path raises the TypeError).
+    #[inline]
+    pub(crate) fn lookup_start(&self, base: &Value) -> Option<JsObject> {
+        Some(match base {
+            Value::Object(o) => o.clone(),
+            Value::String(_) => self.realm.string_proto.clone(),
+            Value::Number(_) => self.realm.number_proto.clone(),
+            Value::Bool(_) => self.realm.boolean_proto.clone(),
+            _ => return None,
+        })
+    }
+
+    /// Read-miss path: perform the lookup for `name` starting at `start`,
+    /// and cache its layout when it is cacheable.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn chain_get_fill(
+        &mut self,
+        start: &JsObject,
+        receiver: &Value,
+        name: &JsString,
+        ic: &IcEntry,
+    ) -> Result<Value, Value> {
+        let key = PropertyKey::Str(name.clone());
+        if !plain_name(name.as_str()) || !fillable(ic) {
+            return self.get_prop(receiver, &key);
+        }
+        let mut levels = Vec::new();
+        let mut dicts = Vec::new();
+        let mut cur = start.clone();
+        let (slot, hit) = loop {
+            let next = {
+                let b = cur.borrow();
+                if exotic_lookup(&b) || levels.len() >= IC_MAX_DEPTH {
+                    drop(b);
+                    return self.get_prop(receiver, &key);
+                }
+                // A dictionary-mode RECEIVER is an object being used as a map
+                // (it was demoted by a delete or by index keys): watching it
+                // would move the epoch on every insert and evict every
+                // entry that leans on a dictionary prototype.
+                if levels.is_empty() && b.own_shape().is_none() {
+                    drop(b);
+                    return self.get_prop(receiver, &key);
+                }
+                record_level(&cur, &b, &mut levels, &mut dicts);
+                if let Some((idx, _, prop)) = b.own_get_full(&key) {
+                    let hit = match &prop.kind {
+                        PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
+                        PropertyKind::Accessor { get: Some(g), .. } => ChainHit::Getter(g.clone()),
+                        PropertyKind::Accessor { get: None, .. } => {
+                            ChainHit::Value(Value::Undefined)
+                        }
+                    };
+                    break (idx as u32, hit);
+                }
+                match &b.proto {
+                    Some(p) => p.clone(),
+                    None => break (ChainIc::ABSENT, ChainHit::Value(Value::Undefined)),
+                }
+            };
+            cur = next;
+        };
+        let has_dict = !dicts.is_empty();
+        for d in &dicts {
+            d.borrow_mut().watch_for_ic();
+        }
+        push_chain(
+            ic,
+            ChainIc {
+                levels: levels.into_boxed_slice(),
+                slot,
+                epoch: dict_epoch(),
+                has_dict,
+            },
+        );
+        match hit {
+            ChainHit::Value(v) => Ok(v),
+            ChainHit::Getter(g) => self.call(g, receiver.clone(), &[]),
+            ChainHit::Miss => unreachable!("the walk resolves or returns"),
+        }
+    }
+
+    /// Remember that plain-object receivers of shape `from` own `name` at
+    /// `slot` (a further shape at a site whose monomorphic cache is taken).
+    pub(crate) fn set_own_fill(ic: &IcEntry, from: Rc<crate::shape::Shape>, slot: u32) {
+        push_set(
+            ic,
+            SetIc {
+                from,
+                kind: SetIcKind::Own(slot),
+            },
+        );
+    }
+
+    /// Write-miss path for a property the receiver does not own: perform the
+    /// ordinary `[[Set]]`, and when it turned out to be a plain append with
+    /// nothing on the prototype chain to consult, cache the transition.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn set_add_fill(
+        &mut self,
+        o: &JsObject,
+        name: &JsString,
+        value: Value,
+        strict: bool,
+        ic: &IcEntry,
+    ) -> Result<(), Value> {
+        let key = PropertyKey::Str(name.clone());
+        let base = Value::Object(o.clone());
+        let plan = self.set_add_plan(o, &key, ic);
+        if strict {
+            self.set_prop_strict(&base, &key, value)?;
+        } else {
+            self.set_prop(&base, &key, value)?;
+        }
+        if let Some((from, protos, dicts)) = plan {
+            let to = match o.borrow().own_shape() {
+                Some(s) if s.appends(&from, &key) => s.clone(),
+                _ => return Ok(()),
+            };
+            let has_dict = !dicts.is_empty();
+            for d in &dicts {
+                d.borrow_mut().watch_for_ic();
+            }
+            push_set(
+                ic,
+                SetIc {
+                    from,
+                    kind: SetIcKind::Add {
+                        to,
+                        protos: protos.into_boxed_slice(),
+                        epoch: dict_epoch(),
+                        has_dict,
+                    },
+                },
+            );
+        }
+        Ok(())
+    }
+
+    /// The cacheable description of "assigning `key` to `o` appends an own
+    /// property": the receiver's current shape and its prototype chain, none
+    /// of whose levels holds the key. `None` when the write is anything else.
+    fn set_add_plan(
+        &self,
+        o: &JsObject,
+        key: &PropertyKey,
+        ic: &IcEntry,
+    ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
+        if !key.as_str().is_some_and(plain_name) || !fillable(ic) {
+            return None;
+        }
+        let (from, mut cur) = {
+            let b = o.borrow();
+            if !matches!(b.internal, Internal::Ordinary) || !b.extensible {
+                return None;
+            }
+            let from = b.own_shape()?.clone();
+            if from.lookup(key).is_some() {
+                return None;
+            }
+            (from, b.proto.clone())
+        };
+        let mut levels = Vec::new();
+        let mut dicts = Vec::new();
+        while let Some(c) = cur {
+            let next = {
+                let b = c.borrow();
+                if exotic_lookup(&b) || levels.len() >= IC_MAX_DEPTH || b.own_contains_key(key) {
+                    return None;
+                }
+                record_level(&c, &b, &mut levels, &mut dicts);
+                b.proto.clone()
+            };
+            cur = next;
+        }
+        Some((from, levels, dicts))
+    }
+}

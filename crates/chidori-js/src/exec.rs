@@ -4358,8 +4358,16 @@ impl Vm {
                     // Refill: own data property first (ordinary only),
                     // then a one-level proto data property when no own
                     // props can shadow.
+                    //
+                    // A site whose monomorphic cache already holds ANOTHER
+                    // shape keeps it: this receiver goes to the polymorphic
+                    // entries below instead of evicting it on every visit.
+                    let mono_taken = match (b.own_shape(), &*ic.own_shape.borrow()) {
+                        (Some(s), Some(c)) => !Rc::ptr_eq(c, s),
+                        _ => false,
+                    };
                     let key = PropertyKey::Str(name.clone());
-                    if is_ord {
+                    if is_ord && !mono_taken {
                         if let Some((idx, _, prop)) = b.own_get_full(&key) {
                             if let PropertyKind::Data { value, .. } = &prop.kind {
                                 ic.own_slot.set(idx as u32);
@@ -4369,7 +4377,7 @@ impl Vm {
                             }
                         }
                     }
-                    if b.own_is_empty() {
+                    if b.own_is_empty() && !mono_taken {
                         if let Some(p) = &b.proto {
                             let pb = p.borrow();
                             if matches!(pb.internal, Internal::Ordinary)
@@ -4390,6 +4398,21 @@ impl Vm {
                         }
                     }
                 }
+            }
+        }
+        // Polymorphic entries (src/ic.rs): other shapes, prototype chains,
+        // getters, absent keys, and non-plain-object receivers.
+        if let Some(ic) = ic {
+            if let Some(start) = self.lookup_start(obj) {
+                let hit = match ic.ext.borrow().as_deref() {
+                    Some(ext) => crate::ic::chain_lookup(&start, ext),
+                    None => crate::ic::ChainHit::Miss,
+                };
+                return match hit {
+                    crate::ic::ChainHit::Value(v) => Ok(v),
+                    crate::ic::ChainHit::Getter(g) => self.call(g, obj.clone(), &[]),
+                    crate::ic::ChainHit::Miss => self.chain_get_fill(&start, obj, name, ic),
+                };
             }
         }
         self.get_prop(obj, &PropertyKey::Str(name.clone()))
@@ -4452,19 +4475,42 @@ impl Vm {
                             }
                         }
                     }
+                    // Polymorphic entries (src/ic.rs): further shapes, and
+                    // cached transitions for writes that add the property.
+                    if let Some(ext) = ic.ext.borrow().as_deref() {
+                        if crate::ic::set_lookup(&mut b, ext, &value) {
+                            return Ok(value);
+                        }
+                    }
                     let key = PropertyKey::Str(name.clone());
                     let new_shape = b.own_shape().cloned();
+                    let mono_taken = match (&new_shape, &*ic.own_shape.borrow()) {
+                        (Some(s), Some(c)) => !Rc::ptr_eq(c, s),
+                        _ => false,
+                    };
+                    let mut absent = true;
                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
+                        absent = false;
                         if let PropertyKind::Data {
                             value: slot,
                             writable: true,
                         } = &mut prop.kind
                         {
-                            ic.own_slot.set(idx as u32);
-                            *ic.own_shape.borrow_mut() = new_shape;
                             *slot = value.clone();
+                            match new_shape {
+                                Some(s) if mono_taken => Self::set_own_fill(ic, s, idx as u32),
+                                s => {
+                                    ic.own_slot.set(idx as u32);
+                                    *ic.own_shape.borrow_mut() = s;
+                                }
+                            }
                             return Ok(value);
                         }
+                    }
+                    if absent {
+                        drop(b);
+                        self.set_add_fill(o, name, value.clone(), strict, ic)?;
+                        return Ok(value);
                     }
                 }
             }
@@ -8647,86 +8693,82 @@ impl Vm {
         } else {
             self.realm.function_proto.clone()
         };
-        let obj = self.alloc(ObjectData::new(
-            Some(func_proto),
-            Internal::Function(FunctionInner::Bytecode(bf)),
-        ));
-        {
-            let mut b = obj.borrow_mut();
-            b.own_insert(
-                PropertyKey::str("length"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::Number(length as f64),
-                        writable: false,
-                    },
-                    enumerable: false,
-                    configurable: true,
-                },
-            );
-            b.own_insert(
-                PropertyKey::str("name"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::str(&name),
-                        writable: false,
-                    },
-                    enumerable: false,
-                    configurable: true,
-                },
-            );
-        }
-        // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`.
-        if matches!(
+        // Born SHAPED under the realm's shared closure layouts: one slot
+        // vector per function (and one for its `prototype` object) instead
+        // of a hash table each.
+        let shapes = self
+            .realm
+            .fn_shapes
+            .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
+        let hidden = |value: Value, writable: bool, configurable: bool| Property {
+            kind: PropertyKind::Data { value, writable },
+            enumerable: false,
+            configurable,
+        };
+        let ctor_like = matches!(
             kind,
             FuncKind::Normal | FuncKind::ClassCtor | FuncKind::DerivedCtor
-        ) {
-            let proto_obj = self.new_object();
-            proto_obj.borrow_mut().own_insert(
-                PropertyKey::str("constructor"),
-                Property::builtin(Value::Object(obj.clone())),
-            );
-            obj.borrow_mut().own_insert(
-                PropertyKey::str("prototype"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::Object(proto_obj),
-                        // A CLASS constructor's `prototype` is read-only
-                        // (spec ClassDefinitionEvaluation); an ordinary
-                        // function's is writable.
-                        writable: !kind.is_class_ctor(),
-                    },
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
-        } else if matches!(
+        );
+        let generator_like = matches!(
             kind,
             FuncKind::Generator
                 | FuncKind::GeneratorMethod
                 | FuncKind::AsyncGenerator
                 | FuncKind::AsyncGeneratorMethod
-        ) {
-            // A generator/async-generator function's `.prototype` is an object
-            // whose [[Prototype]] is %Generator%/%AsyncGenerator% — and it has no
-            // `constructor` property (spec 27.3.3 / 27.4.3).
+        );
+        let has_prototype = ctor_like || generator_like;
+        let mut slots = Vec::with_capacity(2 + usize::from(has_prototype));
+        slots.push(hidden(Value::Number(length as f64), false, true));
+        slots.push(hidden(Value::str(&name), false, true));
+        let shape = if has_prototype {
+            &shapes.with_prototype
+        } else {
+            &shapes.plain
+        };
+        // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`
+        // holding `constructor`. A generator/async-generator function's is
+        // an object whose [[Prototype]] is %Generator%/%AsyncGenerator% with
+        // no `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
+        // written once the function object exists.
+        let proto_obj = if ctor_like {
+            Some(self.alloc(ObjectData::new_shaped_with(
+                Some(self.realm.object_proto.clone()),
+                shapes.prototype_object.clone(),
+                vec![Property::builtin(Value::Undefined)],
+                false,
+            )))
+        } else if generator_like {
             let instance_proto = if kind.is_async() {
                 self.realm.async_generator_proto.clone()
             } else {
                 self.realm.generator_proto.clone()
             };
-            let proto_obj = self.alloc_ordinary(Some(instance_proto));
-            obj.borrow_mut().own_insert(
-                PropertyKey::str("prototype"),
-                Property {
-                    kind: PropertyKind::Data {
-                        value: Value::Object(proto_obj),
-                        writable: true,
-                    },
-                    enumerable: false,
-                    configurable: false,
-                },
-            );
+            Some(self.alloc_ordinary(Some(instance_proto)))
+        } else {
+            None
+        };
+        if let Some(p) = &proto_obj {
+            // A CLASS constructor's `prototype` is read-only (spec
+            // ClassDefinitionEvaluation); other functions' are writable.
+            slots.push(hidden(
+                Value::Object(p.clone()),
+                !kind.is_class_ctor(),
+                false,
+            ));
+        }
+        let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
+        data.internal = Internal::Function(FunctionInner::Bytecode(bf));
+        let obj = self.alloc(data);
+        if ctor_like {
+            if let Some(p) = &proto_obj {
+                if let Some(Property {
+                    kind: PropertyKind::Data { value, .. },
+                    ..
+                }) = p.borrow_mut().own_prop_at_mut(0)
+                {
+                    *value = Value::Object(obj.clone());
+                }
+            }
         }
         obj
     }

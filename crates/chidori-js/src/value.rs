@@ -1207,9 +1207,35 @@ pub(crate) enum PropStorage {
     Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
 }
 
+thread_local! {
+    /// Bumped whenever a dictionary-mode object that an inline cache watches
+    /// (see `ObjectData::ic_watched`) gains or loses a key. Prototype-chain
+    /// caches that passed through such an object record the epoch they were
+    /// filled at and miss once it moves. Purely a cache-validity signal: it
+    /// is never observable and never serialized.
+    static DICT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The current dictionary-watch epoch (see [`DICT_EPOCH`]).
+#[inline]
+pub fn dict_epoch() -> u64 {
+    DICT_EPOCH.with(|e| e.get())
+}
+
+#[cold]
+fn bump_dict_epoch() {
+    DICT_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
+}
+
 impl Default for PropStorage {
+    /// Empty storage under the thread's shared root shape: every object is
+    /// born shaped and only a demoting edge (delete, index-key spam, very
+    /// wide objects) moves it to a private dictionary.
     fn default() -> Self {
-        PropStorage::Dict(crate::fxhash::FxIndexMap::default())
+        PropStorage::Shaped {
+            shape: crate::shape::Shape::thread_root(),
+            slots: Vec::new(),
+        }
     }
 }
 
@@ -1347,6 +1373,12 @@ pub struct ObjectData {
     /// scan); drift could only ever be toward `true`, which merely declines
     /// a fast path — never toward an unsound `false`.
     has_idx_keys: bool,
+    /// Set once an inline cache records this DICTIONARY-mode object as a
+    /// level of a prototype-chain lookup (see [`dict_epoch`]). A watched
+    /// object bumps the epoch whenever its key set changes, which is what
+    /// invalidates those caches. Never set on shaped objects — their shape
+    /// identity already pins the key set.
+    ic_watched: bool,
     pub internal: Internal,
     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
     /// Boxed so the common no-privates object pays one pointer. Attached
@@ -1362,6 +1394,7 @@ impl ObjectData {
             props: PropStorage::default(),
             extensible: true,
             has_idx_keys: false,
+            ic_watched: false,
             internal,
             privates: None,
         }
@@ -1379,6 +1412,7 @@ impl ObjectData {
             },
             extensible: true,
             has_idx_keys: false,
+            ic_watched: false,
             internal: Internal::Ordinary,
             privates: None,
         }
@@ -1406,6 +1440,7 @@ impl ObjectData {
             props: PropStorage::Shaped { shape, slots },
             extensible: true,
             has_idx_keys,
+            ic_watched: false,
             internal: Internal::Ordinary,
             privates: None,
         }
@@ -1537,7 +1572,13 @@ impl ObjectData {
     pub fn own_insert(&mut self, key: PropertyKey, prop: Property) -> Option<Property> {
         self.has_idx_keys |= key.array_index().is_some();
         match &mut self.props {
-            PropStorage::Dict(m) => return m.insert(key, prop),
+            PropStorage::Dict(m) => {
+                let old = m.insert(key, prop);
+                if old.is_none() && self.ic_watched {
+                    bump_dict_epoch();
+                }
+                return old;
+            }
             PropStorage::Shaped { shape, slots } => {
                 if let Some(slot) = shape.lookup(&key) {
                     // Replacing at an existing key keeps slot order in both
@@ -1576,6 +1617,9 @@ impl ObjectData {
             PropStorage::Dict(m) => m.shift_remove(key),
             PropStorage::Shaped { .. } => unreachable!("demoted above"),
         };
+        if self.ic_watched && removed.is_some() {
+            bump_dict_epoch();
+        }
         if self.has_idx_keys && removed.is_some() {
             // Deletes are rare and already O(n) (shift_remove); keep the
             // flag exact by recounting.
@@ -1624,6 +1668,41 @@ impl ObjectData {
         match &self.props {
             PropStorage::Shaped { shape, .. } => Some(shape),
             PropStorage::Dict(_) => None,
+        }
+    }
+
+    /// Mark this dictionary-mode object as a level of a cached prototype-chain
+    /// lookup, so later key-set changes invalidate that cache. Returns
+    /// `false` (and marks nothing) for a shaped object.
+    #[inline]
+    pub fn watch_for_ic(&mut self) -> bool {
+        match &self.props {
+            PropStorage::Dict(_) => {
+                self.ic_watched = true;
+                true
+            }
+            PropStorage::Shaped { .. } => false,
+        }
+    }
+
+    /// Append a default data property by a CACHED shape transition: valid
+    /// only when the object is currently at `from`, and `to` is `from` plus
+    /// the key being added (the caller's cache established both). Returns
+    /// the value back when the object is no longer at `from`.
+    #[inline]
+    pub fn own_append_cached(
+        &mut self,
+        from: &Rc<crate::shape::Shape>,
+        to: &Rc<crate::shape::Shape>,
+        value: Value,
+    ) -> Result<(), Value> {
+        match &mut self.props {
+            PropStorage::Shaped { shape, slots } if Rc::ptr_eq(shape, from) => {
+                *shape = to.clone();
+                slots.push(Property::data(value));
+                Ok(())
+            }
+            _ => Err(value),
         }
     }
 
@@ -1758,6 +1837,9 @@ impl ObjectData {
     #[inline]
     pub fn own_clear(&mut self) {
         self.has_idx_keys = false;
+        if self.ic_watched {
+            bump_dict_epoch();
+        }
         match &mut self.props {
             PropStorage::Dict(m) => m.clear(),
             PropStorage::Shaped { shape, slots } => {
@@ -1772,6 +1854,9 @@ impl ObjectData {
     #[inline]
     pub fn set_props_map(&mut self, map: crate::fxhash::FxIndexMap<PropertyKey, Property>) {
         self.has_idx_keys = map.keys().any(|k| k.array_index().is_some());
+        if self.ic_watched {
+            bump_dict_epoch();
+        }
         self.props = PropStorage::Dict(map);
     }
 
@@ -1782,6 +1867,9 @@ impl ObjectData {
     #[inline]
     pub fn take_props_values(&mut self) -> PropsIntoValues {
         self.has_idx_keys = false;
+        if self.ic_watched {
+            bump_dict_epoch();
+        }
         match std::mem::take(&mut self.props) {
             PropStorage::Dict(m) => PropsIntoValues::Dict(m.into_values()),
             PropStorage::Shaped { slots, .. } => PropsIntoValues::Slots(slots.into_iter()),

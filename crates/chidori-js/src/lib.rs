@@ -33,6 +33,7 @@ pub mod fxhash;
 pub mod gc;
 pub mod generator;
 pub mod host;
+mod ic;
 pub mod image;
 pub mod iter;
 /// Cranelift baseline JIT for the typed kernel tier; present only under the

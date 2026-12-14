@@ -207,6 +207,35 @@ pub struct Realm {
     /// layouts. Per-realm (not global) so shape identity checks stay
     /// realm-local, mirroring the proto-identity inline caches.
     pub shape_root: Rc<crate::shape::Shape>,
+    /// Shared key layouts of closure objects (see [`FnShapes`]), built on
+    /// the first closure this realm creates.
+    pub fn_shapes: std::cell::OnceCell<FnShapes>,
+}
+
+/// The key layouts every bytecode closure is born with, so creating one is
+/// a slot vector under a shared shape rather than a private hash table per
+/// function (and per `prototype` object).
+pub struct FnShapes {
+    /// `length`, `name` — arrows, methods, async functions.
+    pub plain: Rc<crate::shape::Shape>,
+    /// `length`, `name`, `prototype` — constructors and generators.
+    pub with_prototype: Rc<crate::shape::Shape>,
+    /// `constructor` — a constructor's fresh `prototype` object.
+    pub prototype_object: Rc<crate::shape::Shape>,
+}
+
+impl FnShapes {
+    pub fn new(root: &Rc<crate::shape::Shape>) -> FnShapes {
+        use crate::value::PropertyKey;
+        let plain = root
+            .transition(PropertyKey::str("length"))
+            .transition(PropertyKey::str("name"));
+        FnShapes {
+            with_prototype: plain.transition(PropertyKey::str("prototype")),
+            plain,
+            prototype_object: root.transition(PropertyKey::str("constructor")),
+        }
+    }
 }
 
 impl Realm {
@@ -355,7 +384,8 @@ impl Realm {
             symbol_eval_vars: bare_symbol(24, "[[EvalVarsScope]]"),
             lazy_sections: Vec::new(),
             symbol_registry: indexmap::IndexMap::new(),
-            shape_root: crate::shape::Shape::new_root(),
+            shape_root: crate::shape::Shape::thread_root(),
+            fn_shapes: std::cell::OnceCell::new(),
         }
     }
 }

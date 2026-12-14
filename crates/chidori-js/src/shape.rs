@@ -102,8 +102,29 @@ impl std::fmt::Debug for Shape {
     }
 }
 
+thread_local! {
+    /// The root every object on this thread is born under. One tree per
+    /// thread (not per realm) so objects created without a realm at hand —
+    /// built-in prototypes and constructors, functions, arrays — are shaped
+    /// too, and the inline caches can verify a prototype chain by shape
+    /// identity alone. A shape is only ever a key list, so sharing the tree
+    /// between realms shares nothing observable.
+    static THREAD_ROOT: Rc<Shape> = Shape::new_root();
+}
+
+/// Objects wider than this are stored in dictionary mode: a transition
+/// chain per key stops paying for itself (the global object, large
+/// namespace tables).
+const MAX_SHAPED_KEYS: usize = 128;
+
 impl Shape {
-    /// The empty root of a transition tree (one per realm, held by `Realm`).
+    /// This thread's shared root shape (see [`THREAD_ROOT`]).
+    pub fn thread_root() -> Rc<Shape> {
+        THREAD_ROOT.with(Rc::clone)
+    }
+
+    /// A fresh, private root (tests and tools; the engine uses
+    /// [`Shape::thread_root`]).
     pub fn new_root() -> Rc<Shape> {
         Rc::new(Shape {
             parent: None,
@@ -324,6 +345,6 @@ impl Shape {
     /// an object used as a sparse array — dictionary mode fits better).
     #[inline]
     pub fn can_append(key: &PropertyKey, len: usize) -> bool {
-        len < INDEX_KEY_BOUND || key.array_index().is_none()
+        len < MAX_SHAPED_KEYS && (len < INDEX_KEY_BOUND || key.array_index().is_none())
     }
 }
