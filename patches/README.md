@@ -19,6 +19,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0010 | Returns clear only the registers a function used; number arithmetic reads its operands in place; property reads try the polymorphic cache before refilling the single-entry one; RegExp objects built from a cached shape | 4% fewer instructions (6.78 → 6.51 G); full run 4134 → 4210 ms in one reading, within run-to-run noise and not confirmed by a repeat |
 | 0011 | Value helpers force-inlined only in optimized builds; JS thread stack 128 → 192 MiB | Debug builds had grown from 43 to 54 KiB of native stack per JS call since 0006, aborting the host's stack-headroom test; back to 45 KiB. Release builds unaffected |
 | 0012 | Compiled scripts kept on disk, keyed by source and engine build; nested functions decoded on first use (`CHIDORI_CODE_CACHE`, `Engine::eval_with_code_cache`) | Cold load of the console bundle 37 → 7.2 ms (Bun 10.9 ms), the first phase faster than Bun. Mount and edits unchanged; about 1% more instructions at steady state (6.51 → 6.57 G) |
+| 0013 | Register-tier frames own a fixed 256-slot register file addressed without bounds checks; functions needing more registers stay on the stack tier; stack-tier frames pooled separately | 3.3% fewer instructions (6.574 → 6.354 G), output unchanged |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
