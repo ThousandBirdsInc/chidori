@@ -1,0 +1,142 @@
+From 4e04f07abfced72a7846d82bb7dbcc62a964da00 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 04:32:03 +0000
+Subject: [PATCH] engine: a global load checks the global object's shape, not
+ its key
+
+A cached global load verified its slot by comparing the property key. On a
+shaped global object the key at a slot is found by walking the shape chain,
+so each load cost about 360 instructions, after a hash lookup among the
+global lexicals whenever a script had declared any.
+
+The site now caches the global object's shape and the number of global
+lexicals it was resolved under. Lexicals are only ever added, so an equal
+count and an identical shape mean the property is still at the cached slot
+and nothing shadows it; the hit is two compares and one load. The
+key-verified hint remains for a global object in dictionary mode.
+
+Six million loads in a loop: 509 -> 221 ms (766 -> 221 ms with a global
+lexical declared). Console benchmark full run, median of six, back to
+back: 4076 -> 4034 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs  | 44 ++++++++++++++++++++++++++--------
+ crates/chidori-js/tests/reg.rs | 32 +++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 10 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index b1bab3c..1d588ae 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4981,6 +4981,27 @@ impl Vm {
+         name: JsString,
+         ic: Option<&crate::bytecode::IcEntry>,
+     ) -> Result<Value, Value> {
++        let g = self.realm.global;
++        // Shape-verified hit: the global object still has the shape this
++        // site last resolved against, so the property sits at the cached
++        // slot. The site also recorded how many global lexicals existed
++        // then; they are only ever added, so an equal count means none has
++        // come to shadow this name since.
++        let lexicals = self.global_lexicals.len() as u32;
++        if let Some(ic) = ic {
++            if ic.proto_slot.get() == lexicals {
++                let b = g.borrow();
++                if b.own_shape().is_some_and(|s| ic.own_is(s)) {
++                    if let Some(Property {
++                        kind: PropertyKind::Data { value, .. },
++                        ..
++                    }) = b.own_prop_at(ic.own_slot.get() as usize)
++                    {
++                        return Ok(value.clone());
++                    }
++                }
++            }
++        }
+         // Global lexicals (script-level let/const/class) shadow global-object
+         // properties. The emptiness check keeps the hot path one branch.
+         if !self.global_lexicals.is_empty() {
+@@ -4995,18 +5016,19 @@ impl Vm {
+                 return Ok(v);
+             }
+         }
+-        let g = self.realm.global;
+-        // Inline cache (key-verified slot hint; see `FuncProto::ic`):
+-        // after the first resolution, a global read — above all a
+-        // function resolving its own recursive self-reference — is one
+-        // indexed load plus a pointer-equality key check, no hashing.
++        // Key-verified slot hint, for a global object in dictionary mode
++        // (a shaped one is answered above, or refilled below).
+         if let Some(ic) = ic {
+             let b = g.borrow();
+-            if let Some((PropertyKey::Str(k), prop)) = b.own_get_index(ic.own_slot.get() as usize) {
+-                if let PropertyKind::Data { value, .. } = &prop.kind {
+-                    if k == &name {
+-                        let v = value.clone();
+-                        return Ok(v);
++            if b.own_shape().is_none() {
++                if let Some((PropertyKey::Str(k), prop)) =
++                    b.own_get_index(ic.own_slot.get() as usize)
++                {
++                    if let PropertyKind::Data { value, .. } = &prop.kind {
++                        if k == &name {
++                            let v = value.clone();
++                            return Ok(v);
++                        }
+                     }
+                 }
+             }
+@@ -5029,6 +5051,8 @@ impl Vm {
+                 )) => {
+                     if let Some(ic) = ic {
+                         ic.own_slot.set(idx as u32);
++                        ic.set_own_shape(b.own_shape().cloned());
++                        ic.proto_slot.set(lexicals);
+                     }
+                     Some(value.clone())
+                 }
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index f4f95fc..da772eb 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -1066,3 +1066,35 @@ fn assignment_statements_store_directly() {
+     assert_eq!(props, 2, "both property reads translate");
+     assert_eq!((stores, movs), (0, 0), "each read writes the local itself");
+ }
++
++/// A global load caches the global object's shape and slot. A lexical
++/// declared by a later script shadows the property, and a property that is
++/// deleted, replaced or redefined as an accessor must be seen as such.
++#[test]
++fn cached_global_loads_see_later_changes() {
++    let mut engine = Engine::new();
++    let mut eval = |src: &str| {
++        let v = engine.eval(src).expect("runs");
++        engine.vm.to_string_lossy(&v)
++    };
++    assert_eq!(
++        eval("globalThis.g = 1; function f() { return g; } f(); f(); f()"),
++        "1"
++    );
++    assert_eq!(eval("g = 2; f()"), "2");
++    assert_eq!(eval("var other = 0; f()"), "2");
++    assert_eq!(
++        eval("Object.defineProperty(globalThis, 'g', { get() { return 3; }, configurable: true }); f()"),
++        "3"
++    );
++    assert_eq!(eval("delete globalThis.g; globalThis.g = 4; f()"), "4");
++    assert_eq!(
++        eval("function h() { return Object; } h(); h(); typeof h()"),
++        "function"
++    );
++    assert_eq!(eval("let Object = 5; h()"), "5");
++    assert_eq!(
++        eval("delete globalThis.g; try { f() } catch (e) { e.name }"),
++        "ReferenceError"
++    );
++}
+-- 
+2.43.0
+
