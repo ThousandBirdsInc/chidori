@@ -1,0 +1,76 @@
+From 09d68a4812d3126a0ab0e222c7e41cc560be7f5a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 05:58:54 +0000
+Subject: [PATCH] engine: a cached property read clones its value straight into
+ the register
+
+The cached own-property read returned its value through two nested
+Options before writing it to the destination register. The value was
+built in a stack temporary a field at a time and then moved out with one
+16-byte load, which the processor cannot forward from the two smaller
+stores: each read waited out the stall.
+
+The hit is now decided in the match guard and clones from the property
+slot directly into the destination register. Any other case leaves the
+registers untouched and takes the existing arm.
+
+Three cached reads in a loop: 89 -> 32 ns per iteration, 61 fewer
+instructions. Console benchmark full run, median of eight, back to back:
+3737 -> 3534 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 36 +++++++++++++++++++++++++++++++++++
+ 1 file changed, 36 insertions(+)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 4cdf742..7b27fd0 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6473,6 +6473,42 @@ impl Vm {
+                         }
+                     }
+                     // ---- property access ----
++                    // The cached own-property read, done in the guard: the
++                    // receiver is an ordinary object still at the shape this
++                    // site resolved, so the value at the cached slot is
++                    // cloned straight into the destination register. Any
++                    // other case leaves the registers untouched and takes
++                    // the arm below.
++                    ROp::GetProp { dst, obj, ic, .. }
++                        if {
++                            let oi = *obj as usize;
++                            let mut hit = false;
++                            if let (Value::Object(o), Some(site)) =
++                                (&regs[oi & RM], reg.ic.get(*ic as usize))
++                            {
++                                let o = *o;
++                                let b = o.borrow();
++                                if matches!(b.internal, Internal::Ordinary)
++                                    && b.own_shape().is_some_and(|s| site.own_is(s))
++                                {
++                                    if let Some(Property {
++                                        kind: PropertyKind::Data { value, .. },
++                                        ..
++                                    }) = b.own_prop_at(site.own_slot.get() as usize)
++                                    {
++                                        let d = *dst as usize & RM;
++                                        // A consumed temp is left `undefined`,
++                                        // as `rref!` leaves it.
++                                        if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
++                                            regs[oi & RM] = Value::Undefined;
++                                        }
++                                        Value::put(&mut regs[d], value.clone());
++                                        hit = true;
++                                    }
++                                }
++                            }
++                            hit
++                        } => {}
+                     ROp::GetProp { dst, obj, name, ic } => {
+                         // Receiver and name by REFERENCE: a live register is
+                         // read in place and the name straight off the const
+-- 
+2.43.0
+
