@@ -1,0 +1,30 @@
+From c7e5577458f500c9b8de3929faa296c3de19e318 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 09:38:40 +0000
+Subject: [PATCH] engine: native and jit features build together
+
+The Cranelift tier's batch kernel initializer lacked the template cache
+field added with the native feature.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/jit.rs | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/crates/chidori-js/src/jit.rs b/crates/chidori-js/src/jit.rs
+index d90fe2d..da6094d 100644
+--- a/crates/chidori-js/src/jit.rs
++++ b/crates/chidori-js/src/jit.rs
+@@ -734,6 +734,8 @@ pub(crate) fn batch_kernel(mode: BatchMode) -> Kernel {
+         shapes: Box::new([Box::new([]) as Box<[crate::bytecode::KShapeSlot]>]),
+         futile: std::cell::Cell::new(0),
+         native: NativeCache::new(),
++        #[cfg(feature = "native")]
++        tmpl: crate::native::TemplateCache::default(),
+         batch: BatchCache::default(),
+         math_used: Box::new([]),
+         props_used: Box::new([]),
+-- 
+2.43.0
+

@@ -51,6 +51,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0042 | Design phase 2: dense-array `a[i]` and `a[i] = v` copy between register and element directly | Read 44 → 16 ns, write 33 → 12 ns per operation; console benchmark unchanged (it does little indexed access) |
 | 0043 | Design phase 3a spike: `chidori-native` crate (template emitter, checker, loader) and an opt-in `native` feature that runs numeric loop kernels as checked machine code; engine crate still forbids `unsafe` | Tier on vs off: summing loop 1385 → 479 ms, Mandelbrot loop 1232 → 358 ms; console benchmark unchanged, so the phase 3a gate (2×) is not met |
 | 0044 | Design phase 2: property slot buffers are sized from the largest count objects of that shape lineage are known to reach, instead of doubling | Live-object slot waste 35% → 8%; peak memory 160 → 140 MB; instruction count unchanged, run time within noise |
+| 0045 | Fix: the `native` and `jit` features build together | Both tiers' test suites pass in one build |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
