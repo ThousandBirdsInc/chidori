@@ -5992,9 +5992,16 @@ impl Vm {
                 ($t:expr) => {{
                     let t = $t as usize;
                     let dest = &code[t..];
-                    if dest.len() > ops.len() && self.gc_due.get() && self.gc_block == 0 {
-                        self.gc_safepoint(&frame);
-                        regs = win!();
+                    // Whether a collection is due is asked first and alone:
+                    // it almost never is, and then the branch costs one
+                    // flag test, with the direction of the jump left
+                    // uncomputed.
+                    if self.gc_due.get() {
+                        let backward = dest.len() > ops.len();
+                        if backward && self.gc_block == 0 {
+                            self.gc_safepoint(&frame);
+                            regs = win!();
+                        }
                     }
                     ops = dest.iter();
                 }};
