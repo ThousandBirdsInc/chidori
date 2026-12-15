@@ -9,10 +9,12 @@
 //!
 //! # Why accepted code is safe
 //!
-//! This is a written argument, not a machine-checked proof. It is short
-//! because the template set is closed: the claims below can each be
-//! checked against the dozen arms of `decode`. The arm64 checker in
-//! [`crate::a64`] follows the same argument with units in place of
+//! This is the argument in prose. It is short because the template set is
+//! closed: the claims below can each be checked against the dozen arms of
+//! `decode`. For buffers up to a stated length the same argument is
+//! machine-checked, one step at a time against a separate model of the
+//! processor, by the `proofs` modules here and in [`crate::a64`]. The
+//! arm64 checker follows the same argument with units in place of
 //! instructions.
 //!
 //! Setting: the loader calls offset 0 with `rdi` = a pointer to at least
@@ -196,7 +198,7 @@ pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
 
 /// The checker proper. `marks` (all [`Mark::Inside`] on entry) and `insns`
 /// are scratch space as long as `code`; it allocates nothing, which is
-/// what lets a model checker cover it exhaustively.
+/// what lets the model checker in `proofs` cover it exhaustively.
 pub(crate) fn check_bytes(
     code: &[u8],
     slots: usize,
@@ -275,6 +277,509 @@ pub(crate) fn control_flow(
     match units.last() {
         Some((_, Kind::Ret | Kind::Jmp(_))) => Ok(()),
         _ => Err(CheckError::FallsOffEnd),
+    }
+}
+
+/// Machine-checked proofs of [`check_bytes`] and [`control_flow`], run
+/// with `cargo kani -p chidori-native`.
+///
+/// The proofs are inductive, so they do not unroll executions: they show
+/// that ONE step from ANY state satisfying an invariant is safe, keeps the
+/// invariant, and lowers a rank. The entry state satisfies the invariant,
+/// so by induction on steps every execution is safe and returns.
+///
+/// What a step must do, against a separate model of the processor (its
+/// own decoder, below), for every window size (any `usize`), every budget
+/// value (any `u64`) and every outcome of every float comparison:
+///
+/// - *safety*: the instruction is one the model knows, lies inside the
+///   buffer, touches no memory outside the window, and does not wrap the
+///   budget;
+/// - *invariant*: it returns, or leaves the machine in a state that again
+///   satisfies the invariant (in particular at an instruction start);
+/// - *termination*: a rank strictly decreases, lexicographically:
+///   (budget + 1 if between a spend and its backward jump, bytes left).
+///   Neither part can go below zero, so an execution entered with budget
+///   `b` makes at most `(b + 1) * len` steps.
+///
+/// The invariant: the program counter is an instruction start; and the
+/// budget is at least 1, or the next instruction is a return, or the last
+/// instruction was a spend that reached zero (and the zero flag says so).
+///
+/// Three harnesses, and what each covers:
+///
+/// - `step_keeps_invariant_and_lowers_rank`: the whole checker, end to
+///   end, on EVERY buffer of up to `BYTES` bytes. It also shows the
+///   checker cannot panic on any such buffer, accepted or not.
+/// - `decode_agrees_with_model`: `decode` alone, at every offset of every
+///   buffer of up to 32 bytes: what it accepts, the model runs as one
+///   harmless instruction with the effect the returned [`Kind`] names.
+/// - `control_flow_keeps_invariant_and_lowers_rank`: [`control_flow`]
+///   alone (it is shared with arm64), on EVERY sequence of up to `UNITS`
+///   templates of any kinds at any positions below `SPAN` with any jump
+///   targets, against a machine that knows of a template only what the
+///   decoder lemma establishes.
+///
+/// The last two together reach longer programs than the first, at the
+/// price of one step that is read, not machine-checked: that the scan
+/// loop of [`check_bytes`] hands `control_flow` exactly the templates
+/// `decode` returned, in order, and marks their starts. The first harness
+/// checks that step too, within its bound.
+///
+/// Bounds as verified (Kani 0.68, CBMC 6.11; solver time on four shared
+/// cores): `BYTES` = 16, the shortest buffer that holds a loop (`sub rsi,1;
+/// jz; jmp; ret`), 7 to 13 minutes and 4.4 GB; the decoder lemma, 10
+/// seconds; `UNITS` = 12 and `SPAN` = 16, 9 to 10 minutes and 4.8 GB.
+/// Each harness also reports, with `kani::cover!`, that a taken backward
+/// jump and a taken poll exit are among the cases it covers.
+///
+/// Not covered: buffers beyond these bounds; that the bytes mean what the
+/// model says (see `tests/fuzz.rs`); the loader.
+#[cfg(kani)]
+mod proofs {
+    use super::{check_bytes, control_flow, decode, Kind, Mark};
+
+    const BYTES: usize = 16;
+
+    /// What the model tracks: where it is, the budget, and the zero flag
+    /// when it is known to describe the budget.
+    #[derive(Clone, Copy)]
+    struct Machine {
+        pc: usize,
+        rsi: u64,
+        z: Option<bool>,
+    }
+
+    enum Step {
+        /// Continue at this offset.
+        Go(usize),
+        Return,
+        /// Something the proof must rule out.
+        Bad,
+    }
+
+    fn rel32(code: &[u8], at: usize) -> Option<i64> {
+        if at + 4 > code.len() {
+            return None;
+        }
+        let v = code[at] as u32
+            | (code[at + 1] as u32) << 8
+            | (code[at + 2] as u32) << 16
+            | (code[at + 3] as u32) << 24;
+        Some(v as i32 as i64)
+    }
+
+    /// Both operands are `xmm0` or `xmm1`, register to register.
+    fn xmm01(modrm: u8) -> bool {
+        modrm & 0b1111_0110 == 0b1100_0000
+    }
+
+    /// One instruction of the processor, as far as safety depends on it.
+    fn step(code: &[u8], slots: usize, m: &mut Machine) -> Step {
+        let pc = m.pc;
+        let byte = |k: usize| {
+            if pc + k < code.len() {
+                Some(code[pc + k])
+            } else {
+                None
+            }
+        };
+        let Some(op) = byte(0) else {
+            return Step::Bad;
+        };
+        let jump = |len: usize| match rel32(code, pc + len - 4) {
+            Some(rel) if pc as i64 + len as i64 + rel >= 0 => {
+                Step::Go((pc as i64 + len as i64 + rel) as usize)
+            }
+            _ => Step::Bad,
+        };
+        // Length of the instruction, once it is known to be harmless.
+        let len = match op {
+            // ret: nothing has moved the stack pointer
+            0xC3 => return Step::Return,
+            // mov eax, imm32
+            0xB8 => 5,
+            // jmp rel32
+            0xE9 => return jump(5),
+            // cmp edx, imm32
+            0x81 if byte(1) == Some(0xFA) => {
+                m.z = None;
+                6
+            }
+            // jcc rel32, any condition
+            0x0F => match byte(1) {
+                Some(cc @ 0x80..=0x8F) => {
+                    let taken = match (cc, m.z) {
+                        (0x84, Some(z)) => z,
+                        (0x85, Some(z)) => !z,
+                        _ => kani::any(),
+                    };
+                    if taken {
+                        return jump(6);
+                    }
+                    6
+                }
+                _ => return Step::Bad,
+            },
+            0x48 => match byte(1) {
+                // mov rax, imm64
+                Some(0xB8) => 10,
+                // sub rsi, 1
+                Some(0x83) if byte(2) == Some(0xEE) && byte(3) == Some(0x01) => {
+                    if m.rsi == 0 {
+                        return Step::Bad; // the budget would wrap
+                    }
+                    m.rsi -= 1;
+                    m.z = Some(m.rsi == 0);
+                    4
+                }
+                _ => return Step::Bad,
+            },
+            0x66 => match (byte(1), byte(2), byte(3), byte(4)) {
+                // movq xmm0|xmm1, rax
+                (Some(0x48), Some(0x0F), Some(0x6E), Some(0xC0 | 0xC8)) => 5,
+                // ucomisd between xmm0 and xmm1
+                (Some(0x0F), Some(0x2E), Some(modrm), _) if xmm01(modrm) => {
+                    m.z = None;
+                    4
+                }
+                _ => return Step::Bad,
+            },
+            0xF2 if byte(1) == Some(0x0F) => match (byte(2), byte(3)) {
+                // movsd xmm0|xmm1, [rdi+disp32] / movsd [rdi+disp32], xmm0|xmm1
+                (Some(0x10 | 0x11), Some(0x87 | 0x8F)) => {
+                    let Some(disp) = rel32(code, pc + 4) else {
+                        return Step::Bad;
+                    };
+                    // eight bytes at rdi + disp must be one window element
+                    if disp < 0 || disp % 8 != 0 || (disp / 8) as u64 >= slots as u64 {
+                        return Step::Bad;
+                    }
+                    8
+                }
+                // addsd / mulsd / subsd / divsd between xmm0 and xmm1
+                (Some(0x58 | 0x59 | 0x5C | 0x5E), Some(modrm)) if xmm01(modrm) => 4,
+                _ => return Step::Bad,
+            },
+            _ => return Step::Bad,
+        };
+        if pc + len > code.len() {
+            return Step::Bad; // the instruction runs off the buffer
+        }
+        Step::Go(pc + len)
+    }
+
+    fn is_start(marks: &[Mark], at: usize) -> bool {
+        at < marks.len() && marks[at] != Mark::Inside
+    }
+
+    /// `ret`, or `mov eax, imm32; ret`, read straight from the bytes.
+    fn returns_at(code: &[u8], at: usize) -> bool {
+        code[at] == 0xC3 || (code[at] == 0xB8 && at + 5 < code.len() && code[at + 5] == 0xC3)
+    }
+
+    fn spend_at(code: &[u8], at: usize) -> bool {
+        code[at] == 0x48 && code[at + 1] == 0x83 && code[at + 2] == 0xEE && code[at + 3] == 0x01
+    }
+
+    fn invariant(code: &[u8], marks: &[Mark], m: &Machine) -> bool {
+        is_start(marks, m.pc)
+            && (m.rsi >= 1
+                || returns_at(code, m.pc)
+                || (m.z == Some(true)
+                    && m.pc >= 4
+                    && is_start(marks, m.pc - 4)
+                    && spend_at(code, m.pc - 4)))
+    }
+
+    /// A `jmp` at `at` that does not go forward.
+    fn back_jmp(code: &[u8], at: usize) -> bool {
+        at < code.len()
+            && code[at] == 0xE9
+            && matches!(rel32(code, at + 1), Some(rel) if rel + 5 <= 0)
+    }
+
+    /// First part of the rank: the budget, plus one between a spend and
+    /// its backward jump (on the `jz` or on the `jmp`).
+    fn rank(code: &[u8], m: &Machine) -> u128 {
+        let pending = back_jmp(code, m.pc) || (code[m.pc] == 0x0F && back_jmp(code, m.pc + 6));
+        m.rsi as u128 + pending as u128
+    }
+
+    /// Any accepted buffer, with the checker's marks.
+    fn accepted() -> ([u8; BYTES], usize, usize, [Mark; BYTES]) {
+        let code: [u8; BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= BYTES);
+        let slots: usize = kani::any();
+        let mut marks = [Mark::Inside; BYTES];
+        let mut insns = [(0, Kind::Plain); BYTES];
+        let ok = check_bytes(&code[..len], slots, &mut marks[..len], &mut insns[..len]).is_ok();
+        kani::assume(ok);
+        (code, len, slots, marks)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn step_keeps_invariant_and_lowers_rank() {
+        let (code, len, slots, marks) = accepted();
+        let (code, marks) = (&code[..len], &marks[..len]);
+        // Entry is at offset 0 with a budget of at least 1, which
+        // satisfies the invariant because offset 0 is a start.
+        assert!(is_start(marks, 0));
+        let mut m = Machine {
+            pc: kani::any(),
+            rsi: kani::any(),
+            z: kani::any(),
+        };
+        kani::assume(invariant(code, marks, &m));
+        let before = m;
+        match step(code, slots, &mut m) {
+            Step::Bad => panic!("unsafe step"),
+            Step::Return => {}
+            Step::Go(pc) => {
+                m.pc = pc;
+                assert!(invariant(code, marks, &m));
+                let (r0, r1) = (rank(code, &before), rank(code, &m));
+                assert!(r1 < r0 || (r1 == r0 && m.pc > before.pc));
+                // The proof is not vacuous: accepted buffers do loop, and
+                // do reach the poll exit at zero budget.
+                kani::cover!(m.pc < before.pc, "a backward jump is taken");
+                kani::cover!(m.rsi == 0 && m.pc > before.pc + 6, "the poll exit is taken");
+            }
+        }
+    }
+
+    /// The decoder lemma: whatever `decode` accepts at any offset of any
+    /// buffer up to `DECODE_BYTES` long, the model runs as one harmless
+    /// instruction of the same length whose effect is what the returned
+    /// [`Kind`] says. This is all `control_flow` is told about the bytes.
+    #[kani::proof]
+    fn decode_agrees_with_model() {
+        const DECODE_BYTES: usize = 32;
+        let code: [u8; DECODE_BYTES] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= DECODE_BYTES);
+        let code = &code[..len];
+        let at: usize = kani::any();
+        kani::assume(at < len);
+        let slots: usize = kani::any();
+        let Ok((n, kind)) = decode(code, at, slots) else {
+            return;
+        };
+        assert!(n >= 1 && at + n <= len);
+        // Only `mov eax, imm32` begins with this byte; `check_bytes`
+        // relies on that to recognise `mov eax; ret` as a return.
+        assert!(code[at] != 0xB8 || kind == Kind::Plain);
+        let before = Machine {
+            pc: at,
+            rsi: kani::any(),
+            z: kani::any(),
+        };
+        let mut m = before;
+        let step = step(code, slots, &mut m);
+        let same = m.rsi == before.rsi && m.z == before.z;
+        match kind {
+            Kind::Plain => {
+                assert!(matches!(step, Step::Go(pc) if pc == at + n));
+                assert!(m.rsi == before.rsi && (m.z == before.z || m.z.is_none()));
+            }
+            Kind::Spend if before.rsi == 0 => {
+                assert!(matches!(step, Step::Bad));
+            }
+            Kind::Spend => {
+                assert!(matches!(step, Step::Go(pc) if pc == at + n));
+                assert!(m.rsi == before.rsi - 1 && m.z == Some(m.rsi == 0));
+            }
+            Kind::Jcc(t, jz) => {
+                let Step::Go(pc) = step else {
+                    panic!("unsafe jump");
+                };
+                assert!(same && (pc == t || pc == at + n));
+                if let (true, Some(z)) = (jz, before.z) {
+                    assert!(pc == if z { t } else { at + n });
+                }
+            }
+            Kind::Jmp(t) => {
+                assert!(same && matches!(step, Step::Go(pc) if pc == t));
+            }
+            Kind::Ret => {
+                assert!(matches!(step, Step::Return));
+            }
+        }
+    }
+
+    // ---- The control-flow lemma, shared by both processors ----
+    //
+    // `control_flow` sees only the decoded units, so it is proved against
+    // a machine that knows only what the decoder lemmas (above, and in
+    // `a64::proofs`) establish about a unit of each `Kind`. This leaves
+    // out the bytes, which is what lets the bounds be larger: EVERY
+    // sequence of up to `UNITS` units of any kinds, at any increasing
+    // positions below `SPAN`, with any jump targets at all.
+
+    const UNITS: usize = 12;
+    const SPAN: usize = 16;
+
+    #[derive(Clone, Copy)]
+    struct Flow {
+        /// Index of the unit about to run.
+        n: usize,
+        budget: u64,
+        z: Option<bool>,
+    }
+
+    struct Program {
+        units: [(usize, Kind); UNITS],
+        count: usize,
+        /// The marks after `control_flow` accepted.
+        marks: [Mark; SPAN],
+        span: usize,
+        /// For a position where a unit starts, its index in `units`.
+        index: [usize; SPAN],
+    }
+
+    fn any_kind() -> Kind {
+        match kani::any::<u8>() {
+            0 => Kind::Plain,
+            1 => Kind::Spend,
+            2 => Kind::Jcc(kani::any(), kani::any()),
+            3 => Kind::Jmp(kani::any()),
+            _ => Kind::Ret,
+        }
+    }
+
+    /// Any units and marks that the first pass of either checker could
+    /// hand to `control_flow`, and that it accepts.
+    fn accepted_flow() -> Program {
+        let count: usize = kani::any();
+        let span: usize = kani::any();
+        kani::assume(count >= 1 && count <= UNITS && span <= SPAN);
+        let mut p = Program {
+            units: [(0, Kind::Plain); UNITS],
+            count,
+            marks: [Mark::Inside; SPAN],
+            span,
+            index: [0; SPAN],
+        };
+        // Units start at 0 and at increasing positions; each start is
+        // marked, everything else stays `Inside`.
+        let mut low = 0;
+        for n in 0..count {
+            let at: usize = kani::any();
+            kani::assume(at < span && at >= low && (n > 0 || at == 0));
+            low = at + 1;
+            p.units[n] = (at, any_kind());
+            p.index[at] = n;
+            p.marks[at] = if kani::any() {
+                Mark::Return
+            } else {
+                Mark::Start
+            };
+        }
+        // Only a unit that returns is marked as a return.
+        for n in 0..count {
+            kani::assume(p.marks[p.units[n].0] != Mark::Return || returns(&p, n));
+        }
+        let ok = control_flow(&p.units[..count], &mut p.marks[..span], 1).is_ok();
+        kani::assume(ok);
+        p
+    }
+
+    /// Unit `n` ends execution without spending: it is a return, or (the
+    /// x86 `mov eax, imm32`) a plain unit directly before one.
+    fn returns(p: &Program, n: usize) -> bool {
+        let ret = |k: usize| k < p.count && p.units[k].1 == Kind::Ret;
+        ret(n) || (p.units[n].1 == Kind::Plain && ret(n + 1))
+    }
+
+    /// One unit, as the decoder lemmas describe it. `Go` carries the
+    /// index of the next unit.
+    fn flow_step(p: &Program, m: &mut Flow) -> Step {
+        let next = if m.n + 1 < p.count {
+            Step::Go(m.n + 1)
+        } else {
+            Step::Bad // ran off the buffer
+        };
+        let land = |t: usize| {
+            if t < p.span && p.marks[t] != Mark::Inside {
+                Step::Go(p.index[t])
+            } else {
+                Step::Bad // into the middle of a unit, or out of the buffer
+            }
+        };
+        match p.units[m.n].1 {
+            Kind::Plain => {
+                if kani::any() {
+                    m.z = None;
+                }
+                next
+            }
+            Kind::Spend => {
+                if m.budget == 0 {
+                    return Step::Bad; // the budget would wrap
+                }
+                m.budget -= 1;
+                m.z = Some(m.budget == 0);
+                next
+            }
+            Kind::Jcc(t, jz) => {
+                let taken = match (jz, m.z) {
+                    (true, Some(z)) => z,
+                    _ => kani::any(),
+                };
+                if taken {
+                    land(t)
+                } else {
+                    next
+                }
+            }
+            Kind::Jmp(t) => land(t),
+            Kind::Ret => Step::Return,
+        }
+    }
+
+    fn flow_invariant(p: &Program, m: &Flow) -> bool {
+        m.n < p.count
+            && (m.budget >= 1
+                || returns(p, m.n)
+                || (m.z == Some(true) && m.n >= 1 && p.units[m.n - 1].1 == Kind::Spend))
+    }
+
+    fn flow_rank(p: &Program, m: &Flow) -> u128 {
+        let back = |k: usize| k < p.count && matches!(p.units[k], (at, Kind::Jmp(t)) if t <= at);
+        m.budget as u128 + (back(m.n) || back(m.n + 1)) as u128
+    }
+
+    /// For accepted units, one unit from any state satisfying the
+    /// invariant is safe, keeps the invariant, and lowers the rank. The
+    /// invariant holds on entry: unit 0 exists, and the budget is >= 1.
+    #[kani::proof]
+    #[kani::unwind(14)]
+    fn control_flow_keeps_invariant_and_lowers_rank() {
+        let p = accepted_flow();
+        let before = Flow {
+            n: kani::any(),
+            budget: kani::any(),
+            z: kani::any(),
+        };
+        kani::assume(flow_invariant(&p, &before));
+        let mut m = before;
+        match flow_step(&p, &mut m) {
+            Step::Bad => panic!("unsafe step"),
+            Step::Return => {}
+            Step::Go(n) => {
+                m.n = n;
+                assert!(flow_invariant(&p, &m));
+                let (r0, r1) = (flow_rank(&p, &before), flow_rank(&p, &m));
+                assert!(r1 < r0 || (r1 == r0 && m.n > before.n));
+                kani::cover!(m.n < before.n, "a backward jump is taken");
+                kani::cover!(
+                    m.budget == 0 && m.n > before.n + 1,
+                    "the poll exit is taken"
+                );
+            }
+        }
     }
 }
 

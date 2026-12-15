@@ -22,7 +22,8 @@
 //! on: accepted code reads and writes only `window[0..slots]`, touches only
 //! `rax`, `rsi`, `xmm0`, `xmm1` and flags (all caller-saved), uses no stack
 //! besides the final `ret`, and returns after at most
-//! `(budget + 1) × code length` instructions.
+//! `(budget + 1) × code length` instructions. For programs up to a stated
+//! size this is machine-checked: see `check::proofs` and `a64::proofs`.
 #![deny(unsafe_code)]
 
 pub mod a64;

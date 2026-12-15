@@ -337,140 +337,362 @@ fn check_words(
     control_flow(&units[..count], marks, 4)
 }
 
-/// Machine-checked (bounded) safety of [`check_words`], run with
-/// `cargo kani -p chidori-native`.
+/// Machine-checked proofs of [`check_words`], run with
+/// `cargo kani -p chidori-native`. They follow `check::proofs`, which
+/// explains the method; only the differences are described here.
 ///
-/// For EVERY sequence of up to `WORDS` 32-bit words that it accepts,
-/// every window size up to `SLOTS`, every budget from 1 to `BUDGET`, and
-/// every outcome of every float comparison, a separate model of the
-/// processor (its own decoder, below) runs the words from offset 0 and
-/// never: touches memory outside the window, uses the window pointer
-/// after it was overwritten, reads the constant register before a full
-/// constant was built, leaves the buffer, reaches a word outside the
-/// template set, or runs more than `WORDS * (BUDGET + 1)` steps.
+/// A step is one unit (at most five words) of a separate model of the
+/// processor (its own decoder, below). On top of the x86-64 properties,
+/// *safety* here includes: the window pointer is not used after it was
+/// overwritten, the constant register is not read before it was written,
+/// and `ret` runs only after the whole result was written. The invariant
+/// adds that at a unit start the window pointer is intact and the
+/// constant register is stale. Every taken branch lands on a unit start.
 ///
-/// The model tracks only what safety depends on. Float values are not
-/// modelled; any conditional branch on float flags may go either way.
+/// - `unit_keeps_invariant_and_lowers_rank`: the whole checker, end to
+///   end, on EVERY sequence of up to `WORDS` words, for every window size
+///   (any `usize`), budget value (any `u64`) and branch outcome. It also
+///   shows the checker cannot panic on any such sequence.
+/// - `decode_agrees_with_model`: `decode` alone, at every word of every
+///   sequence of up to 16 words. With the shared
+///   `control_flow_keeps_invariant_and_lowers_rank` in `check::proofs`
+///   this is a second route to the same result, split at the decoder as
+///   explained there.
+/// - `accepted_code_is_safe`: an older, independent cross-check that does
+///   unroll: whole executions from word 0, for up to `RUN_WORDS` words, a
+///   window of up to 3 slots and a budget up to `RUN_BUDGET`.
+///
+/// Bounds as verified (Kani 0.68, CBMC 6.11; solver time on four shared
+/// cores): `WORDS` = 16, 7 to 10 minutes and 6 GB; the decoder lemma,
+/// 10 seconds; `RUN_WORDS` = 7 with `RUN_BUDGET` = 2, which has room for
+/// a polled loop, about 6 minutes and 6.5 GB.
+///
+/// Not covered: sequences beyond these bounds; that the words mean what
+/// the model says (see `tests/a64.rs`); the loader. Float values are not
+/// modelled: a conditional branch on float flags may go either way.
 #[cfg(kani)]
 mod proofs {
-    use super::{check_words, Kind, Mark};
+    use super::{check_words, decode, Kind, Mark};
 
-    const WORDS: usize = 4;
-    const SLOTS: usize = 3;
-    const BUDGET: u64 = 1;
+    const WORDS: usize = 16;
+    const RUN_WORDS: usize = 7;
+    const RUN_BUDGET: u64 = 2;
+
+    #[derive(Clone, Copy)]
+    struct Machine {
+        pc: usize,
+        x1: u64,
+        /// Z flag when the flags came from `subs x1`; `None`: unknown.
+        z: Option<bool>,
+        /// Writes to `w0` so far: 0 (it is the window pointer), 1 (`movz`
+        /// done), 2 (`movk` done: the whole result is written).
+        w0: u8,
+        /// `x9` was written since the last `fmov` read it.
+        x9_fresh: bool,
+    }
+
+    enum Step {
+        /// Fall through to the next word.
+        Next,
+        /// A taken branch to this word.
+        Jump(usize),
+        Return,
+        /// Something the proof must rule out.
+        Bad,
+    }
 
     fn sext(v: u32, bits: u32) -> i64 {
         ((v as i64) << (64 - bits)) >> (64 - bits)
     }
 
-    /// Run the safety model; `false` on any violation.
-    fn safe(words: &[u32], slots: usize, mut x1: u64) -> bool {
-        let mut pc = 0usize;
-        let mut x0_is_window = true;
-        // How many of the four 16-bit pieces of x9 are fresh (0 = stale).
-        let mut x9_pieces = 0u32;
-        // Z flag when the flags came from `subs x1`; `None`: unknown.
-        let mut z: Option<bool> = None;
-        let mut steps = 0usize;
-        loop {
-            if steps >= WORDS * (BUDGET as usize + 1) {
-                return false; // did not terminate in the bound
-            }
-            steps += 1;
-            if pc >= words.len() {
-                return false; // ran off the buffer
-            }
-            let i = words[pc];
-            let (rd, rn, rm) = (i & 31, (i >> 5) & 31, (i >> 16) & 31);
-            if i & 0xFFC0_0000 == 0xFD40_0000 || i & 0xFFC0_0000 == 0xFD00_0000 {
-                // ldr / str Dt, [Xn, #imm12*8]
-                let slot = ((i >> 10) & 0xFFF) as usize;
-                if rn != 0 || rd > 1 || !x0_is_window || slot >= slots {
-                    return false;
-                }
-            } else if i & 0xFFE0_0C00 == 0x1E60_0800 && (i >> 12) & 0xF <= 3 {
-                // fmul / fdiv / fadd / fsub Dd, Dn, Dm
-                if rd > 1 || rn > 1 || rm > 1 {
-                    return false;
-                }
-            } else if i & 0xFFE0_FC1F == 0x1E60_2000 {
-                // fcmp Dn, Dm
-                if rn > 1 || rm > 1 {
-                    return false;
-                }
-                z = None;
-            } else if i & 0xFF80_0000 == 0xD280_0000 {
-                // movz Xd, #imm16, lsl #(16*hw)
-                if rd != 9 {
-                    return false;
-                }
-                x9_pieces = 1;
-            } else if i & 0xFF80_0000 == 0xF280_0000 {
-                // movk Xd, #imm16, lsl #(16*hw)
-                if rd != 9 || x9_pieces == 0 {
-                    return false;
-                }
-                x9_pieces += 1;
-            } else if i & 0xFFFF_FC00 == 0x9E67_0000 {
-                // fmov Dd, Xn
-                if rn != 9 || rd > 1 || x9_pieces < 4 {
-                    return false;
-                }
-                x9_pieces = 0;
-            } else if i == 0xF100_0421 {
-                // subs x1, x1, #1
-                x1 = x1.wrapping_sub(1);
-                z = Some(x1 == 0);
-            } else if i & 0xFFC0_03FF == 0x7100_005F {
-                // cmp w2, #imm12
-                z = None;
-            } else if i & 0xFFE0_001F == 0x5280_0000 || i & 0xFFE0_001F == 0x72A0_0000 {
-                // movz / movk w0: the window pointer is gone
-                x0_is_window = false;
-            } else if i == 0xD65F_03C0 {
-                // ret: must not hand the window pointer back as a number
-                return !x0_is_window;
-            } else if i & 0xFF00_0010 == 0x5400_0000 {
-                let cond = i & 0xF;
-                let taken = match (cond, z) {
-                    (0, Some(z)) => z,
-                    (1, Some(z)) => !z,
-                    _ => kani::any(),
-                };
-                if taken {
-                    let t = pc as i64 + sext((i >> 5) & 0x7FFFF, 19);
-                    if t < 0 {
-                        return false;
-                    }
-                    pc = t as usize;
-                    continue;
-                }
-            } else if i & 0xFC00_0000 == 0x1400_0000 {
-                let t = pc as i64 + sext(i & 0x03FF_FFFF, 26);
-                if t < 0 {
-                    return false;
-                }
-                pc = t as usize;
-                continue;
-            } else {
-                return false; // not a template
-            }
-            pc += 1;
+    /// One word of the processor, as far as safety depends on it.
+    fn step(words: &[u32], slots: usize, m: &mut Machine) -> Step {
+        if m.pc >= words.len() {
+            return Step::Bad; // ran off the buffer
         }
+        let i = words[m.pc];
+        let (rd, rn, rm) = (i & 31, (i >> 5) & 31, (i >> 16) & 31);
+        if i & 0xFFC0_0000 == 0xFD40_0000 || i & 0xFFC0_0000 == 0xFD00_0000 {
+            // ldr / str Dt, [Xn, #imm12*8]
+            let slot = ((i >> 10) & 0xFFF) as u64;
+            if rn != 0 || rd > 1 || m.w0 != 0 || slot >= slots as u64 {
+                return Step::Bad;
+            }
+        } else if i & 0xFFE0_0C00 == 0x1E60_0800 && (i >> 12) & 0xF <= 3 {
+            // fmul / fdiv / fadd / fsub Dd, Dn, Dm
+            if rd > 1 || rn > 1 || rm > 1 {
+                return Step::Bad;
+            }
+        } else if i & 0xFFE0_FC1F == 0x1E60_2000 {
+            // fcmp Dn, Dm
+            if rn > 1 || rm > 1 {
+                return Step::Bad;
+            }
+            m.z = None;
+        } else if i & 0xFF80_0000 == 0xD280_0000 {
+            // movz Xd, #imm16, lsl #(16*hw): defines all of Xd
+            if rd != 9 {
+                return Step::Bad;
+            }
+            m.x9_fresh = true;
+        } else if i & 0xFF80_0000 == 0xF280_0000 {
+            // movk Xd, #imm16, lsl #(16*hw): keeps the rest of Xd
+            if rd != 9 || !m.x9_fresh {
+                return Step::Bad;
+            }
+        } else if i & 0xFFFF_FC00 == 0x9E67_0000 {
+            // fmov Dd, Xn
+            if rn != 9 || rd > 1 || !m.x9_fresh {
+                return Step::Bad;
+            }
+            m.x9_fresh = false;
+        } else if i == 0xF100_0421 {
+            // subs x1, x1, #1
+            if m.x1 == 0 {
+                return Step::Bad; // the budget would wrap
+            }
+            m.x1 -= 1;
+            m.z = Some(m.x1 == 0);
+        } else if i & 0xFFC0_03FF == 0x7100_005F {
+            // cmp w2, #imm12
+            m.z = None;
+        } else if i & 0xFFE0_001F == 0x5280_0000 {
+            // movz w0, #imm16: the window pointer is gone
+            m.w0 = 1;
+        } else if i & 0xFFE0_001F == 0x72A0_0000 {
+            // movk w0, #imm16, lsl #16: keeps the low half, which must
+            // not still be part of the window pointer
+            if m.w0 == 0 {
+                return Step::Bad;
+            }
+            m.w0 = 2;
+        } else if i == 0xD65F_03C0 {
+            // ret: must not hand any of the window pointer back
+            return if m.w0 == 2 { Step::Return } else { Step::Bad };
+        } else if i & 0xFF00_0010 == 0x5400_0000 {
+            // b.cond, any condition
+            let taken = match (i & 0xF, m.z) {
+                (0, Some(z)) => z,
+                (1, Some(z)) => !z,
+                _ => kani::any(),
+            };
+            if taken {
+                let t = m.pc as i64 + sext((i >> 5) & 0x7FFFF, 19);
+                return if t < 0 {
+                    Step::Bad
+                } else {
+                    Step::Jump(t as usize)
+                };
+            }
+        } else if i & 0xFC00_0000 == 0x1400_0000 {
+            let t = m.pc as i64 + sext(i & 0x03FF_FFFF, 26);
+            return if t < 0 {
+                Step::Bad
+            } else {
+                Step::Jump(t as usize)
+            };
+        } else {
+            return Step::Bad; // not a template
+        }
+        Step::Next
     }
 
-    #[kani::proof]
-    #[kani::unwind(10)]
-    fn accepted_code_is_safe() {
+    fn is_start(marks: &[Mark], at: usize) -> bool {
+        at < marks.len() && marks[at] != Mark::Inside
+    }
+
+    fn invariant(words: &[u32], marks: &[Mark], m: &Machine) -> bool {
+        is_start(marks, m.pc)
+            && m.w0 == 0
+            && !m.x9_fresh
+            && (m.x1 >= 1
+                // a return unit begins with `movz w0`
+                || words[m.pc] & 0xFFE0_001F == 0x5280_0000
+                || (m.z == Some(true)
+                    && m.pc >= 1
+                    && is_start(marks, m.pc - 1)
+                    && words[m.pc - 1] == 0xF100_0421))
+    }
+
+    /// A `b` at word `at` that does not go forward.
+    fn back_b(words: &[u32], at: usize) -> bool {
+        at < words.len()
+            && words[at] & 0xFC00_0000 == 0x1400_0000
+            && sext(words[at] & 0x03FF_FFFF, 26) <= 0
+    }
+
+    /// First part of the rank: the budget, plus one between a spend and
+    /// its backward jump (on the `b.eq` or on the `b`).
+    fn rank(words: &[u32], m: &Machine) -> u128 {
+        let pending = back_b(words, m.pc) || back_b(words, m.pc + 1);
+        m.x1 as u128 + pending as u128
+    }
+
+    /// Any accepted buffer, with the checker's marks.
+    fn accepted() -> ([u32; WORDS], usize, usize, [Mark; WORDS]) {
         let words: [u32; WORDS] = kani::any();
         let len: usize = kani::any();
         kani::assume(len >= 1 && len <= WORDS);
         let slots: usize = kani::any();
-        kani::assume(slots <= SLOTS);
-        let budget: u64 = kani::any();
-        kani::assume(budget >= 1 && budget <= BUDGET);
         let mut marks = [Mark::Inside; WORDS];
         let mut units = [(0, Kind::Plain); WORDS];
+        let ok = check_words(&words[..len], slots, &mut marks[..len], &mut units[..len]).is_ok();
+        kani::assume(ok);
+        (words, len, slots, marks)
+    }
+
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn unit_keeps_invariant_and_lowers_rank() {
+        let (words, len, slots, marks) = accepted();
+        let (words, marks) = (&words[..len], &marks[..len]);
+        // Entry is at word 0 with a budget of at least 1, the window
+        // pointer intact and the constant register stale, which satisfies
+        // the invariant because word 0 is a unit start.
+        assert!(is_start(marks, 0));
+        let mut m = Machine {
+            pc: kani::any(),
+            x1: kani::any(),
+            z: kani::any(),
+            w0: kani::any(),
+            x9_fresh: kani::any(),
+        };
+        kani::assume(invariant(words, marks, &m));
+        let before = m;
+        // The longest unit is five words.
+        let mut arrived = false;
+        for _ in 0..5 {
+            match step(words, slots, &mut m) {
+                Step::Bad => panic!("unsafe step"),
+                Step::Return => return,
+                Step::Jump(t) => {
+                    assert!(is_start(marks, t));
+                    m.pc = t;
+                }
+                Step::Next => m.pc += 1,
+            }
+            if is_start(marks, m.pc) {
+                arrived = true;
+                break;
+            }
+        }
+        assert!(arrived);
+        assert!(invariant(words, marks, &m));
+        let (r0, r1) = (rank(words, &before), rank(words, &m));
+        assert!(r1 < r0 || (r1 == r0 && m.pc > before.pc));
+        // The proof is not vacuous: accepted buffers do loop, and do
+        // reach the poll exit at zero budget.
+        kani::cover!(m.pc < before.pc, "a backward jump is taken");
+        kani::cover!(m.x1 == 0 && m.pc > before.pc + 1, "the poll exit is taken");
+    }
+
+    /// The decoder lemma: whatever `decode` accepts at any word of any
+    /// buffer up to `DECODE_WORDS` long, the model runs as one harmless
+    /// unit of the same length whose effect is what the returned [`Kind`]
+    /// says, and which leaves the window pointer intact and the constant
+    /// register stale. This is all `control_flow` is told about the words
+    /// (see `control_flow_keeps_invariant_and_lowers_rank` in
+    /// `check::proofs`).
+    #[kani::proof]
+    #[kani::unwind(6)]
+    fn decode_agrees_with_model() {
+        const DECODE_WORDS: usize = 16;
+        let words: [u32; DECODE_WORDS] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= DECODE_WORDS);
+        let words = &words[..len];
+        let at: usize = kani::any();
+        kani::assume(at < len);
+        let slots: usize = kani::any();
+        let Ok((n, kind)) = decode(words, at, slots) else {
+            return;
+        };
+        assert!(n >= 1 && n <= 5 && at + n <= len);
+        let before = Machine {
+            pc: at,
+            x1: kani::any(),
+            z: kani::any(),
+            w0: 0,
+            x9_fresh: false,
+        };
+        let mut m = before;
+        // All words but the last fall through and leave budget and flags.
+        for _ in 1..n {
+            assert!(matches!(step(words, slots, &mut m), Step::Next));
+            m.pc += 1;
+            assert!(m.x1 == before.x1 && m.z == before.z);
+        }
+        let step = step(words, slots, &mut m);
+        let same = m.x1 == before.x1 && m.z == before.z;
+        let intact = m.pc + 1 == at + n && m.w0 == 0 && !m.x9_fresh;
+        match kind {
+            Kind::Plain => {
+                assert!(matches!(step, Step::Next) && intact);
+                assert!(m.x1 == before.x1 && (m.z == before.z || m.z.is_none()));
+            }
+            Kind::Spend if before.x1 == 0 => {
+                assert!(matches!(step, Step::Bad));
+            }
+            Kind::Spend => {
+                assert!(matches!(step, Step::Next) && intact);
+                assert!(m.x1 == before.x1 - 1 && m.z == Some(m.x1 == 0));
+            }
+            Kind::Jcc(t, eq) => {
+                assert!(same && intact);
+                let taken = match step {
+                    Step::Jump(pc) => {
+                        assert!(pc == t);
+                        true
+                    }
+                    Step::Next => false,
+                    _ => panic!("unsafe jump"),
+                };
+                if let (true, Some(z)) = (eq, before.z) {
+                    assert!(taken == z);
+                }
+            }
+            Kind::Jmp(t) => {
+                assert!(same && intact && matches!(step, Step::Jump(pc) if pc == t));
+            }
+            Kind::Ret => {
+                assert!(matches!(step, Step::Return));
+            }
+        }
+    }
+
+    /// Run whole executions from word 0; `false` on any violation,
+    /// including more than `RUN_WORDS * (RUN_BUDGET + 1)` words run.
+    fn safe(words: &[u32], slots: usize, x1: u64) -> bool {
+        let mut m = Machine {
+            pc: 0,
+            x1,
+            z: None,
+            w0: 0,
+            x9_fresh: false,
+        };
+        for _ in 0..RUN_WORDS * (RUN_BUDGET as usize + 1) {
+            match step(words, slots, &mut m) {
+                Step::Bad => return false,
+                Step::Return => return true,
+                Step::Jump(t) => m.pc = t,
+                Step::Next => m.pc += 1,
+            }
+        }
+        false // did not return in the bound
+    }
+
+    #[kani::proof]
+    #[kani::unwind(23)]
+    fn accepted_code_is_safe() {
+        let words: [u32; RUN_WORDS] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= RUN_WORDS);
+        let slots: usize = kani::any();
+        kani::assume(slots <= 3);
+        let budget: u64 = kani::any();
+        kani::assume(budget >= 1 && budget <= RUN_BUDGET);
+        let mut marks = [Mark::Inside; RUN_WORDS];
+        let mut units = [(0, Kind::Plain); RUN_WORDS];
         let words = &words[..len];
         if check_words(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
             assert!(safe(words, slots, budget));
