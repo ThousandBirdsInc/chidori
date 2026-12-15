@@ -1,0 +1,96 @@
+From 2266592bc86975ccd46498af908e4bbdbdf2479b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 02:18:57 +0000
+Subject: [PATCH] engine: a method call's receiver is produced in the slot the
+ call reads
+
+The translator fuses the method-call prologue into one property read,
+but when the receiver had just been computed it emitted a move to put
+it in the slot above the method. The op that produced the receiver now
+writes that slot directly, the same rewrite a store to a local already
+uses. `o.m()` on a freshly loaded `o` is a load and a property read
+with no move between them. A structural test pins it.
+
+Console bundle, one core, back to back: median of six 4207 ms -> 4145 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs   | 23 ++++++++++++++++++-----
+ crates/chidori-js/tests/reg.rs | 27 +++++++++++++++++++++++++++
+ 2 files changed, 45 insertions(+), 5 deletions(-)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index cf0cecf..b015fd2 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -2117,13 +2117,26 @@ impl Emitter<'_> {
+                             Entry::Local(l) => l,
+                             Entry::Reg(r) => r,
+                             Entry::Temp => {
+-                                // Move the receiver up to the post-swap slot.
++                                // The receiver belongs in the post-swap slot.
++                                // When the op just emitted produced it,
++                                // that op writes there directly (the
++                                // `StoreLocal` rewrite, applied to a
++                                // receiver); otherwise it is moved up.
+                                 let up = self.canon(pos + 1);
+                                 self.touch(up);
+-                                self.push_op(ROp::Mov {
+-                                    dst: up,
+-                                    src: self.canon(pos),
+-                                });
++                                let retargeted = match self.last_def {
++                                    Some(def) if def + 1 == self.code.len() => {
++                                        rop_set_dst(&mut self.code[def], up)
++                                    }
++                                    _ => false,
++                                };
++                                if !retargeted {
++                                    self.push_op(ROp::Mov {
++                                        dst: up,
++                                        src: self.canon(pos),
++                                    });
++                                }
++                                self.last_def = None;
+                                 self.entries[pos] = Entry::Temp; // method lands here
+                                 up
+                             }
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index 0634559..c914e40 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -1002,3 +1002,30 @@ fn constant_compares_and_undefined_returns_are_fused() {
+     assert!(ret >= 1, "a bare `return` is a single op");
+     assert_eq!(loads, 0, "no operand constant is loaded into a register");
+ }
++
++/// A method call's receiver is produced directly in the slot the call reads
++/// it from: `o.m()` on a freshly loaded `o` costs a load and a property
++/// read, with no register move between them.
++#[test]
++fn method_call_receivers_are_not_moved() {
++    use chidori_js::reg::ROp;
++    let proto = compile_script_regs(
++        "function outer() { var o = { m: function () { return 1; } }; return function () { return o.m() + o.m(); }; }",
++        true,
++    )
++    .expect("compiles");
++    let (mut calls, mut movs) = (0, 0);
++    walk_protos(&proto, &mut |p| {
++        if let Some(reg) = &p.reg {
++            for op in &reg.code {
++                match op {
++                    ROp::Call { has_this: true, .. } => calls += 1,
++                    ROp::Mov { .. } => movs += 1,
++                    _ => {}
++                }
++            }
++        }
++    });
++    assert_eq!(calls, 2, "both method calls translate");
++    assert_eq!(movs, 0, "no receiver is moved");
++}
+-- 
+2.43.0
+
