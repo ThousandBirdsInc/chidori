@@ -66,10 +66,16 @@ use crate::vm::{
 };
 
 /// Minimum allocations between automatic collections. The trigger is re-armed
-/// to `max(GC_AUTO_FLOOR, live)` after every collection, so a collection
+/// to `max(GC_AUTO_FLOOR, GC_GROWTH * live)` after every collection, so a collection
 /// (which is O(live)) happens at most once per that many allocations —
 /// amortized O(1) work per allocation regardless of heap size.
 pub(crate) const GC_AUTO_FLOOR: usize = 8192;
+
+/// Allocations allowed before the next automatic collection, as a multiple
+/// of the objects that survived the last one. A collection costs time in
+/// proportion to the survivors, so collector time per allocation falls as
+/// this rises, and the heap's high-water mark rises with it.
+const GC_GROWTH: usize = 2;
 
 /// Slots allocated at a time when the free lists are empty.
 const CHUNK: usize = 256;
@@ -747,7 +753,7 @@ impl Vm {
         self.gc_allocs_since_collect.set(0);
         if self.gc_stress == 0 {
             let live = self.gc_lists.borrow().objects.len();
-            self.gc_auto_threshold.set(live.max(GC_AUTO_FLOOR));
+            self.gc_auto_threshold.set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
         }
         swept
     }
