@@ -1,0 +1,109 @@
+From 0c94b97009f114d55a05bc048fe78569323fc399 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 09:28:28 +0000
+Subject: [PATCH] engine: size property slot buffers from the shape's known
+ reach
+
+A shape now remembers the largest property count any object has reached
+through it. When an object takes a step other objects have taken before
+and its slot buffer is full, the buffer is sized for that count (at most
+doubling past the default) instead of growing 4-8-16-32.
+
+Console benchmark, live objects at exit: slots allocated 1,238,940 ->
+874,961 for 804,555 in use (waste 35% -> 8%); peak RSS 160 -> 140 MB.
+Instruction count and simulated cache misses unchanged; run time not
+resolvable from noise (median of ten about 4% lower).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/shape.rs | 19 +++++++++++++++++++
+ crates/chidori-js/src/value.rs | 18 ++++++++++++++++++
+ 2 files changed, 37 insertions(+)
+
+diff --git a/crates/chidori-js/src/shape.rs b/crates/chidori-js/src/shape.rs
+index 88b3c91..0dad9d7 100644
+--- a/crates/chidori-js/src/shape.rs
++++ b/crates/chidori-js/src/shape.rs
+@@ -94,6 +94,12 @@ pub struct Shape {
+     /// spares each `for-in` the chain walk, the per-key `array_index`
+     /// digit parse, and the plan allocation.
+     forin: OnceCell<Option<Rc<[PropertyKey]>>>,
++    /// The largest property count any object has reached THROUGH this shape
++    /// (its own count until a longer descendant is seen). A sizing hint for
++    /// slot buffers only: objects built key by key by the same code end at
++    /// the same count, so the buffer can be sized for it instead of grown by
++    /// doubling. Never observable and never serialized.
++    reach: std::cell::Cell<u32>,
+ }
+ 
+ impl std::fmt::Debug for Shape {
+@@ -135,9 +141,21 @@ impl Shape {
+             index_armed: std::cell::Cell::new(false),
+             lacks_to_json: OnceCell::new(),
+             forin: OnceCell::new(),
++            reach: std::cell::Cell::new(0),
+         })
+     }
+ 
++    /// Record that an object moved from `self` to its child `to`, and return
++    /// the property count objects taking that step are known to reach.
++    #[inline]
++    pub fn note_step(&self, to: &Shape) -> usize {
++        let r = to.reach.get();
++        if self.reach.get() < r {
++            self.reach.set(r);
++        }
++        r as usize
++    }
++
+     /// Number of properties an object of this shape has (== its slot count).
+     #[inline]
+     pub fn len(&self) -> usize {
+@@ -295,6 +313,7 @@ impl Shape {
+             index_armed: std::cell::Cell::new(false),
+             lacks_to_json: OnceCell::new(),
+             forin: OnceCell::new(),
++            reach: std::cell::Cell::new(self.len() as u32 + 1),
+         });
+         let weak = Rc::downgrade(&child);
+         match &mut *tr {
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index aaa11b8..c5ac39b 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1796,6 +1796,14 @@ impl ObjectData {
+                 }
+                 if crate::shape::Shape::can_append(&key, slots.len()) {
+                     let next = shape.transition(key);
++                    let reach = shape.note_step(&next);
++                    // Another holder of `next` means objects have taken this
++                    // step before: size the buffer as the cached path does.
++                    let len = slots.len();
++                    if len == slots.capacity() && Rc::strong_count(&next) > 1 {
++                        let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
++                        slots.reserve_exact(want - len);
++                    }
+                     *shape = next;
+                     slots.push(prop);
+                     return None;
+@@ -1907,6 +1915,16 @@ impl ObjectData {
+     ) -> Result<(), Value> {
+         match &mut self.props {
+             PropStorage::Shaped { shape, slots } if Rc::ptr_eq(shape, from) => {
++                // A cached step is one other objects have taken before, so
++                // the shape's reach is a real prediction: size a full buffer
++                // for it (at most doubling past the default growth, so a
++                // lineage that branches wastes little) instead of 4-8-16-32.
++                let reach = from.note_step(to);
++                let len = slots.len();
++                if len == slots.capacity() {
++                    let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
++                    slots.reserve_exact(want - len);
++                }
+                 *shape = to.clone();
+                 slots.push(Property::data(value));
+                 Ok(())
+-- 
+2.43.0
+
