@@ -9,6 +9,21 @@ use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN
 use crate::value::*;
 use crate::vm::*;
 
+/// Any comparison of two Numbers. The loose and strict forms agree on
+/// Numbers, and a NaN operand makes every ordering false, as IEEE compares
+/// already do.
+#[inline(always)]
+fn cmp_numbers(cmp: CmpOp, x: f64, y: f64) -> bool {
+    match cmp {
+        CmpOp::Eq | CmpOp::StrictEq => x == y,
+        CmpOp::Ne | CmpOp::StrictNe => x != y,
+        CmpOp::Lt => x < y,
+        CmpOp::Gt => x > y,
+        CmpOp::Le => x <= y,
+        CmpOp::Ge => x >= y,
+    }
+}
+
 /// What [`Vm::call_direct_reg`] did with a call: ran it to completion, or
 /// prepared the callee's frame for the register loop to run in place.
 enum DirectCall {
@@ -6108,6 +6123,14 @@ impl Vm {
                         Value::put(slot, v);
                     }
                     ROp::InitLocalTdz { local } => wr!(*local, Value::Uninitialized),
+                    // The loop counter: a Number steps in place.
+                    ROp::IncLocal { local, dec }
+                        if matches!(regs[*local as usize & RM], Value::Number(_)) =>
+                    {
+                        if let Value::Number(n) = &mut regs[*local as usize & RM] {
+                            *n += if *dec { -1.0 } else { 1.0 };
+                        }
+                    }
                     ROp::IncLocal { local, dec } => {
                         let v = rd!(*local);
                         if matches!(v, Value::Uninitialized) {
@@ -6289,11 +6312,10 @@ impl Vm {
                     // frames — it can reach this frame's CELLS, never its
                     // locals — so the borrows are sound.
                     ROp::Cmp { cmp, dst, a, b } => {
-                        let r = tryv!(self.cmp_values(
-                            *cmp,
-                            &regs[*a as usize & RM],
-                            &regs[*b as usize & RM]
-                        ));
+                        let r = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
+                            (Value::Number(x), Value::Number(y)) => cmp_numbers(*cmp, *x, *y),
+                            (x, y) => tryv!(self.cmp_values(*cmp, x, y)),
+                        };
                         wr!(*dst, Value::Bool(r));
                     }
                     // ---- control flow ----
@@ -6357,11 +6379,10 @@ impl Vm {
                         if_true,
                         target,
                     } => {
-                        let r = tryv!(self.cmp_values(
-                            *cmp,
-                            &regs[*a as usize & RM],
-                            &regs[*b as usize & RM]
-                        ));
+                        let r = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
+                            (Value::Number(x), Value::Number(y)) => cmp_numbers(*cmp, *x, *y),
+                            (x, y) => tryv!(self.cmp_values(*cmp, x, y)),
+                        };
                         if r == *if_true {
                             jump!(*target);
                         }
@@ -6408,8 +6429,7 @@ impl Vm {
                         let r = match (*cmp, &regs[*a as usize & RM], &consts[*konst as usize]) {
                             (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
                             (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
-                            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
-                            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
+                            (c, Value::Number(x), Const::Number(k)) => cmp_numbers(c, *x, *k),
                             (CmpOp::StrictEq, Value::String(_), Const::Number(_))
                             | (CmpOp::StrictEq, Value::Number(_), Const::String(_)) => false,
                             (CmpOp::StrictNe, Value::String(_), Const::Number(_))
@@ -9667,12 +9687,7 @@ impl Vm {
         Ok(match (cmp, a, &consts[konst as usize]) {
             (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
             (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
-            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
-            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
-            (CmpOp::Lt, Value::Number(x), Const::Number(k)) => x < k,
-            (CmpOp::Gt, Value::Number(x), Const::Number(k)) => x > k,
-            (CmpOp::Le, Value::Number(x), Const::Number(k)) => x <= k,
-            (CmpOp::Ge, Value::Number(x), Const::Number(k)) => x >= k,
+            (c, Value::Number(x), Const::Number(k)) => cmp_numbers(c, *x, *k),
             _ => {
                 let b = const_of(consts, konst);
                 self.cmp_values(cmp, a, &b)?
