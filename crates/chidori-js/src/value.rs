@@ -722,10 +722,42 @@ impl JsString {
 }
 impl Eq for JsString {}
 impl std::hash::Hash for JsString {
+    /// One word per string ([`crate::fxhash::key_hash`] of its bytes). The
+    /// inline case — most computed property keys — is two loads from the
+    /// buffer, done in the caller; the heap cases go out of line.
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.wtf8_bytes().hash(state)
+        state.write_u64(self.key_hash());
     }
 }
+
+impl JsString {
+    /// The hash of the string's bytes: equal for equal strings, however
+    /// each is stored.
+    #[inline]
+    pub(crate) fn key_hash(&self) -> u64 {
+        match &self.0 {
+            Repr::Inline { meta, buf } => {
+                // The buffer is zero past the length, so its two halves are
+                // already the padded words.
+                let [a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5] = *buf;
+                crate::fxhash::key_words_hash(
+                    u64::from_le_bytes([a0, a1, a2, a3, a4, a5, a6, a7]),
+                    u64::from_le_bytes([b0, b1, b2, b3, b4, b5, 0, 0]),
+                    inline_len(*meta),
+                )
+            }
+            _ => self.key_hash_heap(),
+        }
+    }
+
+    #[inline(never)]
+    fn key_hash_heap(&self) -> u64 {
+        crate::fxhash::key_hash(self.wtf8_bytes())
+    }
+}
+
+const _: () = assert!(INLINE_CAP == crate::fxhash::KEY_WORDS_MAX);
 impl fmt::Debug for JsString {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{:?}", self.as_str())
@@ -1117,6 +1149,7 @@ pub enum PropertyKey {
 /// Manual (not derived) so [`StrKeyRef`] — the alloc-free `&str` probe — can
 /// reproduce the exact same stream for string keys.
 impl std::hash::Hash for PropertyKey {
+    #[inline]
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         match self {
             PropertyKey::Str(s) => {
@@ -1139,10 +1172,11 @@ pub struct StrKeyRef<'a>(pub &'a str);
 
 impl std::hash::Hash for StrKeyRef<'_> {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // `PropertyKey::Str` hashes tag 0 + the string's canonical WTF-8
-        // bytes; a well-formed &str's bytes ARE its WTF-8 bytes.
+        // `PropertyKey::Str` hashes tag 0 + the hash of the string's
+        // canonical WTF-8 bytes; a well-formed &str's bytes ARE its WTF-8
+        // bytes.
         state.write_u8(0);
-        self.0.as_bytes().hash(state);
+        state.write_u64(crate::fxhash::key_hash(self.0.as_bytes()));
     }
 }
 

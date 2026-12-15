@@ -48,7 +48,7 @@ impl FxHasher {
 /// bytes into a buffer is a `memcpy` call: most property keys are shorter
 /// than eight bytes, so that call was most of the cost of hashing one.
 #[inline]
-fn tail_le(rem: &[u8]) -> u64 {
+pub(crate) fn tail_le(rem: &[u8]) -> u64 {
     let n = rem.len();
     if n >= 4 {
         let lo = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
@@ -61,6 +61,50 @@ fn tail_le(rem: &[u8]) -> u64 {
     } else {
         rem[0] as u64
     }
+}
+
+/// The hash of a string's bytes as a property key (and wherever else a
+/// [`crate::value::JsString`] is hashed): one value to feed the hasher
+/// instead of a length and a run of chunks.
+///
+/// A string of at most [`KEY_WORDS_MAX`] bytes is two words — its bytes,
+/// zero-padded — folded by [`key_words_hash`], so that a string stored
+/// inline hashes straight from its buffer with no length-dependent reads.
+/// The value depends on the bytes alone, never on how they are stored.
+#[inline]
+pub(crate) fn key_hash(bytes: &[u8]) -> u64 {
+    let n = bytes.len();
+    if n <= KEY_WORDS_MAX {
+        let (w0, w1) = match bytes.split_first_chunk::<8>() {
+            Some((head, rest)) => (
+                u64::from_le_bytes(*head),
+                if rest.is_empty() { 0 } else { tail_le(rest) },
+            ),
+            None => (if n == 0 { 0 } else { tail_le(bytes) }, 0),
+        };
+        return key_words_hash(w0, w1, n);
+    }
+    let mut h = n as u64;
+    let mut chunks = bytes.chunks_exact(8);
+    for c in &mut chunks {
+        // unwrap: chunks_exact(8) yields exactly 8 bytes.
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(c.try_into().unwrap())).wrapping_mul(SEED);
+    }
+    let rem = chunks.remainder();
+    if !rem.is_empty() {
+        h = (h.rotate_left(5) ^ tail_le(rem)).wrapping_mul(SEED);
+    }
+    h
+}
+
+/// Longest string [`key_hash`] treats as two words.
+pub(crate) const KEY_WORDS_MAX: usize = 14;
+
+/// [`key_hash`] of a string of `len <= KEY_WORDS_MAX` bytes, given as its
+/// first eight bytes and the rest, each little-endian and zero-padded.
+#[inline]
+pub(crate) fn key_words_hash(w0: u64, w1: u64, len: usize) -> u64 {
+    (w0.wrapping_mul(SEED).rotate_left(5) ^ w1).wrapping_mul(SEED) ^ len as u64
 }
 
 impl Hasher for FxHasher {
@@ -130,6 +174,27 @@ mod tests {
             buf[..n].copy_from_slice(&bytes[..n]);
             assert_eq!(tail_le(&bytes[..n]), u64::from_le_bytes(buf), "length {n}");
         }
+    }
+
+    #[test]
+    fn key_hash_is_content_only() {
+        // The two-word form must agree with the general description for
+        // every short length, and lengths either side of the cut differ.
+        let bytes: Vec<u8> = (1..=40u8).map(|i| i.wrapping_mul(53) | 1).collect();
+        for n in 0..=KEY_WORDS_MAX {
+            let mut buf = [0u8; 16];
+            buf[..n].copy_from_slice(&bytes[..n]);
+            let w0 = u64::from_le_bytes(buf[..8].try_into().unwrap());
+            let w1 = u64::from_le_bytes(buf[8..].try_into().unwrap());
+            assert_eq!(
+                key_hash(&bytes[..n]),
+                key_words_hash(w0, w1, n),
+                "length {n}"
+            );
+        }
+        let all: std::collections::HashSet<u64> = (0..=40).map(|n| key_hash(&bytes[..n])).collect();
+        assert_eq!(all.len(), 41);
+        assert_ne!(key_hash(b"ab"), key_hash(b"ab\0"));
     }
 
     #[test]
