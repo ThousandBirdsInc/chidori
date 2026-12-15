@@ -20,6 +20,10 @@ resolver = "2"
 # allowed here must be fixed (or suppressed narrowly with
 # `#[expect(..., reason = "...")]`). This table is the only place for blanket
 # allows — see docs/rust-style-guide.md.
+[workspace.lints.rust]
+# `cfg(kani)` gates the model-checker proofs in chidori-native.
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)'] }
+
 [workspace.lints.clippy]
 # The interpreter and runtime traffic in genuinely wide types (nested
 # generics over handles, callbacks, and journal entries); factoring every one
