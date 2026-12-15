@@ -525,7 +525,10 @@ fn for_in_plan_cache_respects_per_object_attributes() {
 }
 
 /// A property record is 24 bytes: growing it costs cache misses on every
-/// object (8 bytes more measured about 9% more second-level misses).
+/// object (8 bytes more measured about 9% more second-level misses). The
+/// experimental `jit` feature fixes the record's layout for generated code,
+/// which makes it larger, so the size is asserted for the default build.
+#[cfg(not(feature = "jit"))]
 #[test]
 fn property_record_is_24_bytes() {
     assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 24);
