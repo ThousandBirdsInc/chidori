@@ -1,0 +1,123 @@
+From 4cab08c3b77a55fbcafb3236f50b8f084e6c1029 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 12:38:43 +0000
+Subject: [PATCH] engine: inline-cache entry keeps its hit fields together
+
+The entry is now repr(C) with the five fields a hit reads first, in 32
+contiguous bytes, and the prototype holder is a Cell (an object reference
+is Copy) instead of a RefCell. The entry shrinks from 88 to 80 bytes.
+
+Console benchmark: simulated first-level cache misses 174.5M -> 170.2M
+(-2.5%), second-level -0.5%. CPU time over 12 interleaved runs: median
+3590 -> 3369 ms, minimum 3264 -> 3184 ms. Two alternatives measured and
+not kept: aligning the entry to 32 bytes (96 bytes each; first-level
+misses +1.4%) and moving the cold fields out of line (40 bytes each; no
+better than this on either measure).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs | 23 +++++++++++++++--------
+ crates/chidori-js/src/compiler.rs |  2 +-
+ crates/chidori-js/src/exec.rs     |  6 +++---
+ crates/chidori-js/src/reg.rs      |  2 +-
+ 4 files changed, 20 insertions(+), 13 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index c6bddcb..c6829f5 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -328,11 +328,25 @@ impl std::fmt::Debug for ObjTemplate {
+ /// RECEIVER's own property map; independently, `proto_slot` indexes `holder`
+ /// (the receiver's direct prototype as last seen). Two separate slots keep
+ /// the hot own-property hit path from ever touching the holder `RefCell`.
++///
++/// Layout (`repr(C)`): the five fields a hit reads come first and fill 32
++/// contiguous bytes; the strong shape references and the polymorphic table
++/// behind them are only read on a miss. Entries are read on every property
++/// operation, so how many fit in the cache matters (measured: this order,
++/// 88 -> 80 bytes, removed 2.5% of first-level cache misses).
+ #[derive(Debug, Default)]
++#[repr(C)]
+ pub struct IcEntry {
++    /// The address of `own_shape`'s shape (0 when none), so a hit is one
++    /// load and compare. The `Rc` below keeps the address from being
++    /// reused while it is cached; the two are only ever set together
++    /// ([`IcEntry::set_own_shape`]).
++    pub own_id: std::cell::Cell<usize>,
++    /// As `own_id`, for `proto_shape`.
++    pub proto_id: std::cell::Cell<usize>,
+     pub own_slot: std::cell::Cell<u32>,
+     pub proto_slot: std::cell::Cell<u32>,
+-    pub holder: std::cell::RefCell<Option<crate::value::JsObject>>,
++    pub holder: std::cell::Cell<Option<crate::value::JsObject>>,
+     /// The receiver's shape when `own_slot` was resolved (`None` when it was
+     /// in dictionary mode). A pointer-identical CURRENT shape upgrades the
+     /// hit check to one `Rc::ptr_eq` — no key compare, no probe. Holds the
+@@ -340,13 +354,6 @@ pub struct IcEntry {
+     pub own_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+     /// As `own_shape`, for the prototype holder's `proto_slot`.
+     pub proto_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+-    /// The address of `own_shape`'s shape (0 when none), so a hit is one
+-    /// load and compare. The `Rc` above keeps the address from being
+-    /// reused while it is cached; the two are only ever set together
+-    /// ([`IcEntry::set_own_shape`]).
+-    pub own_id: std::cell::Cell<usize>,
+-    /// As `own_id`, for `proto_shape`.
+-    pub proto_id: std::cell::Cell<usize>,
+     /// Polymorphic caches for everything the monomorphic fields above do
+     /// not cover; allocated on a site's first such access. See [`IcExt`].
+     pub ext: std::cell::RefCell<Option<Box<IcExt>>>,
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 0dcba12..be9c380 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2674,7 +2674,7 @@ impl Compiler {
+                 .map(|_| crate::bytecode::IcEntry {
+                     own_slot: std::cell::Cell::new(u32::MAX),
+                     proto_slot: std::cell::Cell::new(u32::MAX),
+-                    holder: std::cell::RefCell::new(None),
++                    holder: std::cell::Cell::new(None),
+                     own_shape: std::cell::RefCell::new(None),
+                     proto_shape: std::cell::RefCell::new(None),
+                     own_id: std::cell::Cell::new(0),
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index a734469..1c8cb07 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4619,8 +4619,8 @@ impl Vm {
+                     // own props (nothing can shadow) and its CURRENT
+                     // direct proto is the cached holder.
+                     if b.own_is_empty() {
+-                        let holder = ic.holder.borrow();
+-                        if let Some(h) = &*holder {
++                        let holder = ic.holder.get();
++                        if let Some(h) = &holder {
+                             if b.proto.as_ref().is_some_and(|p| p.ptr_eq(h)) {
+                                 let hb = h.borrow();
+                                 // Holder identity is already verified; a
+@@ -4701,7 +4701,7 @@ impl Vm {
+                                         let holder_obj = *p;
+                                         ic.set_proto_shape(pb.own_shape().cloned());
+                                         drop(pb);
+-                                        *ic.holder.borrow_mut() = Some(holder_obj);
++                                        ic.holder.set(Some(holder_obj));
+                                         return Ok(v);
+                                     }
+                                 }
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 5339cd2..5a3108c 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1459,7 +1459,7 @@ pub fn regify(
+         .map(|_| IcEntry {
+             own_slot: std::cell::Cell::new(u32::MAX),
+             proto_slot: std::cell::Cell::new(u32::MAX),
+-            holder: std::cell::RefCell::new(None),
++            holder: std::cell::Cell::new(None),
+             own_shape: std::cell::RefCell::new(None),
+             proto_shape: std::cell::RefCell::new(None),
+             own_id: std::cell::Cell::new(0),
+-- 
+2.43.0
+
