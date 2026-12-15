@@ -55,6 +55,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0046 | Design phase 2: property records are 32 bytes (were 40); a getter or setter is held as an object reference | Simulated second-level cache misses 26.36M → 23.91M (−9.3%), instructions −0.5%; wall time not resolvable from machine noise |
 | 0047 | Design phase 2: property records are 24 bytes (were 32): the writable flag sits beside the other two flags and an accessor's getter/setter pair is boxed | Against the 40-byte layout: second-level cache misses 26.36M → 21.36M (−19%), peak memory 138 → 114 MB, CPU time median 4657 → 4446 ms over 14 interleaved runs |
 | 0048 | Design phase 2: an inline-cache entry keeps the five fields a hit reads together in its first 32 bytes (entry 88 → 80 bytes) | First-level cache misses 174.5M → 170.2M (−2.5%); CPU time median 3590 → 3369 ms over 12 interleaved runs |
+| 0049 | Design phase 3b: differential fuzzing of the native tier — an independent emulator versus real execution of whatever the checker accepts | 3,000 random programs and ~120,000 mutants agree; two deliberately weakened checker rules were both caught |
+| 0050 | Design phase 3b: native tier covers negation, truthiness branches and comparison values; randomized tier-on/off test | 400 generated numeric loops give identical results with the tier on and off |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
