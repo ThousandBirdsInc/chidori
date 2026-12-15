@@ -11075,17 +11075,33 @@ fn set_value_slot(slot: &mut Value, v: Value) {
 }
 
 /// Reset every register to `undefined`. A string, symbol or bigint is
-/// released; anything else is merely overwritten (objects are traced, not
-/// counted), so the common leftovers — numbers, booleans, object handles —
-/// cost a tag test and a store instead of a drop-glue call, and a slot that
-/// already holds `undefined` (most of them when a function returns) costs
-/// the tag test alone.
+/// released, out of line; anything else (objects are traced, not counted)
+/// is overwritten without looking at what it was, so a slot costs one tag
+/// compare and one byte store. Four slots go per step: the walk itself was
+/// half of what a slot cost when each one was tested for `undefined` first.
 #[inline(always)]
 fn scrub_registers(regs: &mut [Value]) {
-    for slot in regs {
-        if !matches!(slot, Value::Undefined) {
-            Value::put(slot, Value::Undefined);
+    #[cold]
+    #[inline(never)]
+    fn release(slot: &mut Value) {
+        *slot = Value::Undefined;
+    }
+    #[inline(always)]
+    fn scrub(slot: &mut Value) {
+        if slot.is_counted() {
+            release(slot);
+        } else {
+            std::mem::forget(std::mem::replace(slot, Value::Undefined));
         }
+    }
+    let mut quads = regs.chunks_exact_mut(4);
+    for quad in &mut quads {
+        for slot in quad {
+            scrub(slot);
+        }
+    }
+    for slot in quads.into_remainder() {
+        scrub(slot);
     }
 }
 
