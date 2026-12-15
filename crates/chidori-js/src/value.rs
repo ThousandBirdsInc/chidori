@@ -1796,6 +1796,14 @@ impl ObjectData {
                 }
                 if crate::shape::Shape::can_append(&key, slots.len()) {
                     let next = shape.transition(key);
+                    let reach = shape.note_step(&next);
+                    // Another holder of `next` means objects have taken this
+                    // step before: size the buffer as the cached path does.
+                    let len = slots.len();
+                    if len == slots.capacity() && Rc::strong_count(&next) > 1 {
+                        let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
+                        slots.reserve_exact(want - len);
+                    }
                     *shape = next;
                     slots.push(prop);
                     return None;
@@ -1907,6 +1915,16 @@ impl ObjectData {
     ) -> Result<(), Value> {
         match &mut self.props {
             PropStorage::Shaped { shape, slots } if Rc::ptr_eq(shape, from) => {
+                // A cached step is one other objects have taken before, so
+                // the shape's reach is a real prediction: size a full buffer
+                // for it (at most doubling past the default growth, so a
+                // lineage that branches wastes little) instead of 4-8-16-32.
+                let reach = from.note_step(to);
+                let len = slots.len();
+                if len == slots.capacity() {
+                    let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
+                    slots.reserve_exact(want - len);
+                }
                 *shape = to.clone();
                 slots.push(Property::data(value));
                 Ok(())

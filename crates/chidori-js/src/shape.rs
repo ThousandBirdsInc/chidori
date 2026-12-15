@@ -94,6 +94,12 @@ pub struct Shape {
     /// spares each `for-in` the chain walk, the per-key `array_index`
     /// digit parse, and the plan allocation.
     forin: OnceCell<Option<Rc<[PropertyKey]>>>,
+    /// The largest property count any object has reached THROUGH this shape
+    /// (its own count until a longer descendant is seen). A sizing hint for
+    /// slot buffers only: objects built key by key by the same code end at
+    /// the same count, so the buffer can be sized for it instead of grown by
+    /// doubling. Never observable and never serialized.
+    reach: std::cell::Cell<u32>,
 }
 
 impl std::fmt::Debug for Shape {
@@ -135,7 +141,19 @@ impl Shape {
             index_armed: std::cell::Cell::new(false),
             lacks_to_json: OnceCell::new(),
             forin: OnceCell::new(),
+            reach: std::cell::Cell::new(0),
         })
+    }
+
+    /// Record that an object moved from `self` to its child `to`, and return
+    /// the property count objects taking that step are known to reach.
+    #[inline]
+    pub fn note_step(&self, to: &Shape) -> usize {
+        let r = to.reach.get();
+        if self.reach.get() < r {
+            self.reach.set(r);
+        }
+        r as usize
     }
 
     /// Number of properties an object of this shape has (== its slot count).
@@ -295,6 +313,7 @@ impl Shape {
             index_armed: std::cell::Cell::new(false),
             lacks_to_json: OnceCell::new(),
             forin: OnceCell::new(),
+            reach: std::cell::Cell::new(self.len() as u32 + 1),
         });
         let weak = Rc::downgrade(&child);
         match &mut *tr {
