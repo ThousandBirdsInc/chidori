@@ -1,0 +1,509 @@
+From 718c9f2ce13be97529f5138cb0a2e13e8e9bee61 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 10:36:15 +0000
+Subject: [PATCH] engine: property records are 32 bytes (were 40)
+
+An accessor property's getter and setter are callable objects or absent,
+so each is now held as an object reference (8 bytes) instead of a general
+value (16). That shrinks the property record from 40 to 32 bytes for
+every property, data properties included.
+
+Why it matters was measured first: a build with records padded to 48
+bytes had 8.8% more simulated second-level cache misses and ran 4-9%
+slower. With 32-byte records the console benchmark has 9.3% fewer
+second-level misses (26.36M -> 23.91M) and 0.5% fewer instructions.
+Wall time could not be resolved: the machine's run-to-run spread was
+larger than the expected effect when this was measured.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ .../chidori-js/src/builtins/async_builtins.rs |  5 +--
+ crates/chidori-js/src/builtins/fundamental.rs | 40 +++++++------------
+ .../src/builtins/iterator_helpers.rs          |  4 +-
+ crates/chidori-js/src/builtins/mod.rs         |  8 ++--
+ crates/chidori-js/src/builtins/reflect.rs     |  8 ++--
+ .../chidori-js/src/builtins/regexp_builtin.rs |  7 +---
+ crates/chidori-js/src/dom.rs                  |  4 +-
+ crates/chidori-js/src/exec.rs                 |  8 ++--
+ crates/chidori-js/src/ic.rs                   |  6 ++-
+ crates/chidori-js/src/image.rs                | 14 +++----
+ crates/chidori-js/src/promise.rs              |  2 +-
+ crates/chidori-js/src/proxy.rs                |  6 +--
+ crates/chidori-js/src/value.rs                | 17 +++++++-
+ crates/chidori-js/src/vm.rs                   |  4 +-
+ crates/chidori-js/tests/shapes.rs             |  7 ++++
+ 15 files changed, 73 insertions(+), 67 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/async_builtins.rs b/crates/chidori-js/src/builtins/async_builtins.rs
+index e715125..c04e099 100644
+--- a/crates/chidori-js/src/builtins/async_builtins.rs
++++ b/crates/chidori-js/src/builtins/async_builtins.rs
+@@ -45,10 +45,7 @@ fn install_promise(vm: &mut Vm) {
+     vm.realm.promise_species_getter = {
+         let key = PropertyKey::Sym(vm.realm.symbol_species.clone());
+         let g = ctor.borrow().own_get(&key).and_then(|p| match &p.kind {
+-            PropertyKind::Accessor {
+-                get: Some(Value::Object(g)),
+-                ..
+-            } => Some(*g),
++            PropertyKind::Accessor { get: Some(g), .. } => Some(*g),
+             _ => None,
+         });
+         g
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 7a21467..f6daf14 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -160,14 +160,8 @@ fn complete_to_property(d: &PropDesc) -> Property {
+     if d.is_accessor() {
+         Property {
+             kind: PropertyKind::Accessor {
+-                get: match &d.get {
+-                    Some(g) if !g.is_undefined() => Some(g.clone()),
+-                    _ => None,
+-                },
+-                set: match &d.set {
+-                    Some(s) if !s.is_undefined() => Some(s.clone()),
+-                    _ => None,
+-                },
++                get: d.get.as_ref().and_then(crate::value::accessor_fn),
++                set: d.set.as_ref().and_then(crate::value::accessor_fn),
+             },
+             enumerable: d.enumerable.unwrap_or(false),
+             configurable: d.configurable.unwrap_or(false),
+@@ -501,19 +495,19 @@ fn define_own_property_inner(
+         // Both accessor descriptors.
+         if !cur_configurable {
+             let (cur_get, cur_set) = match &current.kind {
+-                PropertyKind::Accessor { get, set } => (get.clone(), set.clone()),
++                PropertyKind::Accessor { get, set } => (*get, *set),
+                 _ => (None, None),
+             };
+             if d.has_set {
+                 let new_set = d.set.clone().unwrap_or(Value::Undefined);
+-                let cur_set_v = cur_set.unwrap_or(Value::Undefined);
++                let cur_set_v = cur_set.map_or(Value::Undefined, Value::Object);
+                 if !same_value(&new_set, &cur_set_v) {
+                     return fail(vm);
+                 }
+             }
+             if d.has_get {
+                 let new_get = d.get.clone().unwrap_or(Value::Undefined);
+-                let cur_get_v = cur_get.unwrap_or(Value::Undefined);
++                let cur_get_v = cur_get.map_or(Value::Undefined, Value::Object);
+                 if !same_value(&new_get, &cur_get_v) {
+                     return fail(vm);
+                 }
+@@ -697,22 +691,16 @@ fn merge_descriptor(current: &Property, d: &PropDesc) -> Property {
+         // Result is an accessor; keep current accessor fields when absent, but
+         // if current was a data property those default to undefined.
+         let (cur_get, cur_set) = match &current.kind {
+-            PropertyKind::Accessor { get, set } => (get.clone(), set.clone()),
++            PropertyKind::Accessor { get, set } => (*get, *set),
+             _ => (None, None),
+         };
+         let get = if d.has_get {
+-            match &d.get {
+-                Some(g) if !g.is_undefined() => Some(g.clone()),
+-                _ => None,
+-            }
++            d.get.as_ref().and_then(crate::value::accessor_fn)
+         } else {
+             cur_get
+         };
+         let set = if d.has_set {
+-            match &d.set {
+-                Some(s) if !s.is_undefined() => Some(s.clone()),
+-                _ => None,
+-            }
++            d.set.as_ref().and_then(crate::value::accessor_fn)
+         } else {
+             cur_set
+         };
+@@ -982,8 +970,8 @@ fn install_object(vm: &mut Vm) {
+         PropertyKey::str("__proto__"),
+         Property {
+             kind: PropertyKind::Accessor {
+-                get: Some(Value::Object(proto_get)),
+-                set: Some(Value::Object(proto_set)),
++                get: Some(proto_get),
++                set: Some(proto_set),
+             },
+             enumerable: false,
+             configurable: true,
+@@ -1591,7 +1579,7 @@ fn lookup_accessor(
+                 return Ok(match &p.kind {
+                     PropertyKind::Accessor { get, set } => {
+                         let f = if want_get { get } else { set };
+-                        f.clone().unwrap_or(Value::Undefined)
++                        f.map_or(Value::Undefined, Value::Object)
+                     }
+                     PropertyKind::Data { .. } => Value::Undefined,
+                 });
+@@ -2100,11 +2088,11 @@ pub(crate) fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
+             PropertyKind::Accessor { get, set } => {
+                 b.own_insert(
+                     PropertyKey::str("get"),
+-                    Property::data(get.clone().unwrap_or(Value::Undefined)),
++                    Property::data(get.map_or(Value::Undefined, Value::Object)),
+                 );
+                 b.own_insert(
+                     PropertyKey::str("set"),
+-                    Property::data(set.clone().unwrap_or(Value::Undefined)),
++                    Property::data(set.map_or(Value::Undefined, Value::Object)),
+                 );
+             }
+         }
+@@ -2421,7 +2409,7 @@ fn install_symbol(vm: &mut Vm) {
+         PropertyKey::str("description"),
+         Property {
+             kind: PropertyKind::Accessor {
+-                get: Some(Value::Object(description_getter)),
++                get: Some(description_getter),
+                 set: None,
+             },
+             enumerable: false,
+diff --git a/crates/chidori-js/src/builtins/iterator_helpers.rs b/crates/chidori-js/src/builtins/iterator_helpers.rs
+index 0b32c1a..6e32fb9 100644
+--- a/crates/chidori-js/src/builtins/iterator_helpers.rs
++++ b/crates/chidori-js/src/builtins/iterator_helpers.rs
+@@ -794,8 +794,8 @@ fn install_ignoring_accessor(
+         key,
+         Property {
+             kind: PropertyKind::Accessor {
+-                get: Some(Value::Object(getter)),
+-                set: Some(Value::Object(setter)),
++                get: Some(getter),
++                set: Some(setter),
+             },
+             enumerable: false,
+             configurable: true,
+diff --git a/crates/chidori-js/src/builtins/mod.rs b/crates/chidori-js/src/builtins/mod.rs
+index 4144a7b..1723c2a 100644
+--- a/crates/chidori-js/src/builtins/mod.rs
++++ b/crates/chidori-js/src/builtins/mod.rs
+@@ -170,8 +170,8 @@ fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn
+             PropertyKey::str(name),
+             Property {
+                 kind: PropertyKind::Accessor {
+-                    get: Some(Value::Object(getter)),
+-                    set: Some(Value::Object(setter)),
++                    get: Some(getter),
++                    set: Some(setter),
+                 },
+                 enumerable: false,
+                 configurable: true,
+@@ -264,8 +264,8 @@ fn install_restricted_properties(vm: &mut Vm) {
+ 
+     let poison = Property {
+         kind: PropertyKind::Accessor {
+-            get: Some(Value::Object(tte)),
+-            set: Some(Value::Object(tte)),
++            get: Some(tte),
++            set: Some(tte),
+         },
+         enumerable: false,
+         configurable: true,
+diff --git a/crates/chidori-js/src/builtins/reflect.rs b/crates/chidori-js/src/builtins/reflect.rs
+index 86b9ea6..bd31a68 100644
+--- a/crates/chidori-js/src/builtins/reflect.rs
++++ b/crates/chidori-js/src/builtins/reflect.rs
+@@ -292,7 +292,7 @@ fn reflect_get(
+                 PropertyKind::Data { value, .. } => return Ok(value),
+                 PropertyKind::Accessor { get, .. } => {
+                     return match get {
+-                        Some(getter) => vm.call(getter, receiver, &[]),
++                        Some(getter) => vm.call(Value::Object(getter), receiver, &[]),
+                         None => Ok(Value::Undefined),
+                     }
+                 }
+@@ -371,7 +371,7 @@ pub(crate) fn reflect_set(
+         let kind = {
+             let b = cur.borrow();
+             b.own_get(key).map(|p| match &p.kind {
+-                PropertyKind::Accessor { set, .. } => DescKind::Accessor(set.clone()),
++                PropertyKind::Accessor { set, .. } => DescKind::Accessor(set.map(Value::Object)),
+                 PropertyKind::Data { writable, .. } => DescKind::Data(*writable),
+             })
+         };
+@@ -507,11 +507,11 @@ fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
+             PropertyKind::Accessor { get, set } => {
+                 b.own_insert(
+                     PropertyKey::str("get"),
+-                    Property::data(get.clone().unwrap_or(Value::Undefined)),
++                    Property::data(get.map_or(Value::Undefined, Value::Object)),
+                 );
+                 b.own_insert(
+                     PropertyKey::str("set"),
+-                    Property::data(set.clone().unwrap_or(Value::Undefined)),
++                    Property::data(set.map_or(Value::Undefined, Value::Object)),
+                 );
+             }
+         }
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index db8e14b..ca030f0 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -216,10 +216,7 @@ fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
+             value: Value::Object(f),
+             ..
+         } if !accessor => Some(*f),
+-        PropertyKind::Accessor {
+-            get: Some(Value::Object(f)),
+-            ..
+-        } if accessor => Some(*f),
++        PropertyKind::Accessor { get: Some(f), .. } if accessor => Some(*f),
+         _ => None,
+     }
+ }
+@@ -1484,7 +1481,7 @@ fn install_accessor(proto: &JsObject, name: &str, getter: JsObject) {
+         PropertyKey::str(name),
+         Property {
+             kind: PropertyKind::Accessor {
+-                get: Some(Value::Object(getter)),
++                get: Some(getter),
+                 set: None,
+             },
+             enumerable: false,
+diff --git a/crates/chidori-js/src/dom.rs b/crates/chidori-js/src/dom.rs
+index 3693d09..86186fa 100644
+--- a/crates/chidori-js/src/dom.rs
++++ b/crates/chidori-js/src/dom.rs
+@@ -1491,8 +1491,8 @@ fn define_accessor(target: &JsObject, name: &str, get: Value, set: Option<Value>
+         PropertyKey::str(name),
+         Property {
+             kind: PropertyKind::Accessor {
+-                get: Some(get),
+-                set,
++                get: crate::value::accessor_fn(&get),
++                set: set.as_ref().and_then(crate::value::accessor_fn),
+             },
+             enumerable: false,
+             configurable: true,
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 3147f79..353594b 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -536,7 +536,7 @@ impl Vm {
+             if let Some(prop) = b.own_get(&key) {
+                 return matches!(
+                     &prop.kind,
+-                    PropertyKind::Accessor { get: Some(Value::Object(g)), .. }
++                    PropertyKind::Accessor { get: Some(g), .. }
+                         if g.ptr_eq(canon)
+                 );
+             }
+@@ -3444,8 +3444,8 @@ impl Vm {
+             let tte = Value::Object(self.realm.throw_type_error);
+             Property {
+                 kind: PropertyKind::Accessor {
+-                    get: Some(tte.clone()),
+-                    set: Some(tte),
++                    get: crate::value::accessor_fn(&tte),
++                    set: crate::value::accessor_fn(&tte),
+                 },
+                 enumerable: false,
+                 configurable: false,
+@@ -9400,6 +9400,8 @@ impl Vm {
+         set: Option<Value>,
+         enumerable: bool,
+     ) {
++        let get = get.as_ref().and_then(crate::value::accessor_fn);
++        let set = set.as_ref().and_then(crate::value::accessor_fn);
+         if let Value::Object(o) = obj {
+             let mut b = o.borrow_mut();
+             match b.own_get_mut(&key) {
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index ec1da67..41577f0 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -112,7 +112,7 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+     }
+     match b.own_prop_at(slot as usize).map(|p| &p.kind) {
+         Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
+-        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(g.clone()),
++        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(Value::Object(*g)),
+         Some(PropertyKind::Accessor { get: None, .. }) => ChainHit::Value(Value::Undefined),
+         None => ChainHit::Miss,
+     }
+@@ -386,7 +386,9 @@ impl Vm {
+                 if let Some((idx, _, prop)) = b.own_get_full(&key) {
+                     let hit = match &prop.kind {
+                         PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
+-                        PropertyKind::Accessor { get: Some(g), .. } => ChainHit::Getter(g.clone()),
++                        PropertyKind::Accessor { get: Some(g), .. } => {
++                            ChainHit::Getter(Value::Object(*g))
++                        }
+                         PropertyKind::Accessor { get: None, .. } => {
+                             ChainHit::Value(Value::Undefined)
+                         }
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index dfc376f..d7be79f 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -431,10 +431,10 @@ fn for_each_prop_value(p: &Property, mut f: impl FnMut(&Value)) {
+         PropertyKind::Data { value, .. } => f(value),
+         PropertyKind::Accessor { get, set } => {
+             if let Some(g) = get {
+-                f(g);
++                f(&Value::Object(*g));
+             }
+             if let Some(s) = set {
+-                f(s);
++                f(&Value::Object(*s));
+             }
+         }
+     }
+@@ -702,7 +702,7 @@ fn fingerprint(b: &Baseline, o: &JsObject) -> u64 {
+                     match v {
+                         Some(v) => {
+                             h.u8(1);
+-                            hash_value(b, v, &mut h);
++                            hash_value(b, &Value::Object(*v), &mut h);
+                         }
+                         None => h.u8(0),
+                     }
+@@ -1290,11 +1290,11 @@ impl<'a> Encoder<'a> {
+             },
+             PropertyKind::Accessor { get, set } => PropImg::Accessor {
+                 get: match get {
+-                    Some(g) => Some(self.value(g)?),
++                    Some(g) => Some(self.value(&Value::Object(*g))?),
+                     None => None,
+                 },
+                 set: match set {
+-                    Some(s) => Some(self.value(s)?),
++                    Some(s) => Some(self.value(&Value::Object(*s))?),
+                     None => None,
+                 },
+                 enumerable: p.enumerable,
+@@ -2108,11 +2108,11 @@ impl<'a> Decoder<'a> {
+             } => Property {
+                 kind: PropertyKind::Accessor {
+                     get: match get {
+-                        Some(g) => Some(self.value(g)?),
++                        Some(g) => crate::value::accessor_fn(&self.value(g)?),
+                         None => None,
+                     },
+                     set: match set {
+-                        Some(s) => Some(self.value(s)?),
++                        Some(s) => crate::value::accessor_fn(&self.value(s)?),
+                         None => None,
+                     },
+                 },
+diff --git a/crates/chidori-js/src/promise.rs b/crates/chidori-js/src/promise.rs
+index 72905d4..665f756 100644
+--- a/crates/chidori-js/src/promise.rs
++++ b/crates/chidori-js/src/promise.rs
+@@ -92,7 +92,7 @@ impl Vm {
+         let key = PropertyKey::Sym(self.realm.symbol_species.clone());
+         matches!(
+             ctor.borrow().own_get(&key),
+-            Some(p) if matches!(&p.kind, PropertyKind::Accessor { get: Some(Value::Object(g)), .. } if g.same(getter))
++            Some(p) if matches!(&p.kind, PropertyKind::Accessor { get: Some(g), .. } if g.same(getter))
+         )
+     }
+ 
+diff --git a/crates/chidori-js/src/proxy.rs b/crates/chidori-js/src/proxy.rs
+index c65201b..b3d115c 100644
+--- a/crates/chidori-js/src/proxy.rs
++++ b/crates/chidori-js/src/proxy.rs
+@@ -705,14 +705,14 @@ impl Vm {
+                 let undef = Value::Undefined;
+                 if has(self, "get")? {
+                     let g = self.get_prop(desc, &k("get"))?;
+-                    let cg = cur_get.clone().unwrap_or(undef.clone());
++                    let cg = cur_get.map_or(undef.clone(), Value::Object);
+                     if !same_value(&g, &cg) {
+                         return Ok(false);
+                     }
+                 }
+                 if has(self, "set")? {
+                     let s = self.get_prop(desc, &k("set"))?;
+-                    let cs = cur_set.clone().unwrap_or(undef);
++                    let cs = cur_set.map_or(undef, Value::Object);
+                     if !same_value(&s, &cs) {
+                         return Ok(false);
+                     }
+@@ -772,7 +772,7 @@ impl Vm {
+                     PropertyKind::Accessor { set, .. } => {
+                         return match set {
+                             Some(setter) => {
+-                                self.call(setter, receiver, &[value])?;
++                                self.call(Value::Object(setter), receiver, &[value])?;
+                                 Ok(true)
+                             }
+                             None => Ok(false),
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index c5ac39b..cc68c46 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1328,12 +1328,25 @@ pub enum PropertyKind {
+         value: Value,
+         writable: bool,
+     },
++    /// Getter and setter are callable objects or absent, so each is held
++    /// as an object reference (8 bytes) and not as a general value (16):
++    /// that keeps a property record at 32 bytes.
+     Accessor {
+-        get: Option<Value>,
+-        set: Option<Value>,
++        get: Option<JsObject>,
++        set: Option<JsObject>,
+     },
+ }
+ 
++/// The function object in an accessor position: `None` for `undefined` (or
++/// anything else that is not an object — callers validate callability).
++#[inline]
++pub fn accessor_fn(v: &Value) -> Option<JsObject> {
++    match v {
++        Value::Object(o) => Some(*o),
++        _ => None,
++    }
++}
++
+ impl Property {
+     /// Default data property (writable, enumerable, configurable) — used for
+     /// ordinary assignment.
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 8e2a82a..1414363 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -1550,7 +1550,7 @@ impl Vm {
+                 Some(prop) => match &prop.kind {
+                     PropertyKind::Data { value, .. } => Step::Value(value.clone()),
+                     PropertyKind::Accessor { get, .. } => match get {
+-                        Some(g) => Step::Getter(g.clone()),
++                        Some(g) => Step::Getter(Value::Object(*g)),
+                         None => Step::Value(Value::Undefined),
+                     },
+                 },
+@@ -1799,7 +1799,7 @@ impl Vm {
+                     Some(Property {
+                         kind: PropertyKind::Accessor { set, .. },
+                         ..
+-                    }) => Some(set.clone()),
++                    }) => Some(set.map(Value::Object)),
+                     Some(Property {
+                         kind: PropertyKind::Data { writable, .. },
+                         ..
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index f16fa68..68c6565 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -523,3 +523,10 @@ fn for_in_plan_cache_respects_per_object_attributes() {
+         "mn|mno"
+     );
+ }
++
++/// A property record is 32 bytes: growing it costs cache misses on every
++/// object (8 bytes more measured about 9% more second-level misses).
++#[test]
++fn property_record_is_32_bytes() {
++    assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 32);
++}
+-- 
+2.43.0
+
