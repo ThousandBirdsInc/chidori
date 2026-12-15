@@ -1,0 +1,35 @@
+From f6ebb7b99d218a9ff01e7ce09e20a93590ef7f2b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 13:49:16 +0000
+Subject: [PATCH] runtime: lint fix in the sandbox filter test
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori/src/runtime/isolate/sandbox.rs | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori/src/runtime/isolate/sandbox.rs b/crates/chidori/src/runtime/isolate/sandbox.rs
+index 933a0ce..2c68904 100644
+--- a/crates/chidori/src/runtime/isolate/sandbox.rs
++++ b/crates/chidori/src/runtime/isolate/sandbox.rs
+@@ -417,6 +417,7 @@ mod tests {
+     use super::*;
+ 
+     #[test]
++    #[allow(clippy::unnecessary_cast)] // `c_long` is 32-bit on some targets
+     fn filter_compiles_for_this_arch() {
+         // Building + compiling the filter must succeed on the host arch; we do not
+         // *apply* it (that would confine the test process for the rest of its run).
+@@ -432,7 +433,7 @@ mod tests {
+         // The executable-memory rules are conditional, never blanket denials:
+         // the worker still needs plain `mmap` and `mprotect`.
+         for sysno in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
+-            assert_eq!(rules[&i64::from(sysno)].len(), 1, "syscall {sysno}");
++            assert_eq!(rules[&(sysno as i64)].len(), 1, "syscall {sysno}");
+         }
+         assert!(!rules.is_empty());
+         let filter = SeccompFilter::new(
+-- 
+2.43.0
+

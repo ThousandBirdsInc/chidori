@@ -58,6 +58,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0049 | Design phase 3b: differential fuzzing of the native tier — an independent emulator versus real execution of whatever the checker accepts | 3,000 random programs and ~120,000 mutants agree; two deliberately weakened checker rules were both caught |
 | 0050 | Design phase 3b: native tier covers negation, truthiness branches and comparison values; randomized tier-on/off test | 400 generated numeric loops give identical results with the tier on and off |
 | 0051 | Design phase 3b: the isolated worker's system-call filter denies executable memory (`mprotect`/`pkey_mprotect` with `PROT_EXEC`, anonymous executable `mmap`) | Two probes are killed by the filter; runtime tests 1149 passed, 0 failed |
+| 0052 | Lint fix for 0051 (a cast in the filter test) | Clippy clean across the workspace |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
