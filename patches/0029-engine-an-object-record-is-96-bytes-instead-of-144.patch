@@ -1,0 +1,475 @@
+From 3311fd9cc2033b09c32713d691dda5f6b12b7f08 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 01:31:14 +0000
+Subject: [PATCH] engine: an object record is 96 bytes instead of 144
+
+The record's size was set by variants few objects use: the dictionary
+property map, native and bound function records, Map/Set/WeakMap/WeakSet
+tables, generator state and iterator state. Each now sits behind a box,
+so an ordinary object, array or closure no longer reserves room for
+them. The property storage drops from 56 to 32 bytes and the internal
+slot from 64 to 40.
+
+This is a memory reduction: run time on the console bundle is unchanged
+within noise (median of six 4475 ms before, 4465 ms after).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/collections.rs | 12 +++----
+ crates/chidori-js/src/builtins/fundamental.rs | 17 +++++-----
+ crates/chidori-js/src/builtins/mod.rs         |  2 +-
+ crates/chidori-js/src/gc.rs                   | 14 ++++----
+ crates/chidori-js/src/generator.rs            |  4 +--
+ crates/chidori-js/src/image.rs                | 32 +++++++++----------
+ crates/chidori-js/src/iter.rs                 |  4 +--
+ crates/chidori-js/src/value.rs                | 22 ++++++-------
+ crates/chidori-js/src/vm.rs                   |  4 +--
+ 9 files changed, 56 insertions(+), 55 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/collections.rs b/crates/chidori-js/src/builtins/collections.rs
+index bd1525c..d6d2c69 100644
+--- a/crates/chidori-js/src/builtins/collections.rs
++++ b/crates/chidori-js/src/builtins/collections.rs
+@@ -193,7 +193,7 @@ fn install_weakmap(vm: &mut Vm) {
+         |vm, _t, args| {
+             let m = vm.alloc(ObjectData::new(
+                 Some(vm.realm.weak_map_proto),
+-                Internal::WeakMap(FxIndexMap::default()),
++                Internal::WeakMap(Box::new(FxIndexMap::default())),
+             ));
+             // AddEntriesFromIterable through the observable `set` method —
+             // same shape as the Map constructor.
+@@ -255,7 +255,7 @@ fn install_weakset(vm: &mut Vm) {
+         |vm, _t, args| {
+             let s = vm.alloc(ObjectData::new(
+                 Some(vm.realm.weak_set_proto),
+-                Internal::WeakSet(FxIndexMap::default()),
++                Internal::WeakSet(Box::new(FxIndexMap::default())),
+             ));
+             // Per-element calls through the observable `add` method.
+             init_weak_entries(vm, &s, &arg(args, 0), "add", false)?;
+@@ -305,7 +305,7 @@ fn install_map(vm: &mut Vm) {
+         |vm, _t, args| {
+             let m = vm.alloc(ObjectData::new(
+                 Some(vm.realm.map_proto),
+-                Internal::Map(FxIndexMap::default()),
++                Internal::Map(Box::new(FxIndexMap::default())),
+             ));
+             init_map_entries(vm, &m, &arg(args, 0))?;
+             Ok(Value::Object(m))
+@@ -345,7 +345,7 @@ fn install_map(vm: &mut Vm) {
+         }
+         let m = vm.alloc(ObjectData::new(
+             Some(vm.realm.map_proto),
+-            Internal::Map(map),
++            Internal::Map(Box::new(map)),
+         ));
+         Ok(Value::Object(m))
+     });
+@@ -483,7 +483,7 @@ fn install_set(vm: &mut Vm) {
+         |vm, _t, args| {
+             let s = vm.alloc(ObjectData::new(
+                 Some(vm.realm.set_proto),
+-                Internal::Set(FxIndexMap::default()),
++                Internal::Set(Box::new(FxIndexMap::default())),
+             ));
+             init_set_entries(vm, &s, &arg(args, 0))?;
+             Ok(Value::Object(s))
+@@ -913,7 +913,7 @@ fn new_set(vm: &mut Vm, values: Vec<Value>) -> Value {
+     }
+     Value::Object(vm.alloc(ObjectData::new(
+         Some(vm.realm.set_proto),
+-        Internal::Set(map),
++        Internal::Set(Box::new(map)),
+     )))
+ }
+ 
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index a3d5966..7a21467 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -2181,11 +2181,11 @@ fn install_function(vm: &mut Vm) {
+ 
+         let bound = vm.alloc(ObjectData::new(
+             Some(vm.realm.function_proto),
+-            Internal::Function(FunctionInner::Bound(BoundFunction {
++            Internal::Function(FunctionInner::Bound(Box::new(BoundFunction {
+                 target,
+                 bound_this,
+                 bound_args,
+-            })),
++            }))),
+         ));
+         {
+             let mut b = bound.borrow_mut();
+@@ -2250,12 +2250,13 @@ fn install_function(vm: &mut Vm) {
+         )))
+     });
+     // Function.prototype itself is callable (returns undefined).
+-    proto.borrow_mut().internal = Internal::Function(FunctionInner::Native(NativeFunction {
+-        name: std::rc::Rc::from(""),
+-        length: 0,
+-        func: std::rc::Rc::new(|_vm, _t, _a| Ok(Value::Undefined)),
+-        construct: None,
+-    }));
++    proto.borrow_mut().internal =
++        Internal::Function(FunctionInner::Native(Box::new(NativeFunction {
++            name: std::rc::Rc::from(""),
++            length: 0,
++            func: std::rc::Rc::new(|_vm, _t, _a| Ok(Value::Undefined)),
++            construct: None,
++        })));
+ 
+     let has_instance = vm.realm.symbol_has_instance.clone();
+     let f = vm.new_native("[Symbol.hasInstance]", 1, |vm, this, args| {
+diff --git a/crates/chidori-js/src/builtins/mod.rs b/crates/chidori-js/src/builtins/mod.rs
+index 55ec423..4144a7b 100644
+--- a/crates/chidori-js/src/builtins/mod.rs
++++ b/crates/chidori-js/src/builtins/mod.rs
+@@ -252,7 +252,7 @@ fn install_restricted_properties(vm: &mut Vm) {
+     };
+     let tte = vm.alloc(ObjectData::new(
+         Some(vm.realm.function_proto),
+-        Internal::Function(FunctionInner::Native(nf)),
++        Internal::Function(FunctionInner::Native(Box::new(nf))),
+     ));
+     {
+         let mut b = tte.borrow_mut();
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 0924279..8b1131d 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -664,7 +664,7 @@ impl Vm {
+                     break;
+                 };
+                 if let Internal::WeakMap(m) = &b.internal {
+-                    for (k, v) in m {
++                    for (k, v) in m.iter() {
+                         let key_live = match &k.0 {
+                             Value::Object(ko) => t.marked(*ko),
+                             // Non-object keys (symbols) have no traced
+@@ -1095,13 +1095,13 @@ impl Trace for Internal {
+         match self {
+             Internal::Array(v) => v.trace(t),
+             Internal::Map(m) => {
+-                for (k, v) in m {
++                for (k, v) in m.iter() {
+                     t.value(&k.0);
+                     t.value(v);
+                 }
+             }
+             Internal::Set(s) => {
+-                for (k, ()) in s {
++                for (k, ()) in s.iter() {
+                     t.value(&k.0);
+                 }
+             }
+@@ -1145,7 +1145,7 @@ impl Trace for Internal {
+                     index: _,
+                     kind: _,
+                     done: _,
+-                } = it;
++                } = &**it;
+                 target.trace(t);
+             }
+             Internal::RegExpStringIterator(st) => {
+@@ -1189,7 +1189,7 @@ impl Trace for Internal {
+                         target,
+                         bound_this,
+                         bound_args,
+-                    } = bound;
++                    } = &**bound;
+                     t.obj(*target);
+                     t.value(bound_this);
+                     bound_args.trace(t);
+@@ -1203,7 +1203,7 @@ impl Trace for Internal {
+                         length: _,
+                         func: _,
+                         construct: _,
+-                    } = nf;
++                    } = &**nf;
+                 }
+             },
+             Internal::Promise(p) => {
+@@ -1226,7 +1226,7 @@ impl Trace for Internal {
+                     state,
+                     is_async: _,
+                     queue,
+-                } = g;
++                } = &**g;
+                 match state {
+                     GeneratorState::SuspendedStart(fr) | GeneratorState::SuspendedYield(fr) => {
+                         fr.trace(t);
+diff --git a/crates/chidori-js/src/generator.rs b/crates/chidori-js/src/generator.rs
+index 314a158..0e59b04 100644
+--- a/crates/chidori-js/src/generator.rs
++++ b/crates/chidori-js/src/generator.rs
+@@ -85,11 +85,11 @@ impl Vm {
+         };
+         let gen = self.alloc(ObjectData::new(
+             Some(proto),
+-            Internal::Generator(GeneratorData {
++            Internal::Generator(Box::new(GeneratorData {
+                 state,
+                 is_async,
+                 queue: std::collections::VecDeque::new(),
+-            }),
++            })),
+         ));
+         Ok(Value::Object(gen))
+     }
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index f7ac77c..dfc376f 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -555,13 +555,13 @@ fn walk_internal(internal: &Internal, b: &mut Baseline, q: &mut VecDeque<JsObjec
+             }
+         }
+         Internal::Map(m) | Internal::WeakMap(m) => {
+-            for (k, v) in m {
++            for (k, v) in m.iter() {
+                 walk_value(&k.0, b, q);
+                 walk_value(v, b, q);
+             }
+         }
+         Internal::Set(s) | Internal::WeakSet(s) => {
+-            for (k, _) in s {
++            for (k, _) in s.iter() {
+                 walk_value(&k.0, b, q);
+             }
+         }
+@@ -1386,28 +1386,28 @@ impl<'a> Encoder<'a> {
+             Internal::Symbol(s) => IntImg::Symbol(self.sym_ref(s)),
+             Internal::Map(m) => {
+                 let mut out = Vec::with_capacity(m.len());
+-                for (k, v) in m {
++                for (k, v) in m.iter() {
+                     out.push((self.value(&k.0)?, self.value(v)?));
+                 }
+                 IntImg::Map(out)
+             }
+             Internal::WeakMap(m) => {
+                 let mut out = Vec::with_capacity(m.len());
+-                for (k, v) in m {
++                for (k, v) in m.iter() {
+                     out.push((self.value(&k.0)?, self.value(v)?));
+                 }
+                 IntImg::WeakMap(out)
+             }
+             Internal::Set(s) => {
+                 let mut out = Vec::with_capacity(s.len());
+-                for (k, _) in s {
++                for (k, _) in s.iter() {
+                     out.push(self.value(&k.0)?);
+                 }
+                 IntImg::Set(out)
+             }
+             Internal::WeakSet(s) => {
+                 let mut out = Vec::with_capacity(s.len());
+-                for (k, _) in s {
++                for (k, _) in s.iter() {
+                     out.push(self.value(&k.0)?);
+                 }
+                 IntImg::WeakSet(out)
+@@ -2414,11 +2414,11 @@ impl<'a> Decoder<'a> {
+                 for v in args {
+                     bound_args.push(self.value(v)?);
+                 }
+-                Internal::Function(FunctionInner::Bound(BoundFunction {
++                Internal::Function(FunctionInner::Bound(Box::new(BoundFunction {
+                     target: self.obj(target)?,
+                     bound_this: self.value(this)?,
+                     bound_args,
+-                }))
++                })))
+             }
+             IntImg::Error => Internal::Error,
+             IntImg::Boolean(b) => Internal::Boolean(*b),
+@@ -2430,28 +2430,28 @@ impl<'a> Decoder<'a> {
+                 for (k, v) in entries {
+                     m.insert(MapKey(self.value(k)?), self.value(v)?);
+                 }
+-                Internal::Map(m)
++                Internal::Map(Box::new(m))
+             }
+             IntImg::WeakMap(entries) => {
+                 let mut m = crate::fxhash::FxIndexMap::default();
+                 for (k, v) in entries {
+                     m.insert(MapKey(self.value(k)?), self.value(v)?);
+                 }
+-                Internal::WeakMap(m)
++                Internal::WeakMap(Box::new(m))
+             }
+             IntImg::Set(items) => {
+                 let mut m = crate::fxhash::FxIndexMap::default();
+                 for v in items {
+                     m.insert(MapKey(self.value(v)?), ());
+                 }
+-                Internal::Set(m)
++                Internal::Set(Box::new(m))
+             }
+             IntImg::WeakSet(items) => {
+                 let mut m = crate::fxhash::FxIndexMap::default();
+                 for v in items {
+                     m.insert(MapKey(self.value(v)?), ());
+                 }
+-                Internal::WeakSet(m)
++                Internal::WeakSet(Box::new(m))
+             }
+             IntImg::Promise(p) => {
+                 let state = match &p.state {
+@@ -2493,11 +2493,11 @@ impl<'a> Decoder<'a> {
+                         result: self.obj(&req.result)?,
+                     });
+                 }
+-                Internal::Generator(GeneratorData {
++                Internal::Generator(Box::new(GeneratorData {
+                     state,
+                     is_async: g.is_async,
+                     queue,
+-                })
++                }))
+             }
+             IntImg::Date(bits) => Internal::Date(f64::from_bits(*bits)),
+             IntImg::Arguments(slots) => {
+@@ -2510,7 +2510,7 @@ impl<'a> Decoder<'a> {
+                 }
+                 Internal::Arguments(out)
+             }
+-            IntImg::Iterator(it) => Internal::Iterator(IterState {
++            IntImg::Iterator(it) => Internal::Iterator(Box::new(IterState {
+                 target: match &it.target {
+                     Some(t) => Some(self.obj(t)?),
+                     None => None,
+@@ -2520,7 +2520,7 @@ impl<'a> Decoder<'a> {
+                 index: it.index as usize,
+                 kind: iter_kind_of(it.kind)?,
+                 done: it.done,
+-            }),
++            })),
+             IntImg::ArrayBuffer(b) => Internal::ArrayBuffer(b.clone()),
+             IntImg::TypedArray {
+                 buffer,
+diff --git a/crates/chidori-js/src/iter.rs b/crates/chidori-js/src/iter.rs
+index 5e66ff4..761c81f 100644
+--- a/crates/chidori-js/src/iter.rs
++++ b/crates/chidori-js/src/iter.rs
+@@ -212,14 +212,14 @@ impl Vm {
+     ) -> Value {
+         Value::Object(self.alloc(ObjectData::new(
+             Some(*proto),
+-            Internal::Iterator(IterState {
++            Internal::Iterator(Box::new(IterState {
+                 target,
+                 string,
+                 string_units: None,
+                 index: 0,
+                 kind,
+                 done: false,
+-            }),
++            })),
+         )))
+     }
+ 
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index eb269c6..7b77a9a 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1399,7 +1399,7 @@ pub(crate) enum PropStorage {
+         shape: Rc<crate::shape::Shape>,
+         slots: Vec<Property>,
+     },
+-    Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
++    Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
+ }
+ 
+ thread_local! {
+@@ -1673,7 +1673,7 @@ impl ObjectData {
+                 for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
+                     map.insert(k.clone(), p);
+                 }
+-                self.props = PropStorage::Dict(map);
++                self.props = PropStorage::Dict(Box::new(map));
+             }
+         }
+         match &mut self.props {
+@@ -2066,7 +2066,7 @@ impl ObjectData {
+         if self.ic_watched {
+             bump_dict_epoch();
+         }
+-        self.props = PropStorage::Dict(map);
++        self.props = PropStorage::Dict(Box::new(map));
+     }
+ 
+     /// Take every own property VALUE, leaving the storage empty (teardown /
+@@ -2269,26 +2269,26 @@ pub enum Internal {
+     Number(f64),
+     StringObj(JsString),
+     Symbol(JsSymbol),
+-    Map(crate::fxhash::FxIndexMap<MapKey, Value>),
+-    Set(crate::fxhash::FxIndexMap<MapKey, ()>),
++    Map(Box<crate::fxhash::FxIndexMap<MapKey, Value>>),
++    Set(Box<crate::fxhash::FxIndexMap<MapKey, ()>>),
+     /// WeakMap/WeakSet. Our GC is reference-counting with no weak references, so
+     /// these hold strong refs — observationally identical for all of Test262
+     /// (which cannot force collection); only `WeakRef`/`FinalizationRegistry`
+     /// expose collection and remain unsupported (determinism contract).
+-    WeakMap(crate::fxhash::FxIndexMap<MapKey, Value>),
+-    WeakSet(crate::fxhash::FxIndexMap<MapKey, ()>),
++    WeakMap(Box<crate::fxhash::FxIndexMap<MapKey, Value>>),
++    WeakSet(Box<crate::fxhash::FxIndexMap<MapKey, ()>>),
+     /// Boxed: `PromiseData` is the largest inline payload (104 bytes) and
+     /// promises are allocation-rare next to plain objects — boxing it (and
+     /// `NamespaceData`) shrinks EVERY `ObjectData` by ~32 bytes.
+     Promise(Box<crate::vm::PromiseData>),
+-    Generator(crate::vm::GeneratorData),
++    Generator(Box<crate::vm::GeneratorData>),
+     Date(f64),
+     /// The `arguments` exotic object. For a MAPPED one (sloppy, simple
+     /// parameter list) the vec aliases each index to its parameter's live
+     /// cell (`None` = unmapped index); empty for unmapped arguments.
+     Arguments(Vec<Option<Rc<RefCell<Value>>>>),
+     /// A built-in iterator over an array/string/Map/Set.
+-    Iterator(IterState),
++    Iterator(Box<IterState>),
+     /// Raw byte buffer backing typed arrays / data views. `None` = detached.
+     ArrayBuffer(Option<Vec<u8>>),
+     /// A typed-array view onto an `ArrayBuffer`.
+@@ -2601,9 +2601,9 @@ pub fn strict_equals_nonnumeric(a: &Value, b: &Value) -> bool {
+ pub type NativeFn = Rc<dyn Fn(&mut crate::vm::Vm, Value, &[Value]) -> Result<Value, Value>>;
+ 
+ pub enum FunctionInner {
+-    Native(NativeFunction),
++    Native(Box<NativeFunction>),
+     Bytecode(Rc<BytecodeFunction>),
+-    Bound(BoundFunction),
++    Bound(Box<BoundFunction>),
+ }
+ 
+ pub struct NativeFunction {
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 99e0fdf..ee68ad1 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -900,7 +900,7 @@ impl Vm {
+         };
+         let obj = self.alloc(ObjectData::new(
+             Some(self.realm.function_proto),
+-            Internal::Function(FunctionInner::Native(nf)),
++            Internal::Function(FunctionInner::Native(Box::new(nf))),
+         ));
+         {
+             let mut b = obj.borrow_mut();
+@@ -950,7 +950,7 @@ impl Vm {
+         };
+         let obj = self.alloc(ObjectData::new(
+             Some(self.realm.function_proto),
+-            Internal::Function(FunctionInner::Native(nf)),
++            Internal::Function(FunctionInner::Native(Box::new(nf))),
+         ));
+         {
+             let mut b = obj.borrow_mut();
+-- 
+2.43.0
+
