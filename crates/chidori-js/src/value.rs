@@ -772,18 +772,28 @@ impl fmt::Debug for JsObject {
     }
 }
 
-/// A JS value. `Clone` is cheap for all variants (scalars, handle copies, or
-/// `Rc` bumps); see the hand-written impl below.
-// The primitive representation (RFC 2195: tag byte + union of C-laid-out
-// variant structs) pins the layout the `jit` feature's dense-element fast
-// path reads: the tag at byte 0 (`Value::JIT_NUMBER_TAG`) and a `Number`'s
-// f64 payload at its natural alignment (`Value::JIT_NUMBER_PAYLOAD_OFFSET`).
-// Same 24-byte size as the default representation measured here; the only
-// cost is `Option<Value>`'s spare-tag niche (24 → 32 bytes), which appears
-// in scalar positions only, never in bulk storage. Discriminants are
-// explicit so the JIT contract cannot drift under variant reordering.
-#[repr(u8)]
-pub enum Value {
+// One definition, two layouts. With the `jit` feature the primitive
+// representation (RFC 2195: tag byte + union of C-laid-out variant structs)
+// pins what compiled code reads: the tag at byte 0 (`Value::JIT_NUMBER_TAG`)
+// and a `Number`'s f64 payload at its natural alignment
+// (`Value::JIT_NUMBER_PAYLOAD_OFFSET`); that costs a separate tag word, so a
+// value is 32 bytes. Without it the compiler is free to keep the tag in the
+// string representation's spare tag values, and a value is 24 bytes: every
+// register move, property slot and array element is a quarter smaller.
+macro_rules! value_enum {
+    ($( $(#[$doc:meta])* $name:ident $( ( $ty:ty ) )? = $n:literal ),* $(,)?) => {
+        /// A JS value. `Clone` is cheap for all variants (scalars, handle
+        /// copies, or `Rc` bumps); see the hand-written impl below.
+        #[cfg(feature = "jit")]
+        #[repr(u8)]
+        pub enum Value { $( $(#[$doc])* $name $( ( $ty ) )? = $n ),* }
+        /// A JS value. `Clone` is cheap for all variants (scalars, handle
+        /// copies, or `Rc` bumps); see the hand-written impl below.
+        #[cfg(not(feature = "jit"))]
+        pub enum Value { $( $(#[$doc])* $name $( ( $ty ) )? ),* }
+    };
+}
+value_enum! {
     Undefined = 0,
     Null = 1,
     Bool(bool) = 2,
