@@ -794,8 +794,8 @@ fn install_ignoring_accessor(
         key,
         Property {
             kind: PropertyKind::Accessor {
-                get: Some(Value::Object(getter)),
-                set: Some(Value::Object(setter)),
+                get: Some(getter),
+                set: Some(setter),
             },
             enumerable: false,
             configurable: true,

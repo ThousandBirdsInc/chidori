@@ -705,14 +705,14 @@ impl Vm {
                 let undef = Value::Undefined;
                 if has(self, "get")? {
                     let g = self.get_prop(desc, &k("get"))?;
-                    let cg = cur_get.clone().unwrap_or(undef.clone());
+                    let cg = cur_get.map_or(undef.clone(), Value::Object);
                     if !same_value(&g, &cg) {
                         return Ok(false);
                     }
                 }
                 if has(self, "set")? {
                     let s = self.get_prop(desc, &k("set"))?;
-                    let cs = cur_set.clone().unwrap_or(undef);
+                    let cs = cur_set.map_or(undef, Value::Object);
                     if !same_value(&s, &cs) {
                         return Ok(false);
                     }
@@ -772,7 +772,7 @@ impl Vm {
                     PropertyKind::Accessor { set, .. } => {
                         return match set {
                             Some(setter) => {
-                                self.call(setter, receiver, &[value])?;
+                                self.call(Value::Object(setter), receiver, &[value])?;
                                 Ok(true)
                             }
                             None => Ok(false),

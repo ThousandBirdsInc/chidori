@@ -170,8 +170,8 @@ fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn
             PropertyKey::str(name),
             Property {
                 kind: PropertyKind::Accessor {
-                    get: Some(Value::Object(getter)),
-                    set: Some(Value::Object(setter)),
+                    get: Some(getter),
+                    set: Some(setter),
                 },
                 enumerable: false,
                 configurable: true,
@@ -264,8 +264,8 @@ fn install_restricted_properties(vm: &mut Vm) {
 
     let poison = Property {
         kind: PropertyKind::Accessor {
-            get: Some(Value::Object(tte)),
-            set: Some(Value::Object(tte)),
+            get: Some(tte),
+            set: Some(tte),
         },
         enumerable: false,
         configurable: true,

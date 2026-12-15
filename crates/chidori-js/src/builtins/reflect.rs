@@ -292,7 +292,7 @@ fn reflect_get(
                 PropertyKind::Data { value, .. } => return Ok(value),
                 PropertyKind::Accessor { get, .. } => {
                     return match get {
-                        Some(getter) => vm.call(getter, receiver, &[]),
+                        Some(getter) => vm.call(Value::Object(getter), receiver, &[]),
                         None => Ok(Value::Undefined),
                     }
                 }
@@ -371,7 +371,7 @@ pub(crate) fn reflect_set(
         let kind = {
             let b = cur.borrow();
             b.own_get(key).map(|p| match &p.kind {
-                PropertyKind::Accessor { set, .. } => DescKind::Accessor(set.clone()),
+                PropertyKind::Accessor { set, .. } => DescKind::Accessor(set.map(Value::Object)),
                 PropertyKind::Data { writable, .. } => DescKind::Data(*writable),
             })
         };
@@ -507,11 +507,11 @@ fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
             PropertyKind::Accessor { get, set } => {
                 b.own_insert(
                     PropertyKey::str("get"),
-                    Property::data(get.clone().unwrap_or(Value::Undefined)),
+                    Property::data(get.map_or(Value::Undefined, Value::Object)),
                 );
                 b.own_insert(
                     PropertyKey::str("set"),
-                    Property::data(set.clone().unwrap_or(Value::Undefined)),
+                    Property::data(set.map_or(Value::Undefined, Value::Object)),
                 );
             }
         }

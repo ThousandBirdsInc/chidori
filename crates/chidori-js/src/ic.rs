@@ -112,7 +112,7 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
     }
     match b.own_prop_at(slot as usize).map(|p| &p.kind) {
         Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
-        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(g.clone()),
+        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(Value::Object(*g)),
         Some(PropertyKind::Accessor { get: None, .. }) => ChainHit::Value(Value::Undefined),
         None => ChainHit::Miss,
     }
@@ -386,7 +386,9 @@ impl Vm {
                 if let Some((idx, _, prop)) = b.own_get_full(&key) {
                     let hit = match &prop.kind {
                         PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
-                        PropertyKind::Accessor { get: Some(g), .. } => ChainHit::Getter(g.clone()),
+                        PropertyKind::Accessor { get: Some(g), .. } => {
+                            ChainHit::Getter(Value::Object(*g))
+                        }
                         PropertyKind::Accessor { get: None, .. } => {
                             ChainHit::Value(Value::Undefined)
                         }

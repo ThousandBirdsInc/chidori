@@ -1328,10 +1328,23 @@ pub enum PropertyKind {
         value: Value,
         writable: bool,
     },
+    /// Getter and setter are callable objects or absent, so each is held
+    /// as an object reference (8 bytes) and not as a general value (16):
+    /// that keeps a property record at 32 bytes.
     Accessor {
-        get: Option<Value>,
-        set: Option<Value>,
+        get: Option<JsObject>,
+        set: Option<JsObject>,
     },
+}
+
+/// The function object in an accessor position: `None` for `undefined` (or
+/// anything else that is not an object — callers validate callability).
+#[inline]
+pub fn accessor_fn(v: &Value) -> Option<JsObject> {
+    match v {
+        Value::Object(o) => Some(*o),
+        _ => None,
+    }
 }
 
 impl Property {

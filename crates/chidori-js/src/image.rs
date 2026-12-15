@@ -431,10 +431,10 @@ fn for_each_prop_value(p: &Property, mut f: impl FnMut(&Value)) {
         PropertyKind::Data { value, .. } => f(value),
         PropertyKind::Accessor { get, set } => {
             if let Some(g) = get {
-                f(g);
+                f(&Value::Object(*g));
             }
             if let Some(s) = set {
-                f(s);
+                f(&Value::Object(*s));
             }
         }
     }
@@ -702,7 +702,7 @@ fn fingerprint(b: &Baseline, o: &JsObject) -> u64 {
                     match v {
                         Some(v) => {
                             h.u8(1);
-                            hash_value(b, v, &mut h);
+                            hash_value(b, &Value::Object(*v), &mut h);
                         }
                         None => h.u8(0),
                     }
@@ -1290,11 +1290,11 @@ impl<'a> Encoder<'a> {
             },
             PropertyKind::Accessor { get, set } => PropImg::Accessor {
                 get: match get {
-                    Some(g) => Some(self.value(g)?),
+                    Some(g) => Some(self.value(&Value::Object(*g))?),
                     None => None,
                 },
                 set: match set {
-                    Some(s) => Some(self.value(s)?),
+                    Some(s) => Some(self.value(&Value::Object(*s))?),
                     None => None,
                 },
                 enumerable: p.enumerable,
@@ -2108,11 +2108,11 @@ impl<'a> Decoder<'a> {
             } => Property {
                 kind: PropertyKind::Accessor {
                     get: match get {
-                        Some(g) => Some(self.value(g)?),
+                        Some(g) => crate::value::accessor_fn(&self.value(g)?),
                         None => None,
                     },
                     set: match set {
-                        Some(s) => Some(self.value(s)?),
+                        Some(s) => crate::value::accessor_fn(&self.value(s)?),
                         None => None,
                     },
                 },

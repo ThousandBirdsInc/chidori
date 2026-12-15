@@ -1550,7 +1550,7 @@ impl Vm {
                 Some(prop) => match &prop.kind {
                     PropertyKind::Data { value, .. } => Step::Value(value.clone()),
                     PropertyKind::Accessor { get, .. } => match get {
-                        Some(g) => Step::Getter(g.clone()),
+                        Some(g) => Step::Getter(Value::Object(*g)),
                         None => Step::Value(Value::Undefined),
                     },
                 },
@@ -1799,7 +1799,7 @@ impl Vm {
                     Some(Property {
                         kind: PropertyKind::Accessor { set, .. },
                         ..
-                    }) => Some(set.clone()),
+                    }) => Some(set.map(Value::Object)),
                     Some(Property {
                         kind: PropertyKind::Data { writable, .. },
                         ..

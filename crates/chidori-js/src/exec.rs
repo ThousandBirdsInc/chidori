@@ -536,7 +536,7 @@ impl Vm {
             if let Some(prop) = b.own_get(&key) {
                 return matches!(
                     &prop.kind,
-                    PropertyKind::Accessor { get: Some(Value::Object(g)), .. }
+                    PropertyKind::Accessor { get: Some(g), .. }
                         if g.ptr_eq(canon)
                 );
             }
@@ -3444,8 +3444,8 @@ impl Vm {
             let tte = Value::Object(self.realm.throw_type_error);
             Property {
                 kind: PropertyKind::Accessor {
-                    get: Some(tte.clone()),
-                    set: Some(tte),
+                    get: crate::value::accessor_fn(&tte),
+                    set: crate::value::accessor_fn(&tte),
                 },
                 enumerable: false,
                 configurable: false,
@@ -9400,6 +9400,8 @@ impl Vm {
         set: Option<Value>,
         enumerable: bool,
     ) {
+        let get = get.as_ref().and_then(crate::value::accessor_fn);
+        let set = set.as_ref().and_then(crate::value::accessor_fn);
         if let Value::Object(o) = obj {
             let mut b = o.borrow_mut();
             match b.own_get_mut(&key) {

@@ -1491,8 +1491,8 @@ fn define_accessor(target: &JsObject, name: &str, get: Value, set: Option<Value>
         PropertyKey::str(name),
         Property {
             kind: PropertyKind::Accessor {
-                get: Some(get),
-                set,
+                get: crate::value::accessor_fn(&get),
+                set: set.as_ref().and_then(crate::value::accessor_fn),
             },
             enumerable: false,
             configurable: true,

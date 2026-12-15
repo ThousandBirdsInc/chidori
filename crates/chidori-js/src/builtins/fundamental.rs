@@ -160,14 +160,8 @@ fn complete_to_property(d: &PropDesc) -> Property {
     if d.is_accessor() {
         Property {
             kind: PropertyKind::Accessor {
-                get: match &d.get {
-                    Some(g) if !g.is_undefined() => Some(g.clone()),
-                    _ => None,
-                },
-                set: match &d.set {
-                    Some(s) if !s.is_undefined() => Some(s.clone()),
-                    _ => None,
-                },
+                get: d.get.as_ref().and_then(crate::value::accessor_fn),
+                set: d.set.as_ref().and_then(crate::value::accessor_fn),
             },
             enumerable: d.enumerable.unwrap_or(false),
             configurable: d.configurable.unwrap_or(false),
@@ -501,19 +495,19 @@ fn define_own_property_inner(
         // Both accessor descriptors.
         if !cur_configurable {
             let (cur_get, cur_set) = match &current.kind {
-                PropertyKind::Accessor { get, set } => (get.clone(), set.clone()),
+                PropertyKind::Accessor { get, set } => (*get, *set),
                 _ => (None, None),
             };
             if d.has_set {
                 let new_set = d.set.clone().unwrap_or(Value::Undefined);
-                let cur_set_v = cur_set.unwrap_or(Value::Undefined);
+                let cur_set_v = cur_set.map_or(Value::Undefined, Value::Object);
                 if !same_value(&new_set, &cur_set_v) {
                     return fail(vm);
                 }
             }
             if d.has_get {
                 let new_get = d.get.clone().unwrap_or(Value::Undefined);
-                let cur_get_v = cur_get.unwrap_or(Value::Undefined);
+                let cur_get_v = cur_get.map_or(Value::Undefined, Value::Object);
                 if !same_value(&new_get, &cur_get_v) {
                     return fail(vm);
                 }
@@ -697,22 +691,16 @@ fn merge_descriptor(current: &Property, d: &PropDesc) -> Property {
         // Result is an accessor; keep current accessor fields when absent, but
         // if current was a data property those default to undefined.
         let (cur_get, cur_set) = match &current.kind {
-            PropertyKind::Accessor { get, set } => (get.clone(), set.clone()),
+            PropertyKind::Accessor { get, set } => (*get, *set),
             _ => (None, None),
         };
         let get = if d.has_get {
-            match &d.get {
-                Some(g) if !g.is_undefined() => Some(g.clone()),
-                _ => None,
-            }
+            d.get.as_ref().and_then(crate::value::accessor_fn)
         } else {
             cur_get
         };
         let set = if d.has_set {
-            match &d.set {
-                Some(s) if !s.is_undefined() => Some(s.clone()),
-                _ => None,
-            }
+            d.set.as_ref().and_then(crate::value::accessor_fn)
         } else {
             cur_set
         };
@@ -982,8 +970,8 @@ fn install_object(vm: &mut Vm) {
         PropertyKey::str("__proto__"),
         Property {
             kind: PropertyKind::Accessor {
-                get: Some(Value::Object(proto_get)),
-                set: Some(Value::Object(proto_set)),
+                get: Some(proto_get),
+                set: Some(proto_set),
             },
             enumerable: false,
             configurable: true,
@@ -1591,7 +1579,7 @@ fn lookup_accessor(
                 return Ok(match &p.kind {
                     PropertyKind::Accessor { get, set } => {
                         let f = if want_get { get } else { set };
-                        f.clone().unwrap_or(Value::Undefined)
+                        f.map_or(Value::Undefined, Value::Object)
                     }
                     PropertyKind::Data { .. } => Value::Undefined,
                 });
@@ -2100,11 +2088,11 @@ pub(crate) fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
             PropertyKind::Accessor { get, set } => {
                 b.own_insert(
                     PropertyKey::str("get"),
-                    Property::data(get.clone().unwrap_or(Value::Undefined)),
+                    Property::data(get.map_or(Value::Undefined, Value::Object)),
                 );
                 b.own_insert(
                     PropertyKey::str("set"),
-                    Property::data(set.clone().unwrap_or(Value::Undefined)),
+                    Property::data(set.map_or(Value::Undefined, Value::Object)),
                 );
             }
         }
@@ -2421,7 +2409,7 @@ fn install_symbol(vm: &mut Vm) {
         PropertyKey::str("description"),
         Property {
             kind: PropertyKind::Accessor {
-                get: Some(Value::Object(description_getter)),
+                get: Some(description_getter),
                 set: None,
             },
             enumerable: false,

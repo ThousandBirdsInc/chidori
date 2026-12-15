@@ -216,10 +216,7 @@ fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
             value: Value::Object(f),
             ..
         } if !accessor => Some(*f),
-        PropertyKind::Accessor {
-            get: Some(Value::Object(f)),
-            ..
-        } if accessor => Some(*f),
+        PropertyKind::Accessor { get: Some(f), .. } if accessor => Some(*f),
         _ => None,
     }
 }
@@ -1484,7 +1481,7 @@ fn install_accessor(proto: &JsObject, name: &str, getter: JsObject) {
         PropertyKey::str(name),
         Property {
             kind: PropertyKind::Accessor {
-                get: Some(Value::Object(getter)),
+                get: Some(getter),
                 set: None,
             },
             enumerable: false,
