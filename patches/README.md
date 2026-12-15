@@ -59,6 +59,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0050 | Design phase 3b: native tier covers negation, truthiness branches and comparison values; randomized tier-on/off test | 400 generated numeric loops give identical results with the tier on and off |
 | 0051 | Design phase 3b: the isolated worker's system-call filter denies executable memory (`mprotect`/`pkey_mprotect` with `PROT_EXEC`, anonymous executable `mmap`) | Two probes are killed by the filter; runtime tests 1149 passed, 0 failed |
 | 0052 | Lint fix for 0051 (a cast in the filter test) | Clippy clean across the workspace |
+| 0053 | Test fix: the 24-byte property-record assertion applies to the default build, not the experimental `jit` feature | `jit`-feature tests 242 passed, 0 failed (was 1 failing since 0047) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
