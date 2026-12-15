@@ -1,0 +1,458 @@
+From f60d34ef8c56f27285e63202ad2fd78e198d6894 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 20:46:34 +0000
+Subject: [PATCH] engine: calls read short argument lists from their registers
+
+A call of one to three arguments, at least one of them a local, now
+translates to ROp::CallRegs, which names the register each argument is in
+(a dying temp moves, a local is copied) instead of a run of moves that
+gathered them into contiguous registers first. The lean entry binds them
+straight into the callee's parameter registers; every other path settles
+them into the contiguous registers first, in the order the moves ran. An
+argument that aliases a lower stack slot keeps the moves. Budget units
+are unchanged: the moves carried none of their own. The op stays 16
+bytes.
+
+Console benchmark, cache simulation (D1 48K/12/64, LL 2M/16/64), against
+the previous commit:
+  I refs      21,152,270,314 -> 20,928,469,854  (-1.1%)
+  D1 misses      170,040,267 ->    171,201,298  (+0.7%, layout noise)
+  LLd misses      21,259,516 ->     21,325,036  (+0.3%)
+Against the branch point: I refs -6.1%, D1 -2.8%. 1,045 of 2,259 call
+sites in the benchmark take the new form. CPU time could not be told
+apart from the previous commit on a loaded machine.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 289 +++++++++++++++++++---------------
+ crates/chidori-js/src/reg.rs  |  69 +++++++-
+ 2 files changed, 227 insertions(+), 131 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 34331f3..6ada3e8 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -5950,7 +5950,9 @@ impl Vm {
+                 }
+             } else if let Some(v) = frame.stack.pop() {
+                 match reg.code.get(pc.wrapping_sub(1)) {
+-                    Some(ROp::Await { dst, .. } | ROp::Call { dst, .. }) => {
++                    Some(
++                        ROp::Await { dst, .. } | ROp::Call { dst, .. } | ROp::CallRegs { dst, .. },
++                    ) => {
+                         Value::put(&mut frame.locals[*dst as usize & RM], v);
+                     }
+                     _ => unreachable!("a register frame is resumed only at an await or a call"),
+@@ -6147,6 +6149,133 @@ impl Vm {
+                         ))
+                     };
+                 }
++                // A call op's whole arm. `$arg!(at, i)` yields argument `i`
++                // (moved out of wherever the op keeps it); `$settle!()` runs
++                // before any path that wants the arguments in the contiguous
++                // canonical registers `at..at+argc`.
++                macro_rules! call_op {
++                    ($dst:expr, $func:expr, $this:expr, $at:expr, $argc:expr, $has_this:expr, $arg:ident, $settle:ident) => {{
++                        let func_v = rd!($func);
++                        let this_v = if $has_this {
++                            rd!($this)
++                        } else {
++                            Value::Undefined
++                        };
++                        let r = if let Some(bf) = peek_plain_bytecode(&func_v) {
++                            // Stay in this loop only when the callee would run
++                            // the same copy of it (the budget and interrupt are
++                            // fixed for a run, so this is nearly always true).
++                            let same_loop =
++                                (self.op_budget.is_some() || self.interrupt.is_some()) == COUNTING;
++                            // The lean entry (`RegProto::lean`): only what
++                            // the callee can use of its frame is set (a pooled
++                            // frame is blank otherwise) and only what it can
++                            // have touched is scrubbed when it leaves. A
++                            // closure that inherits a `with` or private-name
++                            // scope takes the ordinary entry, which seeds them.
++                            'lean: {
++                                let Some(creg) = bf.proto.get().reg.as_ref() else {
++                                    break 'lean;
++                                };
++                                if !(creg.lean != crate::reg::LEAN_NONE
++                                    && same_loop
++                                    && bf.captured_with.is_empty()
++                                    && bf.captured_priv_env.is_none()
++                                    && self.call_depth < self.max_call_depth
++                                    && !self.frame_pool.is_empty())
++                                {
++                                    break 'lean;
++                                }
++                                let direct = creg.direct_args.as_deref();
++                                // The argument loads a direct call skips are
++                                // paid for here (see `call_direct_reg`); a
++                                // budget that cannot cover them takes the
++                                // ordinary entry.
++                                if let (Some(budget), Some(_)) = (self.op_budget.as_mut(), direct) {
++                                    let units = u64::from(creg.direct_units);
++                                    if *budget < units {
++                                        break 'lean;
++                                    }
++                                    *budget -= units;
++                                }
++                                let Some(mut callee) = self.frame_pool.pop() else {
++                                    break 'lean;
++                                };
++                                self.call_depth += 1;
++                                if callee.locals.len() < REG_WINDOW {
++                                    callee.locals.resize(REG_WINDOW, Value::Undefined);
++                                }
++                                let (at, argc) = ($at as usize, $argc as usize);
++                                match direct {
++                                    Some(dsts) => {
++                                        for (i, dst) in dsts.iter().enumerate().take(argc) {
++                                            let v = $arg!(at, i);
++                                            Value::put(&mut callee.locals[*dst as usize & RM], v);
++                                        }
++                                        // A surplus argument is released.
++                                        for i in dsts.len()..argc {
++                                            drop($arg!(at, i));
++                                        }
++                                        callee.ip = dsts.len();
++                                    }
++                                    None => {
++                                        for i in 0..argc {
++                                            callee.args.push($arg!(at, i));
++                                        }
++                                        callee.ip = 0;
++                                    }
++                                }
++                                callee.trace_token = self.trace_enter(bf.proto.get());
++                                callee.lean = creg.lean;
++                                set_value_slot(&mut callee.this, this_v);
++                                callee.func = bf;
++                                frame.ip = pc;
++                                let caller = std::mem::replace(&mut frame, callee);
++                                self.gc_parked.push(caller);
++                                self.gc_running_frames += 1;
++                                depth += 1;
++                                if self.gc_due.get() && self.gc_block == 0 {
++                                    self.gc_safepoint(&frame);
++                                }
++                                continue 'frame;
++                            }
++                            $settle!();
++                            match self.call_direct_reg(
++                                &mut frame, $at, $argc, bf, func_v, this_v, same_loop,
++                            ) {
++                                DirectCall::Done(r) => {
++                                    regs = win!();
++                                    r
++                                }
++                                DirectCall::Enter(callee) => {
++                                    frame.ip = pc;
++                                    let caller = std::mem::replace(&mut frame, callee);
++                                    self.gc_parked.push(caller);
++                                    self.gc_running_frames += 1;
++                                    depth += 1;
++                                    if self.gc_due.get() && self.gc_block == 0 {
++                                        self.gc_safepoint(&frame);
++                                    }
++                                    continue 'frame;
++                                }
++                            }
++                        } else {
++                            // Arguments MOVE out of their (dead) canonical slots
++                            // into the pooled buffer — same ownership shape as the
++                            // stack path's drain.
++                            $settle!();
++                            let mut args = self.take_value_vec();
++                            for i in $at..$at + $argc {
++                                args.push(std::mem::replace(
++                                    &mut regs[i as usize & RM],
++                                    Value::Undefined,
++                                ));
++                            }
++                            self.call_valuevec(func_v, this_v, args)
++                        };
++                        wr!($dst, tryv!(r));
++                    }};
++                }
+                 match op {
+                     // Pure budget landing: its units are charged by the loop
+                     // head via the cost table; the op itself runs nothing.
+@@ -6741,129 +6870,43 @@ impl Vm {
+                         argc,
+                         has_this,
+                     } => {
+-                        let func_v = rd!(*func);
+-                        let this_v = if *has_this {
+-                            rd!(*this)
+-                        } else {
+-                            Value::Undefined
+-                        };
+-                        let r = if let Some(bf) = peek_plain_bytecode(&func_v) {
+-                            // Stay in this loop only when the callee would run
+-                            // the same copy of it (the budget and interrupt are
+-                            // fixed for a run, so this is nearly always true).
+-                            let same_loop =
+-                                (self.op_budget.is_some() || self.interrupt.is_some()) == COUNTING;
+-                            // The lean entry (`RegProto::lean`): only what
+-                            // the callee can use of its frame is set (a pooled
+-                            // frame is blank otherwise) and only what it can
+-                            // have touched is scrubbed when it leaves. A
+-                            // closure that inherits a `with` or private-name
+-                            // scope takes the ordinary entry, which seeds them.
+-                            'lean: {
+-                                let Some(creg) = bf.proto.get().reg.as_ref() else {
+-                                    break 'lean;
+-                                };
+-                                if !(creg.lean != crate::reg::LEAN_NONE
+-                                    && same_loop
+-                                    && bf.captured_with.is_empty()
+-                                    && bf.captured_priv_env.is_none()
+-                                    && self.call_depth < self.max_call_depth
+-                                    && !self.frame_pool.is_empty())
+-                                {
+-                                    break 'lean;
+-                                }
+-                                let direct = creg.direct_args.as_deref();
+-                                // The argument loads a direct call skips are
+-                                // paid for here (see `call_direct_reg`); a
+-                                // budget that cannot cover them takes the
+-                                // ordinary entry.
+-                                if let (Some(budget), Some(_)) = (self.op_budget.as_mut(), direct) {
+-                                    let units = u64::from(creg.direct_units);
+-                                    if *budget < units {
+-                                        break 'lean;
+-                                    }
+-                                    *budget -= units;
+-                                }
+-                                let Some(mut callee) = self.frame_pool.pop() else {
+-                                    break 'lean;
+-                                };
+-                                self.call_depth += 1;
+-                                if callee.locals.len() < REG_WINDOW {
+-                                    callee.locals.resize(REG_WINDOW, Value::Undefined);
+-                                }
+-                                let (at, argc) = (*at as usize, *argc as usize);
+-                                match direct {
+-                                    Some(dsts) => {
+-                                        for (i, dst) in dsts.iter().enumerate().take(argc) {
+-                                            let v = std::mem::replace(
+-                                                &mut regs[(at + i) & RM],
+-                                                Value::Undefined,
+-                                            );
+-                                            Value::put(&mut callee.locals[*dst as usize & RM], v);
+-                                        }
+-                                        // A surplus argument is released.
+-                                        for i in dsts.len()..argc {
+-                                            Value::put(&mut regs[(at + i) & RM], Value::Undefined);
+-                                        }
+-                                        callee.ip = dsts.len();
+-                                    }
+-                                    None => {
+-                                        for i in at..at + argc {
+-                                            callee.args.push(std::mem::replace(
+-                                                &mut regs[i & RM],
+-                                                Value::Undefined,
+-                                            ));
+-                                        }
+-                                        callee.ip = 0;
+-                                    }
+-                                }
+-                                callee.trace_token = self.trace_enter(bf.proto.get());
+-                                callee.lean = creg.lean;
+-                                set_value_slot(&mut callee.this, this_v);
+-                                callee.func = bf;
+-                                frame.ip = pc;
+-                                let caller = std::mem::replace(&mut frame, callee);
+-                                self.gc_parked.push(caller);
+-                                self.gc_running_frames += 1;
+-                                depth += 1;
+-                                if self.gc_due.get() && self.gc_block == 0 {
+-                                    self.gc_safepoint(&frame);
+-                                }
+-                                continue 'frame;
+-                            }
+-                            match self.call_direct_reg(
+-                                &mut frame, *at, *argc, bf, func_v, this_v, same_loop,
+-                            ) {
+-                                DirectCall::Done(r) => {
+-                                    regs = win!();
+-                                    r
+-                                }
+-                                DirectCall::Enter(callee) => {
+-                                    frame.ip = pc;
+-                                    let caller = std::mem::replace(&mut frame, callee);
+-                                    self.gc_parked.push(caller);
+-                                    self.gc_running_frames += 1;
+-                                    depth += 1;
+-                                    if self.gc_due.get() && self.gc_block == 0 {
+-                                        self.gc_safepoint(&frame);
+-                                    }
+-                                    continue 'frame;
++                        macro_rules! arg {
++                            ($at:expr, $i:expr) => {
++                                std::mem::replace(&mut regs[($at + $i) & RM], Value::Undefined)
++                            };
++                        }
++                        macro_rules! settle {
++                            () => {};
++                        }
++                        call_op!(*dst, *func, *this, *at, *argc, *has_this, arg, settle)
++                    }
++                    ROp::CallRegs {
++                        dst,
++                        func,
++                        this,
++                        at,
++                        args,
++                        argc_this,
++                    } => {
++                        let argc = u16::from(*argc_this & 0x7f);
++                        let has_this = *argc_this & 0x80 != 0;
++                        macro_rules! arg {
++                            ($at:expr, $i:expr) => {{
++                                let _ = $at;
++                                rd!(args[$i])
++                            }};
++                        }
++                        // What the argument moves this op stands for did, in
++                        // their order.
++                        macro_rules! settle {
++                            () => {
++                                for (i, a) in args.iter().enumerate().take(argc as usize) {
++                                    let v = rd!(*a);
++                                    wr!(*at as usize + i, v);
+                                 }
+-                            }
+-                        } else {
+-                            // Arguments MOVE out of their (dead) canonical slots
+-                            // into the pooled buffer — same ownership shape as the
+-                            // stack path's drain.
+-                            let mut args = self.take_value_vec();
+-                            for i in *at..*at + *argc {
+-                                args.push(std::mem::replace(
+-                                    &mut regs[i as usize & RM],
+-                                    Value::Undefined,
+-                                ));
+-                            }
+-                            self.call_valuevec(func_v, this_v, args)
+-                        };
+-                        wr!(*dst, tryv!(r));
++                            };
++                        }
++                        call_op!(*dst, *func, *this, *at, argc, has_this, arg, settle)
+                     }
+                     ROp::New {
+                         dst,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 8c9a8a1..8b62fa0 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -205,6 +205,10 @@ pub const TAKE: u16 = 0x8000;
+ /// more registers stays on the stack tier.
+ pub const REG_WINDOW: usize = 256;
+ 
++// `ROp::CallRegs` fills the op's 16 bytes exactly; a field more would grow
++// every op of every function.
++const _: () = assert!(std::mem::size_of::<ROp>() == 16);
++
+ /// Unary value ops sharing one register shape (`dst = op(src)`).
+ #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum RUnary {
+@@ -612,6 +616,20 @@ pub enum ROp {
+         argc: u16,
+         has_this: bool,
+     },
++    /// A [`ROp::Call`] of one to three arguments that reads them from the
++    /// registers in `args` (a dying temp tagged [`TAKE`] moves, a local is
++    /// copied) instead of from `at..at+argc`: the moves that would have
++    /// gathered them there are not emitted. `at` is still where they would
++    /// have gone, for the paths that want them contiguous. `argc_this` is
++    /// the argument count, with bit 7 set when `this` is supplied.
++    CallRegs {
++        dst: u16,
++        func: u16,
++        this: u16,
++        at: u16,
++        args: [u16; 3],
++        argc_this: u8,
++    },
+     New {
+         dst: u16,
+         ctor: u16,
+@@ -1642,6 +1660,7 @@ fn rop_set_dst(op: &mut ROp, new_dst: u16) -> bool {
+         | ROp::DelElem { dst, .. }
+         | ROp::HasProp { dst, .. }
+         | ROp::Call { dst, .. }
++        | ROp::CallRegs { dst, .. }
+         | ROp::New { dst, .. }
+         | ROp::CallSpread { dst, .. }
+         | ROp::NewSpread { dst, .. }
+@@ -2503,8 +2522,31 @@ impl Emitter<'_> {
+                 let mut has_this = matches!(op, Call(_));
+                 let argc = *argc as usize;
+                 let base = self.entries.len() - argc;
++                // A short argument list with a local in it is read where
++                // it lies (`ROp::CallRegs`) instead of being gathered by
++                // moves. An alias of a lower slot keeps the moves: its
++                // read has to precede that slot's own (moving) one.
++                let args = &self.entries[base..];
++                let listed = (1..=3).contains(&argc)
++                    && args.iter().any(|e| matches!(e, Entry::Local(_)))
++                    && !args.iter().any(|e| matches!(e, Entry::Reg(_)));
++                let mut arg_regs = [0u16; 3];
+                 for pos in base..self.entries.len() {
+-                    self.canonicalize(pos);
++                    let c = self.canon(pos);
++                    match self.entries[pos] {
++                        // The paths that want the arguments contiguous
++                        // still write its canonical register.
++                        Entry::Local(l) if listed => {
++                            arg_regs[pos - base] = l;
++                            self.touch(c);
++                        }
++                        _ => {
++                            self.canonicalize(pos);
++                            if listed {
++                                arg_regs[pos - base] = c | TAKE;
++                            }
++                        }
++                    }
+                 }
+                 let at = self.canon(base);
+                 self.entries.truncate(base);
+@@ -2522,13 +2564,24 @@ impl Emitter<'_> {
+                 };
+                 let func = self.pop_reg_take();
+                 let dst = self.dst();
+-                self.push_def(ROp::Call {
+-                    dst,
+-                    func,
+-                    this,
+-                    at,
+-                    argc: argc as u16,
+-                    has_this,
++                self.push_def(if listed {
++                    ROp::CallRegs {
++                        dst,
++                        func,
++                        this,
++                        at,
++                        args: arg_regs,
++                        argc_this: argc as u8 | if has_this { 0x80 } else { 0 },
++                    }
++                } else {
++                    ROp::Call {
++                        dst,
++                        func,
++                        this,
++                        at,
++                        argc: argc as u16,
++                        has_this,
++                    }
+                 });
+                 self.push_temp();
+             }
+-- 
+2.43.0
+

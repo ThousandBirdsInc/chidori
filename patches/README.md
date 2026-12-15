@@ -66,6 +66,14 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0057 | Design phase 3b: the arm64 checker core is allocation-free and has a Kani proof harness | Every accepted program of up to 4 instructions proven safe on a separate processor model (504 s of solving); bound too small to include loops |
 | 0058 | Native-tier checker rejects stray budget decrements (both architectures) and negative x86-64 displacements; control-flow rules shared and linear-time | Two checker holes closed, each with a test that fails on the previous checker; a new engine test pins that real loop shapes still load |
 | 0059 | Design phase 3b: per-step Kani proofs of both checkers that cover loops | Safety and bounded return for any window size and budget; bounded in code length (16 bytes x86-64, 16 words arm64, 12 control-flow units) |
+| 0060 | A shaped object's slot is 16 bytes; attributes live in the shape | LL data misses 21.27M → 19.23M; peak memory 123 → 112 MB |
+| 0061 | An inline-cache entry is 24 bytes; the rest is allocated on first fill | D1 misses 174.2M → 162.6M |
+| 0062 | A prototype-chain cache entry keeps its first two levels inline | D1 162.6M → 159.7M (edge of noise; 0064 builds on it) |
+| 0063 | An object with one property keeps it in the heap slot's spare bytes | LL data misses 19.05M → 18.15M; instructions +0.2% |
+| 0064 | A polymorphic read cache moves the entry that answered toward the front | D1 158.1M → 152.9M |
+| 0065 | Cache property-adding writes through a computed string key | Instructions 22.28G → 21.69G (−2.7%); D1 +2% |
+| 0066 | Lean entry and exit for register-tier calls | Instructions −5.1%, D1 −3.5% against the same base |
+| 0067 | Calls read short argument lists from their registers (`CallRegs`) | Instructions −6.1% in total with 0066 |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

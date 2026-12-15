@@ -1,0 +1,1822 @@
+From de45264e46964980e5918106050c158b9b87fefd Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:11:56 +0000
+Subject: [PATCH] engine: a shaped object's slot is 16 bytes; attributes live
+ in the shape
+
+A shaped object stored a 24-byte record per property: the value plus
+three attribute flags. The flags now belong to the shape (a transition
+is keyed by key and attributes; changing an attribute moves the object
+to a sibling shape), so a slot is the 16-byte value-or-accessor alone.
+Dictionary-mode objects keep the full record. A cached write no longer
+tests the writable flag: the shape match already says it.
+
+Console benchmark under the cache simulator (48 KiB D1, 2 MiB LL),
+before -> after:
+  instructions  22,280,295,285 -> 22,238,086,152  (-0.2%)
+  D1 misses        175,364,240 ->    174,207,307  (-0.7%, noise level)
+  LL data misses    21,268,854 ->     19,233,944  (-9.6%)
+  peak memory           123 MB ->         112 MB
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs |   8 +-
+ crates/chidori-js/src/builtins/intl.rs        |  10 +-
+ crates/chidori-js/src/builtins/numbers.rs     |  13 +-
+ crates/chidori-js/src/builtins/reflect.rs     |   2 +-
+ .../chidori-js/src/builtins/regexp_builtin.rs |   6 +-
+ crates/chidori-js/src/builtins/typedarray.rs  |   2 +-
+ crates/chidori-js/src/exec.rs                 | 142 ++++----
+ crates/chidori-js/src/gc.rs                   |  13 +-
+ crates/chidori-js/src/generator.rs            |   2 +-
+ crates/chidori-js/src/ic.rs                   |  15 +-
+ crates/chidori-js/src/image.rs                |  11 +-
+ crates/chidori-js/src/iter.rs                 |   2 +-
+ crates/chidori-js/src/realm.rs                |  18 +-
+ crates/chidori-js/src/regexp.rs               |  25 +-
+ crates/chidori-js/src/shape.rs                | 213 ++++++++++--
+ crates/chidori-js/src/value.rs                | 304 ++++++++++++++----
+ crates/chidori-js/src/vm.rs                   |  16 +-
+ crates/chidori-js/tests/shapes.rs             |  56 +++-
+ docs/js-object-shapes-design.md               |   7 +
+ 19 files changed, 624 insertions(+), 241 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 739d923..d8e613f 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -293,7 +293,7 @@ pub(crate) fn define_own_property(
+             if let Some(v) = sync_value {
+                 let k = PropertyKey::from_index(idx);
+                 if let Some(p) = b.own_get_mut(&k) {
+-                    if let PropertyKind::Data { value, .. } = &mut p.kind {
++                    if let PropertyKind::Data { value, .. } = p.kind {
+                         *value = v;
+                     }
+                 }
+@@ -378,7 +378,7 @@ fn define_own_property_inner(
+     let (current, extensible, is_array) = {
+         let b = obj.borrow();
+         let cur = match b.own_get(key) {
+-            Some(p) => Some(p.clone()),
++            Some(p) => Some(p.to_property()),
+             None => array_exotic_current(&b, key).or_else(|| string_exotic_current(&b, key)),
+         };
+         (cur, b.extensible, matches!(b.internal, Internal::Array(_)))
+@@ -403,7 +403,7 @@ fn define_own_property_inner(
+                 idx >= len
+                     && matches!(
+                         b.own_get(&PropertyKey::str("length")),
+-                        Some(Property {
++                        Some(PropRef {
+                             kind: PropertyKind::Data { .. },
+                             writable: false,
+                             ..
+@@ -1897,7 +1897,7 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
+ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option<Property> {
+     let b = o.borrow();
+     if let Some(p) = b.own_get(key) {
+-        let mut p = p.clone();
++        let mut p = p.to_property();
+         // Mapped arguments: the descriptor's value reads the parameter cell.
+         if let Internal::Arguments(map) = &b.internal {
+             if let Some(idx) = key.array_index() {
+diff --git a/crates/chidori-js/src/builtins/intl.rs b/crates/chidori-js/src/builtins/intl.rs
+index 682fa9a..f866224 100644
+--- a/crates/chidori-js/src/builtins/intl.rs
++++ b/crates/chidori-js/src/builtins/intl.rs
+@@ -137,7 +137,7 @@ fn locale_internal(vm: &Vm, v: &Value) -> Option<String> {
+         .borrow()
+         .own_get(&PropertyKey::Sym(vm.realm.symbol_intl_locale.clone()))
+     {
+-        Some(Property {
++        Some(PropRef {
+             kind:
+                 PropertyKind::Data {
+                     value: Value::String(s),
+@@ -587,7 +587,7 @@ fn set_digit_options(
+ /// Read a string field of the internal PluralRules record.
+ fn rec_str(rec: &JsObject, key: &str) -> String {
+     match rec.borrow().own_get(&PropertyKey::str(key)) {
+-        Some(Property {
++        Some(PropRef {
+             kind:
+                 PropertyKind::Data {
+                     value: Value::String(s),
+@@ -602,7 +602,7 @@ fn rec_str(rec: &JsObject, key: &str) -> String {
+ /// Read a numeric field of the internal PluralRules record (`None` if absent).
+ fn rec_num(rec: &JsObject, key: &str) -> Option<u32> {
+     match rec.borrow().own_get(&PropertyKey::str(key)) {
+-        Some(Property {
++        Some(PropRef {
+             kind:
+                 PropertyKind::Data {
+                     value: Value::Number(n),
+@@ -621,7 +621,7 @@ fn plural_record(vm: &Vm, this: &Value) -> Option<JsObject> {
+         .borrow()
+         .own_get(&PropertyKey::Sym(vm.realm.symbol_intl_plural_rules.clone()))
+     {
+-        Some(Property {
++        Some(PropRef {
+             kind:
+                 PropertyKind::Data {
+                     value: Value::Object(rec),
+@@ -977,7 +977,7 @@ fn nf_record(vm: &Vm, this: &Value) -> Option<JsObject> {
+     match o.borrow().own_get(&PropertyKey::Sym(
+         vm.realm.symbol_intl_number_format.clone(),
+     )) {
+-        Some(Property {
++        Some(PropRef {
+             kind:
+                 PropertyKind::Data {
+                     value: Value::Object(rec),
+diff --git a/crates/chidori-js/src/builtins/numbers.rs b/crates/chidori-js/src/builtins/numbers.rs
+index bfe891a..ecea862 100644
+--- a/crates/chidori-js/src/builtins/numbers.rs
++++ b/crates/chidori-js/src/builtins/numbers.rs
+@@ -1541,7 +1541,7 @@ impl<'a> JsonParser<'a> {
+     /// replace/demote edges as `ObjectData::own_insert`.
+     fn parse_object_members(&mut self, vm: &mut Vm) -> Result<Value, Value> {
+         let mut shape = vm.realm.shape_root.clone();
+-        let mut slots: Vec<Property> = Vec::with_capacity(8);
++        let mut slots: Vec<PropertyKind> = Vec::with_capacity(8);
+         let mut dict: Option<crate::fxhash::FxIndexMap<PropertyKey, Property>> = None;
+         let mut on_path = true;
+         let mut has_idx_keys = false;
+@@ -1558,9 +1558,9 @@ impl<'a> JsonParser<'a> {
+             self.pos += 1;
+             has_idx_keys |= key.array_index().is_some();
+             let v = self.parse_value(vm)?;
+-            let prop = Property::data(v);
++            let prop = PropertyKind::Data { value: v };
+             if let Some(map) = &mut dict {
+-                map.insert(key, prop);
++                map.insert(key, Property::from_parts(prop, crate::shape::ATTR_DEFAULT));
+             } else {
+                 let cursor_hit = on_path
+                     .then(|| self.shape_paths[self.depth - 1].get(slots.len()))
+@@ -1586,9 +1586,12 @@ impl<'a> JsonParser<'a> {
+                         Default::default(),
+                     );
+                     for (k, p) in shape.keys_in_order().into_iter().zip(slots.drain(..)) {
+-                        map.insert(k.clone(), p);
++                        map.insert(
++                            k.clone(),
++                            Property::from_parts(p, crate::shape::ATTR_DEFAULT),
++                        );
+                     }
+-                    map.insert(key, prop);
++                    map.insert(key, Property::from_parts(prop, crate::shape::ATTR_DEFAULT));
+                     dict = Some(map);
+                 }
+             }
+diff --git a/crates/chidori-js/src/builtins/reflect.rs b/crates/chidori-js/src/builtins/reflect.rs
+index d3efa57..6681812 100644
+--- a/crates/chidori-js/src/builtins/reflect.rs
++++ b/crates/chidori-js/src/builtins/reflect.rs
+@@ -285,7 +285,7 @@ fn reflect_get(
+                     }
+                 }
+             }
+-            b.own_get(key).cloned()
++            b.own_get(key).map(|p| p.to_property())
+         };
+         match found {
+             Some(prop) => match prop.kind {
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index 5c7f950..a0a28cf 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -209,9 +209,9 @@ fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
+ /// `@@replace` (first and last in pin order) are data properties, the rest
+ /// are accessors and it is their getter. A member that changed kind does not
+ /// count, even if it holds the same function.
+-fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
++fn prop_target(prop: PropRef<'_>, pin_index: usize) -> Option<JsObject> {
+     let accessor = pin_index != 0 && pin_index != PRISTINE_KEYS.len();
+-    match &prop.kind {
++    match prop.kind {
+         PropertyKind::Data {
+             value: Value::Object(f),
+             ..
+@@ -237,7 +237,7 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
+             return None;
+         }
+         match b.own_get(&PropertyKey::str("lastIndex"))? {
+-            Property {
++            PropRef {
+                 kind:
+                     PropertyKind::Data {
+                         value: Value::Number(n),
+diff --git a/crates/chidori-js/src/builtins/typedarray.rs b/crates/chidori-js/src/builtins/typedarray.rs
+index ba98f26..e899b73 100644
+--- a/crates/chidori-js/src/builtins/typedarray.rs
++++ b/crates/chidori-js/src/builtins/typedarray.rs
+@@ -87,7 +87,7 @@ use crate::typed_array::ARRAY_BUFFER_MAX_SLOT as AB_MAX;
+ /// The resizable max for a buffer, or `None` when it is fixed-length.
+ fn ab_max_byte_length(o: &JsObject) -> Option<usize> {
+     match o.borrow().own_get(&PropertyKey::str(AB_MAX)) {
+-        Some(Property {
++        Some(PropRef {
+             kind:
+                 PropertyKind::Data {
+                     value: Value::Number(n),
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 1c8cb07..4ee0672 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -558,7 +558,7 @@ impl Vm {
+             let g = self.realm.global.borrow();
+             let math_ok = matches!(
+                 g.own_get(&crate::value::StrKeyRef("Math")),
+-                Some(Property {
++                Some(PropRef {
+                     kind: PropertyKind::Data { value: Value::Object(o), .. },
+                     ..
+                 }) if o.ptr_eq(canon)
+@@ -571,7 +571,7 @@ impl Vm {
+         used.iter().all(|k| {
+             matches!(
+                 mb.own_get(&crate::value::StrKeyRef(k.name())),
+-                Some(Property {
++                Some(PropRef {
+                     kind: PropertyKind::Data { value: Value::Object(o), .. },
+                     ..
+                 }) if o.ptr_eq(&self.realm.math_kernel[*k as usize])
+@@ -592,7 +592,7 @@ impl Vm {
+         };
+         matches!(
+             self.realm.array_proto.borrow().own_get(&crate::value::StrKeyRef(name)),
+-            Some(Property {
++            Some(PropRef {
+                 kind: PropertyKind::Data { value: Value::Object(o), .. },
+                 ..
+             }) if o.ptr_eq(canon)
+@@ -614,7 +614,7 @@ impl Vm {
+                 .string_proto
+                 .borrow()
+                 .own_get(&crate::value::StrKeyRef("charCodeAt")),
+-            Some(Property {
++            Some(PropRef {
+                 kind: PropertyKind::Data { value: Value::Object(o), .. },
+                 ..
+             }) if o.ptr_eq(canon)
+@@ -901,14 +901,14 @@ impl Vm {
+                     if let Some((
+                         idx,
+                         _,
+-                        Property {
++                        PropRef {
+                             kind: PropertyKind::Data { value },
+                             writable,
+                             ..
+                         },
+                     )) = b.own_get_full(&PropertyKey::str(&p.key))
+                     {
+-                        if matches!(value, Value::Number(_)) && (!p.store || *writable) {
++                        if matches!(value, Value::Number(_)) && (!p.store || writable) {
+                             let id = (o.ptr_id(), idx as u32);
+                             if !prop_ids.contains(&id) {
+                                 prop_ids.push(id);
+@@ -998,7 +998,7 @@ impl Vm {
+                     match b.own_get_index(prop_slots[i] as usize) {
+                         Some((
+                             _,
+-                            Property {
++                            PropRef {
+                                 kind:
+                                     PropertyKind::Data {
+                                         value: Value::Number(n),
+@@ -1067,7 +1067,7 @@ impl Vm {
+                         crate::bytecode::KCalleeSrc::Global(name) => {
+                             let g = self.realm.global.borrow();
+                             match g.own_get(&PropertyKey::str(name)) {
+-                                Some(Property {
++                                Some(PropRef {
+                                     kind:
+                                         PropertyKind::Data {
+                                             value: Value::Object(o),
+@@ -2394,7 +2394,7 @@ impl Vm {
+                     g.own_get_index(c.slot as usize),
+                     Some((
+                         k,
+-                        Property {
++                        PropRef {
+                             kind: PropertyKind::Data { value: Value::Object(o), .. },
+                             ..
+                         },
+@@ -2514,7 +2514,7 @@ impl Vm {
+                                 Some((
+                                     slot,
+                                     key,
+-                                    Property {
++                                    PropRef {
+                                         kind:
+                                             PropertyKind::Data {
+                                                 value: Value::Object(o),
+@@ -2558,7 +2558,7 @@ impl Vm {
+                             Some((
+                                 slot,
+                                 key,
+-                                Property {
++                                PropRef {
+                                     kind:
+                                         PropertyKind::Data {
+                                             value: Value::Object(o),
+@@ -4590,17 +4590,17 @@ impl Vm {
+                     if is_ord {
+                         // Shape-verified hit (docs §3.3): one `Rc::ptr_eq`
+                         // replaces the key compare + probe — shape identity
+-                        // pins the key at every slot; only the property KIND
+-                        // can differ (attributes live per-object), checked
+-                        // as before. Dictionary-mode receivers keep the
++                        // pins the key (and its attributes) at every slot;
++                        // only the property KIND can differ, checked as
++                        // before. Dictionary-mode receivers keep the
+                         // key-verified slot hint unchanged.
+                         let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
+                         if shape_ok {
+-                            if let Some(prop) = b.own_prop_at(ic.own_slot.get() as usize) {
+-                                if let PropertyKind::Data { value, .. } = &prop.kind {
+-                                    let v = value.clone();
+-                                    return Ok(v);
+-                                }
++                            if let Some(PropertyKind::Data { value, .. }) =
++                                b.own_kind_at(ic.own_slot.get() as usize)
++                            {
++                                let v = value.clone();
++                                return Ok(v);
+                             }
+                         } else if b.own_shape().is_none() {
+                             if let Some((PropertyKey::Str(k), prop)) =
+@@ -4628,12 +4628,11 @@ impl Vm {
+                                 // compare when the holder is shaped.
+                                 let shape_ok = hb.own_shape().is_some_and(|s| ic.proto_is(s));
+                                 if shape_ok {
+-                                    if let Some(prop) = hb.own_prop_at(ic.proto_slot.get() as usize)
++                                    if let Some(PropertyKind::Data { value, .. }) =
++                                        hb.own_kind_at(ic.proto_slot.get() as usize)
+                                     {
+-                                        if let PropertyKind::Data { value, .. } = &prop.kind {
+-                                            let v = value.clone();
+-                                            return Ok(v);
+-                                        }
++                                        let v = value.clone();
++                                        return Ok(v);
+                                     }
+                                 } else if hb.own_shape().is_none() {
+                                     if let Some((PropertyKey::Str(k), prop)) =
+@@ -4757,17 +4756,18 @@ impl Vm {
+             if let Some(ic) = ic {
+                 let mut b = o.borrow_mut();
+                 if matches!(b.internal, Internal::Ordinary) {
+-                    // Shape-verified write (docs §3.3): pointer compare, then
+-                    // the same writable-data-kind check as before.
++                    // Shape-verified write (docs §3.3): a pointer compare.
++                    // The site only ever records a WRITABLE data property,
++                    // and a shape fixes its keys' attributes, so the shape
++                    // match stands for the writable check; the slot is
++                    // still checked to hold a value and not an accessor.
+                     let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
+                     if shape_ok {
+-                        if let Some(prop) = b.own_prop_at_mut(ic.own_slot.get() as usize) {
+-                            if let (true, PropertyKind::Data { value: slot }) =
+-                                (prop.writable, &mut prop.kind)
+-                            {
+-                                Value::put(slot, value.clone());
+-                                return Ok(value);
+-                            }
++                        if let Some(PropertyKind::Data { value: slot }) =
++                            b.own_shaped_kind_at_mut(ic.own_slot.get() as usize)
++                        {
++                            Value::put(slot, value.clone());
++                            return Ok(value);
+                         }
+                     } else if b.own_shape().is_none() {
+                         if let Some((PropertyKey::Str(k), prop)) =
+@@ -4775,7 +4775,7 @@ impl Vm {
+                         {
+                             if k == name {
+                                 if let (true, PropertyKind::Data { value: slot }) =
+-                                    (prop.writable, &mut prop.kind)
++                                    (prop.writable, prop.kind)
+                                 {
+                                     Value::put(slot, value.clone());
+                                     return Ok(value);
+@@ -4798,7 +4798,7 @@ impl Vm {
+                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
+                         absent = false;
+                         if let (true, PropertyKind::Data { value: slot }) =
+-                            (prop.writable, &mut prop.kind)
++                            (prop.writable, prop.kind)
+                         {
+                             Value::put(slot, value.clone());
+                             match new_shape {
+@@ -4875,7 +4875,7 @@ impl Vm {
+                     let b = o.borrow();
+                     if b.own_shape().is_some_and(|sh| Rc::ptr_eq(sh, &h.shape)) {
+                         if let Some(PropertyKind::Data { value, .. }) =
+-                            b.own_prop_at(h.slot as usize).map(|p| &p.kind)
++                            b.own_kind_at(h.slot as usize)
+                         {
+                             let v = value.clone();
+                             drop(b);
+@@ -4993,9 +4993,7 @@ impl Vm {
+             let mut b = o.borrow_mut();
+             if matches!(b.internal, Internal::Ordinary) {
+                 if let Some((_, _, prop)) = b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
+-                    if let (true, PropertyKind::Data { value: slot }) =
+-                        (prop.writable, &mut prop.kind)
+-                    {
++                    if let (true, PropertyKind::Data { value: slot }) = (prop.writable, prop.kind) {
+                         *slot = value.clone();
+                         return Ok(value);
+                     }
+@@ -5026,10 +5024,8 @@ impl Vm {
+             if ic.proto_slot.get() == lexicals {
+                 let b = g.borrow();
+                 if b.own_shape().is_some_and(|s| ic.own_is(s)) {
+-                    if let Some(Property {
+-                        kind: PropertyKind::Data { value, .. },
+-                        ..
+-                    }) = b.own_prop_at(ic.own_slot.get() as usize)
++                    if let Some(PropertyKind::Data { value, .. }) =
++                        b.own_kind_at(ic.own_slot.get() as usize)
+                     {
+                         return Ok(value.clone());
+                     }
+@@ -5078,7 +5074,7 @@ impl Vm {
+                 Some((
+                     idx,
+                     _,
+-                    Property {
++                    PropRef {
+                         kind: PropertyKind::Data { value, .. },
+                         ..
+                     },
+@@ -5226,7 +5222,7 @@ impl Vm {
+             // script-created `var`) may not be shadowed by a lexical.
+             let restricted = matches!(
+                 g.borrow().own_get(&PropertyKey::str(name)),
+-                Some(Property {
++                Some(PropRef {
+                     configurable: false,
+                     ..
+                 })
+@@ -5343,7 +5339,7 @@ impl Vm {
+                 },
+             );
+         } else if let Some(p) = b.own_get_mut(&key) {
+-            if let PropertyKind::Data { value: slot, .. } = &mut p.kind {
++            if let PropertyKind::Data { value: slot, .. } = p.kind {
+                 *slot = value;
+             }
+         }
+@@ -6508,10 +6504,8 @@ impl Vm {
+                                 if matches!(b.internal, Internal::Ordinary)
+                                     && b.own_shape().is_some_and(|s| site.own_is(s))
+                                 {
+-                                    if let Some(Property {
+-                                        kind: PropertyKind::Data { value, .. },
+-                                        ..
+-                                    }) = b.own_prop_at(site.own_slot.get() as usize)
++                                    if let Some(PropertyKind::Data { value, .. }) =
++                                        b.own_kind_at(site.own_slot.get() as usize)
+                                     {
+                                         let d = *dst as usize & RM;
+                                         // A consumed temp is left `undefined`,
+@@ -9393,7 +9387,7 @@ impl Vm {
+         if let Value::Object(o) = obj {
+             let mut b = o.borrow_mut();
+             match b.own_get_mut(&key) {
+-                Some(Property {
++                Some(PropMut {
+                     kind: PropertyKind::Accessor(acc),
+                     ..
+                 }) => {
+@@ -9460,12 +9454,7 @@ impl Vm {
+             .realm
+             .fn_shapes
+             .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
+-        let hidden = |value: Value, writable: bool, configurable: bool| Property {
+-            kind: PropertyKind::Data { value },
+-            writable,
+-            enumerable: false,
+-            configurable,
+-        };
++        let hidden = |value: Value| PropertyKind::Data { value };
+         let ctor_like = matches!(
+             kind,
+             FuncKind::Normal | FuncKind::ClassCtor | FuncKind::DerivedCtor
+@@ -9479,12 +9468,16 @@ impl Vm {
+         );
+         let has_prototype = ctor_like || generator_like;
+         let mut slots = Vec::with_capacity(2 + usize::from(has_prototype));
+-        slots.push(hidden(Value::Number(length as f64), false, true));
+-        slots.push(hidden(Value::str(&name), false, true));
+-        let shape = if has_prototype {
+-            &shapes.with_prototype
+-        } else {
++        slots.push(hidden(Value::Number(length as f64)));
++        slots.push(hidden(Value::str(&name)));
++        // A CLASS constructor's `prototype` is read-only (spec
++        // ClassDefinitionEvaluation); other functions' are writable.
++        let shape = if !has_prototype {
+             &shapes.plain
++        } else if kind.is_class_ctor() {
++            &shapes.with_prototype_ro
++        } else {
++            &shapes.with_prototype
+         };
+         // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`
+         // holding `constructor`. A generator/async-generator function's is
+@@ -9495,7 +9488,7 @@ impl Vm {
+             Some(self.alloc(ObjectData::new_shaped_with(
+                 Some(self.realm.object_proto),
+                 shapes.prototype_object.clone(),
+-                vec![Property::builtin(Value::Undefined)],
++                vec![hidden(Value::Undefined)],
+                 false,
+             )))
+         } else if generator_like {
+@@ -9509,16 +9502,14 @@ impl Vm {
+             None
+         };
+         if let Some(p) = &proto_obj {
+-            // A CLASS constructor's `prototype` is read-only (spec
+-            // ClassDefinitionEvaluation); other functions' are writable.
+-            slots.push(hidden(Value::Object(*p), !kind.is_class_ctor(), false));
++            slots.push(hidden(Value::Object(*p)));
+         }
+         let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
+         data.internal = Internal::Function(FunctionInner::Bytecode(bf));
+         let obj = self.alloc(data);
+         if ctor_like {
+             if let Some(p) = &proto_obj {
+-                if let Some(Property {
++                if let Some(PropMut {
+                     kind: PropertyKind::Data { value, .. },
+                     ..
+                 }) = p.borrow_mut().own_prop_at_mut(0)
+@@ -10262,7 +10253,7 @@ fn writeback_kernel_props(
+         match b.own_get_index_mut(prop_slots[i] as usize) {
+             Some((
+                 _,
+-                Property {
++                PropMut {
+                     kind: PropertyKind::Data { value, .. },
+                     ..
+                 },
+@@ -11037,7 +11028,7 @@ fn ic_own_hit(obj: &Value, ic: &crate::bytecode::IcEntry) -> Option<Value> {
+     if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
+         return None;
+     }
+-    match &b.own_prop_at(ic.own_slot.get() as usize)?.kind {
++    match b.own_kind_at(ic.own_slot.get() as usize)? {
+         PropertyKind::Data { value, .. } => Some(value.clone()),
+         _ => None,
+     }
+@@ -11045,8 +11036,9 @@ fn ic_own_hit(obj: &Value, ic: &crate::bytecode::IcEntry) -> Option<Value> {
+ 
+ /// The write counterpart of [`ic_own_hit`]: an ordinary object of the cached
+ /// shape with a writable data property at the cached slot takes the value in
+-/// place. Exactly the first hit [`Vm::ic_set_prop`] would take; `false`
+-/// sends the write there.
++/// place. Exactly the first hit [`Vm::ic_set_prop`] would take (see there
++/// for why the shape match covers the writable check); `false` sends the
++/// write there.
+ #[inline(always)]
+ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bool {
+     let Value::Object(o) = obj else { return false };
+@@ -11054,12 +11046,8 @@ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bo
+     if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
+         return false;
+     }
+-    match b.own_prop_at_mut(ic.own_slot.get() as usize) {
+-        Some(Property {
+-            kind: PropertyKind::Data { value: slot },
+-            writable: true,
+-            ..
+-        }) => {
++    match b.own_shaped_kind_at_mut(ic.own_slot.get() as usize) {
++        Some(PropertyKind::Data { value: slot }) => {
+             Value::put(slot, value.clone());
+             true
+         }
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index f17bb8f..151879c 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1070,9 +1070,7 @@ impl Trace for ObjectData {
+         if let Some(p) = &self.proto {
+             t.obj(*p);
+         }
+-        for (_k, prop) in self.own_iter() {
+-            prop.trace(t);
+-        }
++        self.own_trace(t);
+         if let Some(privs) = &self.privates {
+             for el in privs.values() {
+                 match el {
+@@ -1091,7 +1089,14 @@ impl Trace for ObjectData {
+ impl Trace for Property {
+     #[inline]
+     fn trace(&self, t: &mut Tracer) {
+-        match &self.kind {
++        self.kind.trace(t);
++    }
++}
++
++impl Trace for PropertyKind {
++    #[inline]
++    fn trace(&self, t: &mut Tracer) {
++        match self {
+             PropertyKind::Data { value, .. } => t.value(value),
+             PropertyKind::Accessor(acc) => {
+                 acc.get.trace(t);
+diff --git a/crates/chidori-js/src/generator.rs b/crates/chidori-js/src/generator.rs
+index 0e59b04..8e7f22a 100644
+--- a/crates/chidori-js/src/generator.rs
++++ b/crates/chidori-js/src/generator.rs
+@@ -65,7 +65,7 @@ impl Vm {
+         let proto = {
+             let own = func_obj.borrow();
+             match own.own_get(&PropertyKey::str("prototype")) {
+-                Some(Property {
++                Some(PropRef {
+                     kind:
+                         PropertyKind::Data {
+                             value: Value::Object(p),
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index edfa671..8ab518a 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -110,7 +110,7 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+             ChainHit::Miss
+         };
+     }
+-    match b.own_prop_at(slot as usize).map(|p| &p.kind) {
++    match b.own_kind_at(slot as usize) {
+         Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
+         Some(PropertyKind::Accessor(acc)) => match acc.get {
+             Some(g) => ChainHit::Getter(Value::Object(g)),
+@@ -228,12 +228,13 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
+     };
+     match &e.kind {
+         SetIcKind::Own(slot) => {
+-            if let Some(prop) = b.own_prop_at_mut(*slot as usize) {
+-                if let (true, PropertyKind::Data { value: cell }) = (prop.writable, &mut prop.kind)
+-                {
+-                    *cell = value.clone();
+-                    return true;
+-                }
++            // The entry was recorded for a writable data property, and
++            // `from` (the object's shape) fixes the attributes.
++            if let Some(PropertyKind::Data { value: cell }) =
++                b.own_shaped_kind_at_mut(*slot as usize)
++            {
++                *cell = value.clone();
++                return true;
+             }
+             false
+         }
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 077a278..ef59a68 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -67,7 +67,8 @@ use crate::bytecode::{Const, FuncProto};
+ use crate::value::{
+     BoundFunction, BytecodeFunction, DataViewData, FunctionInner, Internal, IterKind, IterState,
+     JsObject, JsString, JsSymbol, MapKey, NamespaceData, PrivateElement, PrivateEnv, PrivateName,
+-    Property, PropertyKey, PropertyKind, ProxyData, SymbolData, TAKind, TypedArrayData, Value,
++    PropRef, Property, PropertyKey, PropertyKind, ProxyData, SymbolData, TAKind, TypedArrayData,
++    Value,
+ };
+ use crate::vm::{
+     AsyncGenRequest, Completion, Frame, GeneratorData, GeneratorState, Microtask, PromiseData,
+@@ -426,8 +427,8 @@ fn intern_symbol(b: &mut Baseline, s: &JsSymbol) -> bool {
+ /// setter. The order is load-bearing — it decides the order the walk discovers
+ /// objects in, hence their baseline ids, hence the digest — so it must not
+ /// change even though nothing here reads it back.
+-fn for_each_prop_value(p: &Property, mut f: impl FnMut(&Value)) {
+-    match &p.kind {
++fn for_each_prop_value(p: PropRef<'_>, mut f: impl FnMut(&Value)) {
++    match p.kind {
+         PropertyKind::Data { value, .. } => f(value),
+         PropertyKind::Accessor(acc) => {
+             if let Some(g) = acc.get {
+@@ -1280,8 +1281,8 @@ impl<'a> Encoder<'a> {
+         }
+     }
+ 
+-    fn prop(&mut self, p: &Property) -> R<PropImg> {
+-        Ok(match &p.kind {
++    fn prop(&mut self, p: PropRef<'_>) -> R<PropImg> {
++        Ok(match p.kind {
+             PropertyKind::Data { value } => PropImg::Data {
+                 value: self.value(value)?,
+                 writable: p.writable,
+diff --git a/crates/chidori-js/src/iter.rs b/crates/chidori-js/src/iter.rs
+index 01d9842..2c84499 100644
+--- a/crates/chidori-js/src/iter.rs
++++ b/crates/chidori-js/src/iter.rs
+@@ -363,7 +363,7 @@ impl Vm {
+                                             None
+                                         } else {
+                                             tb.own_get(&PropertyKey::from_index(idx as u32))
+-                                                .cloned()
++                                                .map(|p| p.to_property())
+                                         };
+                                         if idx < len
+                                             && matches!(
+diff --git a/crates/chidori-js/src/realm.rs b/crates/chidori-js/src/realm.rs
+index b19fb5a..df0607c 100644
+--- a/crates/chidori-js/src/realm.rs
++++ b/crates/chidori-js/src/realm.rs
+@@ -234,20 +234,30 @@ pub struct FnShapes {
+     pub plain: Rc<crate::shape::Shape>,
+     /// `length`, `name`, `prototype` — constructors and generators.
+     pub with_prototype: Rc<crate::shape::Shape>,
++    /// As `with_prototype` with a read-only `prototype` — class
++    /// constructors.
++    pub with_prototype_ro: Rc<crate::shape::Shape>,
+     /// `constructor` — a constructor's fresh `prototype` object.
+     pub prototype_object: Rc<crate::shape::Shape>,
+ }
+ 
+ impl FnShapes {
+     pub fn new(root: &Rc<crate::shape::Shape>) -> FnShapes {
++        use crate::shape::{ATTR_CONFIGURABLE, ATTR_WRITABLE};
+         use crate::value::PropertyKey;
++        // `length` and `name`: read-only, hidden, configurable.
+         let plain = root
+-            .transition(PropertyKey::str("length"))
+-            .transition(PropertyKey::str("name"));
++            .transition_with(PropertyKey::str("length"), ATTR_CONFIGURABLE)
++            .transition_with(PropertyKey::str("name"), ATTR_CONFIGURABLE);
+         FnShapes {
+-            with_prototype: plain.transition(PropertyKey::str("prototype")),
++            with_prototype: plain.transition_with(PropertyKey::str("prototype"), ATTR_WRITABLE),
++            with_prototype_ro: plain.transition_with(PropertyKey::str("prototype"), 0),
+             plain,
+-            prototype_object: root.transition(PropertyKey::str("constructor")),
++            // `constructor`: writable, hidden, configurable.
++            prototype_object: root.transition_with(
++                PropertyKey::str("constructor"),
++                ATTR_WRITABLE | ATTR_CONFIGURABLE,
++            ),
+         }
+     }
+ }
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index a1cd6be..ef8e9cf 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -2526,27 +2526,28 @@ impl Vm {
+             Some(s) => s.clone(),
+             None => {
+                 let mut leaf = self.realm.shape_root.clone();
+-                for k in [REGEXP_MARK, "[[Source]]", "[[Flags]]", "lastIndex"] {
+-                    leaf = leaf.transition(PropertyKey::str(k));
++                // Hidden, fixed slots; only `lastIndex` is writable.
++                for (k, flags) in [
++                    (REGEXP_MARK, 0),
++                    ("[[Source]]", 0),
++                    ("[[Flags]]", 0),
++                    ("lastIndex", crate::shape::ATTR_WRITABLE),
++                ] {
++                    leaf = leaf.transition_with(PropertyKey::str(k), flags);
+                 }
+                 self.realm.regexp_shape = Some(leaf.clone());
+                 leaf
+             }
+         };
+-        let hidden = |value: Value, writable: bool| Property {
+-            kind: PropertyKind::Data { value },
+-            writable,
+-            enumerable: false,
+-            configurable: false,
+-        };
++        let hidden = |value: Value| PropertyKind::Data { value };
+         let slots = vec![
+             // Hidden brand marker.
+-            hidden(Value::Bool(true), false),
++            hidden(Value::Bool(true)),
+             // Internal source/flags strings used by exec to re-parse per call.
+-            hidden(Value::str(source), false),
+-            hidden(Value::str(flags), false),
++            hidden(Value::str(source)),
++            hidden(Value::str(flags)),
+             // The writable lastIndex data property.
+-            hidden(Value::Number(0.0), true),
++            hidden(Value::Number(0.0)),
+         ];
+         let o = self.alloc(ObjectData::new_shaped_with(
+             Some(self.realm.regexp_proto),
+diff --git a/crates/chidori-js/src/shape.rs b/crates/chidori-js/src/shape.rs
+index 0dad9d7..2837c11 100644
+--- a/crates/chidori-js/src/shape.rs
++++ b/crates/chidori-js/src/shape.rs
+@@ -8,10 +8,12 @@
+ //! owning N `IndexMap`s and N copies of every key string.
+ //!
+ //! Invariants (docs §3.2):
+-//! - A shape encodes ONLY the insertion-ordered key list. Property
+-//!   attributes/kinds live in the per-object slots, so attribute mutation
+-//!   never forks the tree and never demotes; only key REMOVAL (which would
+-//!   shift slot indices) demotes to dictionary mode.
++//! - A shape encodes the insertion-ordered key list and each key's
++//!   attributes (writable / enumerable / configurable). Whether a property
++//!   is a data or an accessor property, and its value, live in the
++//!   per-object slots. Changing an attribute moves the object to the shape
++//!   with that attribute changed (same keys, same slots); only key REMOVAL
++//!   (which would shift slot indices) demotes to dictionary mode.
+ //! - Shapes derive purely from program behavior (keys in insertion order):
+ //!   no addresses, no RNG, nothing serialized — replay determinism is
+ //!   untouched. Shape identity (`Rc::ptr_eq`) is a pure cache-verification
+@@ -38,16 +40,28 @@ enum Transitions {
+     #[default]
+     None,
+     /// The common linear-chain case, inline (no table allocation).
+-    One(PropertyKey, Weak<Shape>),
+-    /// A branching node (two+ successors seen).
+-    Many(FxHashMap<PropertyKey, Weak<Shape>>),
++    One(PropertyKey, u8, Weak<Shape>),
++    /// A branching node (two+ successors seen). The same key can lead to
++    /// several children that differ in attributes; almost always one.
++    Many(FxHashMap<PropertyKey, Vec<(u8, Weak<Shape>)>>),
+ }
+ 
++/// Attribute bits of one property, as a shape records them (see
++/// [`Shape::flags_at`]).
++pub const ATTR_WRITABLE: u8 = 1;
++pub const ATTR_ENUMERABLE: u8 = 2;
++pub const ATTR_CONFIGURABLE: u8 = 4;
++/// Writable, enumerable, configurable: a property made by assignment.
++pub const ATTR_DEFAULT: u8 = 7;
++
+ /// Chain length at and above which key lookup goes through the per-shape
+ /// [`Shape::index`] table. Below it, walking the parent chain is cheaper
+ /// than a hash for the 2–5 key objects that dominate real code.
+ const INDEX_THRESHOLD: usize = 8;
+ 
++/// The per-shape index packs a key's attributes above its slot number.
++const INDEX_FLAG_SHIFT: u32 = 24;
++
+ /// Appending an integer-index key once an object already has this many
+ /// properties demotes to dictionary mode (docs §3.4): the object is being
+ /// used as a sparse array / number-keyed map, where per-object dictionary
+@@ -64,6 +78,12 @@ pub struct Shape {
+     key: PropertyKey,
+     /// Slot index of `key` in the owning object's slot vector (== depth-1).
+     slot: u32,
++    /// The attributes of `key` (`ATTR_*` bits).
++    flags: u8,
++    /// Every property of the chain has [`ATTR_DEFAULT`] attributes.
++    all_default: bool,
++    /// Every property of the chain is enumerable.
++    all_enumerable: bool,
+     /// key → child shape for the next appended property; weak — see the
+     /// module docs. Inline up to one entry: almost every node sits on a
+     /// linear chain with exactly one successor, and the inline slot spares
+@@ -87,9 +107,8 @@ pub struct Shape {
+     /// Cached for-in key plan: this shape's string keys IN SLOT ORDER, or
+     /// `None` when the shape carries an integer-index key (those enumerate
+     /// first, ascending, so slot order is not enumeration order). A shape
+-    /// is immutable, so the list never changes — but ENUMERABILITY lives
+-    /// per object (attributes never fork the tree), so a user of this plan
+-    /// must first confirm every slot is an enumerable data property
++    /// is immutable, so the list never changes. The plan lists every key,
++    /// so a user must first confirm that all of them are enumerable
+     /// ([`crate::value::ObjectData::all_own_enumerable`]). Reusing it
+     /// spares each `for-in` the chain walk, the per-key `array_index`
+     /// digit parse, and the plan allocation.
+@@ -136,6 +155,9 @@ impl Shape {
+             parent: None,
+             key: PropertyKey::Str(crate::value::JsString::new("")),
+             slot: 0,
++            flags: ATTR_DEFAULT,
++            all_default: true,
++            all_enumerable: true,
+             transitions: RefCell::new(Transitions::None),
+             index: OnceCell::new(),
+             index_armed: std::cell::Cell::new(false),
+@@ -177,11 +199,21 @@ impl Shape {
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+-        self.lookup_full(key).map(|(slot, _)| slot)
++        self.find(key).map(|(slot, _, _)| slot)
+     }
+ 
+     /// Slot and canonical (shape-owned) key for `key`, if present.
++    #[inline]
+     pub fn lookup_full<Q>(&self, key: &Q) -> Option<(u32, &PropertyKey)>
++    where
++        Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
++    {
++        self.find(key).map(|(slot, k, _)| (slot, k))
++    }
++
++    /// Slot, canonical (shape-owned) key and attributes for `key`, if
++    /// present.
++    pub fn find<Q>(&self, key: &Q) -> Option<(u32, &PropertyKey, u8)>
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+@@ -190,17 +222,26 @@ impl Shape {
+                 let mut m = FxIndexMap::with_capacity_and_hasher(self.len(), Default::default());
+                 let mut cur = self;
+                 while cur.parent.is_some() {
+-                    m.insert(cur.key.clone(), cur.slot);
++                    m.insert(
++                        cur.key.clone(),
++                        cur.slot | (cur.flags as u32) << INDEX_FLAG_SHIFT,
++                    );
+                     cur = cur.parent.as_deref().expect("checked");
+                 }
+                 m
+             });
+-            return index.get_full(key).map(|(_, k, slot)| (*slot, k));
++            return index.get_full(key).map(|(_, k, packed)| {
++                (
++                    *packed & ((1 << INDEX_FLAG_SHIFT) - 1),
++                    k,
++                    (*packed >> INDEX_FLAG_SHIFT) as u8,
++                )
++            });
+         }
+         let mut cur = self;
+         while cur.parent.is_some() {
+             if key.equivalent(&cur.key) {
+-                return Some((cur.slot, &cur.key));
++                return Some((cur.slot, &cur.key, cur.flags));
+             }
+             cur = cur.parent.as_deref().expect("checked");
+         }
+@@ -254,6 +295,102 @@ impl Shape {
+         Some(&cur.key)
+     }
+ 
++    /// The attributes of the key at slot `i` (`ATTR_*` bits). One load for a
++    /// chain of all-default properties, otherwise a walk as in
++    /// [`Shape::key_at`]. `i` must be in range.
++    #[inline]
++    pub fn flags_at(&self, i: u32) -> u8 {
++        if self.all_default {
++            return ATTR_DEFAULT;
++        }
++        self.flags_at_walk(i)
++    }
++
++    fn flags_at_walk(&self, i: u32) -> u8 {
++        let mut cur = self;
++        while cur.slot > i {
++            match cur.parent.as_deref() {
++                Some(p) => cur = p,
++                None => break,
++            }
++        }
++        cur.flags
++    }
++
++    /// The attributes of this shape's last key.
++    #[inline]
++    pub fn last_flags(&self) -> u8 {
++        self.flags
++    }
++
++    /// Whether every property has default attributes.
++    #[inline]
++    pub fn all_default(&self) -> bool {
++        self.all_default
++    }
++
++    /// Whether every property is enumerable.
++    #[inline]
++    pub fn all_enumerable(&self) -> bool {
++        self.all_enumerable
++    }
++
++    /// Whether some property is enumerable and string-keyed.
++    pub fn has_enumerable_str_key(&self) -> bool {
++        let mut cur = self;
++        while cur.parent.is_some() {
++            if cur.flags & ATTR_ENUMERABLE != 0 && matches!(cur.key, PropertyKey::Str(_)) {
++                return true;
++            }
++            cur = cur.parent.as_deref().expect("checked");
++        }
++        false
++    }
++
++    /// The shape with the same keys in the same order whose key at `slot`
++    /// has attributes `flags` instead: the path is re-walked from the
++    /// ancestor below `slot`. Attribute changes are rare next to reads, and
++    /// the result is memoized in the transition tables like any other step.
++    pub fn with_flags_at(self: &Rc<Self>, slot: u32, flags: u8) -> Rc<Shape> {
++        let mut tail: Vec<(&PropertyKey, u8)> = Vec::new();
++        let mut cur: &Rc<Shape> = self;
++        while cur.parent.is_some() && cur.slot >= slot {
++            tail.push((&cur.key, if cur.slot == slot { flags } else { cur.flags }));
++            cur = cur.parent.as_ref().expect("checked");
++        }
++        let mut out = cur.clone();
++        for (k, f) in tail.into_iter().rev() {
++            out = out.transition_with(k.clone(), f);
++        }
++        out
++    }
++
++    /// The key stored at slot `i` and its attributes, if in range (one walk,
++    /// as [`Shape::key_at`]).
++    pub fn entry_at(&self, i: u32) -> Option<(&PropertyKey, u8)> {
++        let len = self.len() as u32;
++        if i >= len {
++            return None;
++        }
++        let mut cur = self;
++        for _ in 0..(len - 1 - i) {
++            cur = cur.parent.as_deref().expect("depth checked");
++        }
++        Some((&cur.key, cur.flags))
++    }
++
++    /// All keys with their attributes, insertion order (slot order).
++    pub fn entries_in_order(&self) -> Vec<(&PropertyKey, u8)> {
++        let mut keys = Vec::with_capacity(self.len());
++        let mut cur = self;
++        while cur.parent.is_some() {
++            keys.push((&cur.key, cur.flags));
++            cur = cur.parent.as_deref().expect("checked");
++        }
++        keys.reverse();
++        keys
++    }
++
+     /// All keys, insertion order (slot order).
+     pub fn keys_in_order(&self) -> Vec<&PropertyKey> {
+         let mut keys = Vec::with_capacity(self.len());
+@@ -281,24 +418,34 @@ impl Shape {
+     // interior length cache — a memoized DERIVED value; `Hash`/`Eq` read
+     // only the string bytes, so the key is stable (the engine's property
+     // maps use the same key type; the lint cannot see through `IndexMap`).
++    #[inline]
++    pub fn transition(self: &Rc<Self>, key: PropertyKey) -> Rc<Shape> {
++        self.transition_with(key, ATTR_DEFAULT)
++    }
++
++    /// As [`Shape::transition`], for a key with attributes `flags`.
+     #[expect(
+         clippy::mutable_key_type,
+         reason = "JsString's interior Cell caches a derived length; Hash/Eq use the immutable bytes"
+     )]
+-    pub fn transition(self: &Rc<Self>, key: PropertyKey) -> Rc<Shape> {
++    pub fn transition_with(self: &Rc<Self>, key: PropertyKey, flags: u8) -> Rc<Shape> {
+         let mut tr = self.transitions.borrow_mut();
+         match &*tr {
+             Transitions::None => {}
+-            Transitions::One(k, w) => {
+-                if *k == key {
++            Transitions::One(k, f, w) => {
++                if *f == flags && *k == key {
+                     if let Some(child) = w.upgrade() {
+                         return child;
+                     }
+                 }
+             }
+             Transitions::Many(m) => {
+-                if let Some(w) = m.get(&key) {
+-                    if let Some(child) = w.upgrade() {
++                if let Some(ws) = m.get(&key) {
++                    if let Some(child) = ws
++                        .iter()
++                        .find(|(f, _)| *f == flags)
++                        .and_then(|(_, w)| w.upgrade())
++                    {
+                         return child;
+                     }
+                 }
+@@ -308,6 +455,9 @@ impl Shape {
+             parent: Some(self.clone()),
+             key: key.clone(),
+             slot: self.len() as u32,
++            flags,
++            all_default: self.all_default && flags == ATTR_DEFAULT,
++            all_enumerable: self.all_enumerable && flags & ATTR_ENUMERABLE != 0,
+             transitions: RefCell::new(Transitions::None),
+             index: OnceCell::new(),
+             index_armed: std::cell::Cell::new(false),
+@@ -317,21 +467,24 @@ impl Shape {
+         });
+         let weak = Rc::downgrade(&child);
+         match &mut *tr {
+-            Transitions::None => *tr = Transitions::One(key, weak),
+-            Transitions::One(k, w) => {
+-                if *k == key || w.strong_count() == 0 {
+-                    // Same key (dead child re-minted) or a dead sibling:
++            Transitions::None => *tr = Transitions::One(key, flags, weak),
++            Transitions::One(k, f, w) => {
++                if (*k == key && *f == flags) || w.strong_count() == 0 {
++                    // Same step (dead child re-minted) or a dead sibling:
+                     // reuse the inline slot.
+-                    *tr = Transitions::One(key, weak);
++                    *tr = Transitions::One(key, flags, weak);
+                 } else {
+-                    let mut m = FxHashMap::default();
+-                    m.insert(k.clone(), w.clone());
+-                    m.insert(key, weak);
++                    let mut m: FxHashMap<PropertyKey, Vec<(u8, Weak<Shape>)>> =
++                        FxHashMap::default();
++                    m.entry(k.clone()).or_default().push((*f, w.clone()));
++                    m.entry(key).or_default().push((flags, weak));
+                     *tr = Transitions::Many(m);
+                 }
+             }
+             Transitions::Many(m) => {
+-                m.insert(key, weak);
++                let ws = m.entry(key).or_default();
++                ws.retain(|(f, w)| *f != flags && w.strong_count() > 0);
++                ws.push((flags, weak));
+             }
+         }
+         child
+@@ -342,7 +495,9 @@ impl Shape {
+     /// where interned keys hit the `Rc` fast path).
+     #[inline]
+     pub fn appends(&self, parent: &Rc<Shape>, key: &PropertyKey) -> bool {
+-        self.parent.as_ref().is_some_and(|p| Rc::ptr_eq(p, parent)) && self.key == *key
++        self.flags == ATTR_DEFAULT
++            && self.parent.as_ref().is_some_and(|p| Rc::ptr_eq(p, parent))
++            && self.key == *key
+     }
+ 
+     /// The chain from the first appended key down to this shape (root
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 01662b5..1135c49 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1395,17 +1395,122 @@ impl Property {
+             PropertyKind::Accessor(_) => None,
+         }
+     }
++    /// The attributes as shape bits (`crate::shape::ATTR_*`).
++    #[inline]
++    pub fn flags(&self) -> u8 {
++        attr_bits(self.writable, self.enumerable, self.configurable)
++    }
++    #[inline]
++    pub fn from_parts(kind: PropertyKind, flags: u8) -> Property {
++        Property {
++            kind,
++            writable: flags & crate::shape::ATTR_WRITABLE != 0,
++            enumerable: flags & crate::shape::ATTR_ENUMERABLE != 0,
++            configurable: flags & crate::shape::ATTR_CONFIGURABLE != 0,
++        }
++    }
++    #[inline]
++    pub fn as_ref(&self) -> PropRef<'_> {
++        PropRef {
++            kind: &self.kind,
++            writable: self.writable,
++            enumerable: self.enumerable,
++            configurable: self.configurable,
++        }
++    }
++    #[inline]
++    fn as_mut(&mut self) -> PropMut<'_> {
++        PropMut {
++            kind: &mut self.kind,
++            writable: self.writable,
++            enumerable: self.enumerable,
++            configurable: self.configurable,
++        }
++    }
++}
++
++/// Attribute booleans as shape bits (`crate::shape::ATTR_*`).
++#[inline]
++pub fn attr_bits(writable: bool, enumerable: bool, configurable: bool) -> u8 {
++    ((writable as u8) * crate::shape::ATTR_WRITABLE)
++        | ((enumerable as u8) * crate::shape::ATTR_ENUMERABLE)
++        | ((configurable as u8) * crate::shape::ATTR_CONFIGURABLE)
++}
++
++/// A borrowed view of one own property: what the `own_*` readers hand out.
++/// A shaped object stores only the [`PropertyKind`] per slot (its
++/// attributes are the shape's), so there is no stored [`Property`] to
++/// borrow; the fields mirror `Property`'s so reading code is the same.
++#[derive(Clone, Copy)]
++pub struct PropRef<'a> {
++    pub kind: &'a PropertyKind,
++    pub writable: bool,
++    pub enumerable: bool,
++    pub configurable: bool,
++}
++
++impl<'a> PropRef<'a> {
++    #[inline]
++    fn shaped(kind: &'a PropertyKind, flags: u8) -> Self {
++        PropRef {
++            kind,
++            writable: flags & crate::shape::ATTR_WRITABLE != 0,
++            enumerable: flags & crate::shape::ATTR_ENUMERABLE != 0,
++            configurable: flags & crate::shape::ATTR_CONFIGURABLE != 0,
++        }
++    }
++    #[inline]
++    pub fn value(&self) -> Option<&'a Value> {
++        match self.kind {
++            PropertyKind::Data { value, .. } => Some(value),
++            PropertyKind::Accessor(_) => None,
++        }
++    }
++    /// An owned copy of the property.
++    #[inline]
++    pub fn to_property(&self) -> Property {
++        Property {
++            kind: self.kind.clone(),
++            writable: self.writable,
++            enumerable: self.enumerable,
++            configurable: self.configurable,
++        }
++    }
++}
++
++/// The mutable counterpart of [`PropRef`]: the kind (and so the value) can
++/// be changed in place; the attributes are a copy. Changing an attribute
++/// goes through [`ObjectData::own_insert`], which moves a shaped object to
++/// the matching shape.
++pub struct PropMut<'a> {
++    pub kind: &'a mut PropertyKind,
++    pub writable: bool,
++    pub enumerable: bool,
++    pub configurable: bool,
++}
++
++impl<'a> PropMut<'a> {
++    #[inline]
++    fn shaped(kind: &'a mut PropertyKind, flags: u8) -> Self {
++        PropMut {
++            kind,
++            writable: flags & crate::shape::ATTR_WRITABLE != 0,
++            enumerable: flags & crate::shape::ATTR_ENUMERABLE != 0,
++            configurable: flags & crate::shape::ATTR_CONFIGURABLE != 0,
++        }
++    }
+ }
+ 
+ /// Ordinary own-property storage (see docs/js-object-shapes-design.md §3.1).
+ ///
+ /// `Shaped` is the append-only common case: the [`Shape`] holds the shared,
+-/// insertion-ordered key list and `slots[i]` holds the full [`Property`] for
+-/// the key at chain depth `i`. Keeping whole `Property` values in the slots
+-/// (rather than bare values) means attribute mutation and accessor
+-/// properties need NO demotion — the shape encodes key ORDER only, so the
+-/// only edges that demote are the order-destroying ones (`delete`) and
+-/// integer-key spam (see [`Shape::can_append`]). `Dict` is today's map,
++/// insertion-ordered key list with each key's attributes, and `slots[i]`
++/// holds the [`PropertyKind`] (a value, or an accessor pair) for the key at
++/// chain depth `i` — 16 bytes a property. An attribute change moves the
++/// object to another shape and an accessor is just another slot content, so
++/// neither demotes; the only edges that demote are the order-destroying
++/// ones (`delete`) and integer-key spam (see [`Shape::can_append`]). `Dict`
++/// is a private map of full [`Property`] records,
+ /// verbatim: the battle-tested path every demoted object falls back to
+ /// (objects never re-promote), and the birth mode for exotics/intrinsics.
+ ///
+@@ -1413,7 +1518,7 @@ impl Property {
+ pub(crate) enum PropStorage {
+     Shaped {
+         shape: Rc<crate::shape::Shape>,
+-        slots: Vec<Property>,
++        slots: Vec<PropertyKind>,
+     },
+     Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
+ }
+@@ -1465,29 +1570,33 @@ pub enum OwnIter<'a> {
+     /// Positional stepping over a short shaped chain (alloc-free).
+     Shaped {
+         shape: &'a crate::shape::Shape,
+-        slots: &'a [Property],
++        slots: &'a [PropertyKind],
+         pos: u32,
+     },
+     /// Pre-collected keys for a wide shaped chain.
+     ShapedWide {
+-        keys: std::vec::IntoIter<&'a PropertyKey>,
+-        slots: std::slice::Iter<'a, Property>,
++        keys: std::vec::IntoIter<(&'a PropertyKey, u8)>,
++        slots: std::slice::Iter<'a, PropertyKind>,
+     },
+ }
+ 
+ impl<'a> Iterator for OwnIter<'a> {
+-    type Item = (&'a PropertyKey, &'a Property);
++    type Item = (&'a PropertyKey, PropRef<'a>);
+     #[inline]
+     fn next(&mut self) -> Option<Self::Item> {
+         match self {
+-            OwnIter::Dict(it) => it.next(),
++            OwnIter::Dict(it) => it.next().map(|(k, p)| (k, p.as_ref())),
+             OwnIter::Shaped { shape, slots, pos } => {
+                 let i = *pos as usize;
+-                let prop = slots.get(i)?;
++                let kind = slots.get(i)?;
+                 *pos += 1;
+-                Some((shape.key_at(i as u32).expect("slot in range"), prop))
++                let (k, flags) = shape.entry_at(i as u32).expect("slot in range");
++                Some((k, PropRef::shaped(kind, flags)))
++            }
++            OwnIter::ShapedWide { keys, slots } => {
++                let (k, flags) = keys.next()?;
++                Some((k, PropRef::shaped(slots.next()?, flags)))
+             }
+-            OwnIter::ShapedWide { keys, slots } => Some((keys.next()?, slots.next()?)),
+         }
+     }
+     fn size_hint(&self) -> (usize, Option<usize>) {
+@@ -1554,15 +1663,15 @@ impl ExactSizeIterator for OwnKeys<'_> {}
+ /// [`ObjectData::take_props_values`]).
+ pub enum PropsIntoValues {
+     Dict(indexmap::map::IntoValues<PropertyKey, Property>),
+-    Slots(std::vec::IntoIter<Property>),
++    Slots(std::vec::IntoIter<PropertyKind>),
+ }
+ 
+ impl Iterator for PropsIntoValues {
+-    type Item = Property;
++    type Item = PropertyKind;
+     #[inline]
+-    fn next(&mut self) -> Option<Property> {
++    fn next(&mut self) -> Option<PropertyKind> {
+         match self {
+-            PropsIntoValues::Dict(it) => it.next(),
++            PropsIntoValues::Dict(it) => it.next().map(|p| p.kind),
+             PropsIntoValues::Slots(it) => it.next(),
+         }
+     }
+@@ -1648,11 +1757,11 @@ impl ObjectData {
+ 
+     /// A plain object born shaped at a KNOWN shape with its slots pre-built
+     /// (object-literal template instantiation). `slots.len()` must equal
+-    /// `shape.len()`.
++    /// `shape.len()`; the properties' attributes are the shape's.
+     pub fn new_shaped_with(
+         proto: Option<JsObject>,
+         shape: Rc<crate::shape::Shape>,
+-        slots: Vec<Property>,
++        slots: Vec<PropertyKind>,
+         has_idx_keys: bool,
+     ) -> Self {
+         debug_assert_eq!(slots.len(), shape.len());
+@@ -1689,8 +1798,8 @@ impl ObjectData {
+                     slots.len() + 1,
+                     Default::default(),
+                 );
+-                for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
+-                    map.insert(k.clone(), p);
++                for ((k, flags), kind) in shape.entries_in_order().into_iter().zip(slots) {
++                    map.insert(k.clone(), Property::from_parts(kind, flags));
+                 }
+                 self.props = PropStorage::Dict(Box::new(map));
+             }
+@@ -1722,29 +1831,29 @@ impl ObjectData {
+ 
+     /// The own property for `key`, if present.
+     #[inline]
+-    pub fn own_get<Q>(&self, key: &Q) -> Option<&Property>
++    pub fn own_get<Q>(&self, key: &Q) -> Option<PropRef<'_>>
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+         match &self.props {
+-            PropStorage::Dict(m) => m.get(key),
+-            PropStorage::Shaped { shape, slots } => {
+-                shape.lookup(key).map(|slot| &slots[slot as usize])
+-            }
++            PropStorage::Dict(m) => m.get(key).map(Property::as_ref),
++            PropStorage::Shaped { shape, slots } => shape
++                .find(key)
++                .map(|(slot, _, flags)| PropRef::shaped(&slots[slot as usize], flags)),
+         }
+     }
+ 
+     /// Mutable access to the own property for `key`, if present.
+     #[inline]
+-    pub fn own_get_mut<Q>(&mut self, key: &Q) -> Option<&mut Property>
++    pub fn own_get_mut<Q>(&mut self, key: &Q) -> Option<PropMut<'_>>
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+         match &mut self.props {
+-            PropStorage::Dict(m) => m.get_mut(key),
+-            PropStorage::Shaped { shape, slots } => {
+-                shape.lookup(key).map(|slot| &mut slots[slot as usize])
+-            }
++            PropStorage::Dict(m) => m.get_mut(key).map(Property::as_mut),
++            PropStorage::Shaped { shape, slots } => shape
++                .find(key)
++                .map(|(slot, _, flags)| PropMut::shaped(&mut slots[slot as usize], flags)),
+         }
+     }
+ 
+@@ -1752,30 +1861,38 @@ impl ObjectData {
+     /// index the inline caches and kernel prop localization cache; it is
+     /// stable for the property's lifetime).
+     #[inline]
+-    pub fn own_get_full<Q>(&self, key: &Q) -> Option<(usize, &PropertyKey, &Property)>
++    pub fn own_get_full<Q>(&self, key: &Q) -> Option<(usize, &PropertyKey, PropRef<'_>)>
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+         match &self.props {
+-            PropStorage::Dict(m) => m.get_full(key),
++            PropStorage::Dict(m) => m.get_full(key).map(|(i, k, p)| (i, k, p.as_ref())),
+             PropStorage::Shaped { shape, slots } => {
+-                let (slot, k) = shape.lookup_full(key)?;
+-                Some((slot as usize, k, &slots[slot as usize]))
++                let (slot, k, flags) = shape.find(key)?;
++                Some((
++                    slot as usize,
++                    k,
++                    PropRef::shaped(&slots[slot as usize], flags),
++                ))
+             }
+         }
+     }
+ 
+     /// Mutable variant of [`Self::own_get_full`].
+     #[inline]
+-    pub fn own_get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &PropertyKey, &mut Property)>
++    pub fn own_get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &PropertyKey, PropMut<'_>)>
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+         match &mut self.props {
+-            PropStorage::Dict(m) => m.get_full_mut(key),
++            PropStorage::Dict(m) => m.get_full_mut(key).map(|(i, k, p)| (i, k, p.as_mut())),
+             PropStorage::Shaped { shape, slots } => {
+-                let (slot, k) = shape.lookup_full(key)?;
+-                Some((slot as usize, k, &mut slots[slot as usize]))
++                let (slot, k, flags) = shape.find(key)?;
++                Some((
++                    slot as usize,
++                    k,
++                    PropMut::shaped(&mut slots[slot as usize], flags),
++                ))
+             }
+         }
+     }
+@@ -1808,13 +1925,19 @@ impl ObjectData {
+                 return old;
+             }
+             PropStorage::Shaped { shape, slots } => {
+-                if let Some(slot) = shape.lookup(&key) {
++                let flags = prop.flags();
++                if let Some((slot, _, old_flags)) = shape.find(&key) {
+                     // Replacing at an existing key keeps slot order in both
+-                    // modes; the shape is unchanged.
+-                    return Some(std::mem::replace(&mut slots[slot as usize], prop));
++                    // modes; the shape changes only with the attributes.
++                    let old = std::mem::replace(&mut slots[slot as usize], prop.kind);
++                    if flags != old_flags {
++                        let next = shape.with_flags_at(slot, flags);
++                        *shape = next;
++                    }
++                    return Some(Property::from_parts(old, old_flags));
+                 }
+                 if crate::shape::Shape::can_append(&key, slots.len()) {
+-                    let next = shape.transition(key);
++                    let next = shape.transition_with(key, flags);
+                     let reach = shape.note_step(&next);
+                     // Another holder of `next` means objects have taken this
+                     // step before: size the buffer as the cached path does.
+@@ -1824,7 +1947,7 @@ impl ObjectData {
+                         slots.reserve_exact(want - len);
+                     }
+                     *shape = next;
+-                    slots.push(prop);
++                    slots.push(prop.kind);
+                     return None;
+                 }
+             }
+@@ -1874,23 +1997,20 @@ impl ObjectData {
+     #[inline]
+     pub fn has_enumerable_str_prop(&self) -> bool {
+         match &self.props {
+-            PropStorage::Shaped { shape, slots } => slots.iter().enumerate().any(|(i, p)| {
+-                p.enumerable && matches!(shape.key_at(i as u32), Some(PropertyKey::Str(_)))
+-            }),
++            PropStorage::Shaped { shape, .. } => shape.has_enumerable_str_key(),
+             PropStorage::Dict(m) => m
+                 .iter()
+                 .any(|(k, p)| p.enumerable && matches!(k, PropertyKey::Str(_))),
+         }
+     }
+ 
+-    /// Whether EVERY own property is enumerable — the per-object half of
+-    /// the shape's cached for-in plan (attributes live in the slots, so two
+-    /// objects of one shape can differ here). A flag scan over the slots:
+-    /// no keys fetched, no chain walk.
++    /// Whether EVERY own property is enumerable — the condition for using
++    /// the shape's cached for-in plan. A shape records its keys'
++    /// attributes, so this is one flag of the shape.
+     #[inline]
+     pub fn all_own_enumerable(&self) -> bool {
+         match &self.props {
+-            PropStorage::Shaped { slots, .. } => slots.iter().all(|p| p.enumerable),
++            PropStorage::Shaped { shape, .. } => shape.all_enumerable(),
+             // Dictionary mode has no shape, so no plan to qualify.
+             PropStorage::Dict(_) => false,
+         }
+@@ -1945,7 +2065,7 @@ impl ObjectData {
+                     slots.reserve_exact(want - len);
+                 }
+                 *shape = to.clone();
+-                slots.push(Property::data(value));
++                slots.push(PropertyKind::Data { value });
+                 Ok(())
+             }
+             _ => Err(value),
+@@ -1956,39 +2076,89 @@ impl ObjectData {
+     /// shape-verified cache hits, where shape identity already pins the key
+     /// at every slot.
+     #[inline]
+-    pub fn own_prop_at(&self, i: usize) -> Option<&Property> {
++    pub fn own_prop_at(&self, i: usize) -> Option<PropRef<'_>> {
+         match &self.props {
+-            PropStorage::Shaped { slots, .. } => slots.get(i),
+-            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p),
++            PropStorage::Shaped { shape, slots } => slots
++                .get(i)
++                .map(|k| PropRef::shaped(k, shape.flags_at(i as u32))),
++            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p.as_ref()),
+         }
+     }
+ 
+     /// Mutable variant of [`Self::own_prop_at`].
+     #[inline]
+-    pub fn own_prop_at_mut(&mut self, i: usize) -> Option<&mut Property> {
++    pub fn own_prop_at_mut(&mut self, i: usize) -> Option<PropMut<'_>> {
++        match &mut self.props {
++            PropStorage::Shaped { shape, slots } => slots
++                .get_mut(i)
++                .map(|k| PropMut::shaped(k, shape.flags_at(i as u32))),
++            PropStorage::Dict(m) => m.get_index_mut(i).map(|(_, p)| p.as_mut()),
++        }
++    }
++
++    /// The kind (value or accessor pair) at slot `i`, without the
++    /// property's attributes: all a cached READ needs, and for a shaped
++    /// object one load from the slot buffer with no look at the shape.
++    #[inline]
++    pub fn own_kind_at(&self, i: usize) -> Option<&PropertyKind> {
++        match &self.props {
++            PropStorage::Shaped { slots, .. } => slots.get(i),
++            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
++        }
++    }
++
++    /// Mutable variant of [`Self::own_kind_at`] for a SHAPED object (`None`
++    /// in dictionary mode). The caller must already know the slot is
++    /// writable — a cache that recorded a writable data property under the
++    /// object's current shape does, because a shape fixes its attributes.
++    #[inline]
++    pub fn own_shaped_kind_at_mut(&mut self, i: usize) -> Option<&mut PropertyKind> {
+         match &mut self.props {
+             PropStorage::Shaped { slots, .. } => slots.get_mut(i),
+-            PropStorage::Dict(m) => m.get_index_mut(i).map(|(_, p)| p),
++            PropStorage::Dict(_) => None,
+         }
+     }
+ 
+     /// The own property at insertion-order slot `i` (IC/kernel verification:
+     /// callers compare the returned key against the expected one).
+     #[inline]
+-    pub fn own_get_index(&self, i: usize) -> Option<(&PropertyKey, &Property)> {
++    pub fn own_get_index(&self, i: usize) -> Option<(&PropertyKey, PropRef<'_>)> {
+         match &self.props {
+-            PropStorage::Dict(m) => m.get_index(i),
+-            PropStorage::Shaped { shape, slots } => Some((shape.key_at(i as u32)?, slots.get(i)?)),
++            PropStorage::Dict(m) => m.get_index(i).map(|(k, p)| (k, p.as_ref())),
++            PropStorage::Shaped { shape, slots } => {
++                let (k, flags) = shape.entry_at(i as u32)?;
++                Some((k, PropRef::shaped(slots.get(i)?, flags)))
++            }
+         }
+     }
+ 
+     /// Mutable variant of [`Self::own_get_index`].
+     #[inline]
+-    pub fn own_get_index_mut(&mut self, i: usize) -> Option<(&PropertyKey, &mut Property)> {
++    pub fn own_get_index_mut(&mut self, i: usize) -> Option<(&PropertyKey, PropMut<'_>)> {
+         match &mut self.props {
+-            PropStorage::Dict(m) => m.get_index_mut(i),
++            PropStorage::Dict(m) => m.get_index_mut(i).map(|(k, p)| (k, p.as_mut())),
+             PropStorage::Shaped { shape, slots } => {
+-                Some((shape.key_at(i as u32)?, slots.get_mut(i)?))
++                let (k, flags) = shape.entry_at(i as u32)?;
++                Some((k, PropMut::shaped(slots.get_mut(i)?, flags)))
++            }
++        }
++    }
++
++    /// Trace every own property's references (the collector's mark step):
++    /// a pass over the slots that needs neither keys nor attributes.
++    #[inline]
++    pub(crate) fn own_trace(&self, t: &mut crate::gc::Tracer) {
++        use crate::gc::Trace;
++        match &self.props {
++            PropStorage::Shaped { slots, .. } => {
++                for kind in slots {
++                    kind.trace(t);
++                }
++            }
++            PropStorage::Dict(m) => {
++                for p in m.values() {
++                    p.kind.trace(t);
++                }
+             }
+         }
+     }
+@@ -2037,7 +2207,7 @@ impl ObjectData {
+                 }
+             }
+             PropStorage::Shaped { shape, slots } => OwnIter::ShapedWide {
+-                keys: shape.keys_in_order().into_iter(),
++                keys: shape.entries_in_order().into_iter(),
+                 slots: slots.iter(),
+             },
+         }
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 27a0871..d54fea4 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -836,7 +836,7 @@ impl Vm {
+             }
+         };
+         let mut slots = Vec::with_capacity(tpl.map.len());
+-        slots.extend(values.map(Property::data));
++        slots.extend(values.map(|value| PropertyKind::Data { value }));
+         debug_assert_eq!(slots.len(), tpl.map.len(), "template arity");
+         self.alloc(ObjectData::new_shaped_with(
+             Some(self.realm.object_proto),
+@@ -1119,7 +1119,7 @@ impl Vm {
+         let Some(prop) = b.own_get_mut(&crate::value::StrKeyRef("stack")) else {
+             return;
+         };
+-        let PropertyKind::Data { value, .. } = &mut prop.kind else {
++        let PropertyKind::Data { value, .. } = prop.kind else {
+             return;
+         };
+         let Value::String(s) = &*value else { return };
+@@ -1796,18 +1796,18 @@ impl Vm {
+             let accessor = {
+                 let b = cur.borrow();
+                 match b.own_get(key) {
+-                    Some(Property {
++                    Some(PropRef {
+                         kind: PropertyKind::Accessor(acc),
+                         ..
+                     }) => Some(acc.set.map(Value::Object)),
+-                    Some(Property {
++                    Some(PropRef {
+                         kind: PropertyKind::Data { .. },
+                         writable,
+                         ..
+                     }) => {
+                         if cur.same(&obj) {
+                             // own data property: overwrite if writable
+-                            if *writable {
++                            if writable {
+                                 None // handled below by direct set
+                             } else if strict {
+                                 return Err(self.throw_type(&format!(
+@@ -1819,7 +1819,7 @@ impl Vm {
+                             }
+                         } else {
+                             // inherited data property: shadow on receiver if writable
+-                            if *writable {
++                            if writable {
+                                 break;
+                             } else if strict {
+                                 return Err(self.throw_type(&format!(
+@@ -1962,7 +1962,7 @@ impl Vm {
+         // A non-writable `length` marker blocks index writes past the end.
+         let len_not_writable = matches!(
+             b.own_get(&PropertyKey::str("length")),
+-            Some(Property {
++            Some(PropRef {
+                 kind: PropertyKind::Data { .. },
+                 writable: false,
+                 ..
+@@ -2028,7 +2028,7 @@ impl Vm {
+         }
+         let mut ok = true;
+         match b.own_get_mut(key) {
+-            Some(p) => match &mut p.kind {
++            Some(p) => match p.kind {
+                 PropertyKind::Data { value: slot } => {
+                     if p.writable {
+                         *slot = value;
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index 64c7192..1719593 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -362,9 +362,9 @@ fn for_in_guard_and_cursor_hint_edges() {
+         "a=10,b=20"
+     );
+ 
+-    // defineProperty to an accessor mid-loop keeps the SAME shape
+-    // (attributes live in slots) — the hint must fall back so the getter
+-    // actually runs.
++    // defineProperty to an accessor mid-loop can keep the SAME shape (a
++    // slot holds a value or an accessor pair; the shape only the key and
++    // its attributes) — the hint must fall back so the getter actually runs.
+     assert_eq!(
+         run(r#"
+             const o = {a: 1, b: 2};
+@@ -441,10 +441,10 @@ fn for_in_guard_and_cursor_hint_edges() {
+ 
+ #[test]
+ fn for_in_plan_cache_respects_per_object_attributes() {
+-    // The for-in key plan is cached on the SHAPE, but enumerability lives
+-    // per object (attributes never fork the transition tree). These cases
+-    // pin that the shared plan can never leak one object's attributes onto
+-    // a same-shaped sibling.
++    // The for-in key plan is cached on the SHAPE, and so is enumerability:
++    // an attribute change moves that one object to another shape. These
++    // cases pin that the plan can never leak one object's attributes onto
++    // a sibling that started at the same shape.
+ 
+     // Same shape, different enumerability: the plan must not be applied to
+     // the object that hid a key.
+@@ -533,3 +533,45 @@ fn for_in_plan_cache_respects_per_object_attributes() {
+ fn property_record_is_24_bytes() {
+     assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 24);
+ }
++
++/// A shaped object's slot is the 16-byte property kind alone; the
++/// attributes are the shape's (the 24-byte record above is what a
++/// dictionary-mode object stores). Measured on the console benchmark: 16
++/// against 24 bytes a slot is about 10% fewer second-level cache misses.
++#[cfg(not(feature = "jit"))]
++#[test]
++fn shaped_slot_is_16_bytes() {
++    assert_eq!(std::mem::size_of::<chidori_js::value::PropertyKind>(), 16);
++}
++
++/// Attributes are part of the shape: two objects with the same keys but
++/// different attributes have different shapes, changing an attribute keeps
++/// the values and the key order, and a cached write never lands on a
++/// property that became read-only.
++#[test]
++fn attributes_live_in_the_shape() {
++    assert_eq!(
++        run(r#"
++            function mk() { return { a: 1, b: 2, c: 3 }; }
++            function put(o, v) { o.b = v; return o.b; }
++            const out = [];
++            const o1 = mk(), o2 = mk();
++            for (let i = 0; i < 50; i++) put(o1, i);
++            Object.defineProperty(o1, 'b', { writable: false });
++            out.push(put(o1, 99));
++            out.push(put(o2, 7));
++            Object.defineProperty(o2, 'a', { enumerable: false });
++            out.push(Object.keys(o2).join(''), o2.a, o2.b, o2.c);
++            Object.defineProperty(o2, 'a', { enumerable: true });
++            out.push(Object.keys(o2).join(''));
++            const f = Object.freeze(mk());
++            out.push(put(f, 5), Object.isFrozen(f), JSON.stringify(f));
++            const s = Object.seal(mk());
++            out.push(put(s, 5), Object.isSealed(s), delete s.a, JSON.stringify(s));
++            Object.defineProperty(o1, 'c', { get() { return 'g'; } });
++            out.push(o1.c, JSON.stringify(Object.getOwnPropertyDescriptor(o1, 'b')));
++            out.join(',')
++        "#),
++        r#"49,7,bc,1,7,3,abc,2,true,{"a":1,"b":2,"c":3},5,true,false,{"a":1,"b":5,"c":3},g,{"value":49,"writable":false,"enumerable":true,"configurable":true}"#
++    );
++}
+diff --git a/docs/js-object-shapes-design.md b/docs/js-object-shapes-design.md
+index 335b165..143121d 100644
+--- a/docs/js-object-shapes-design.md
++++ b/docs/js-object-shapes-design.md
+@@ -12,6 +12,13 @@ description: "Hidden-class (object shapes) design for the JS engine \u2014 imple
+ > edges never demote; transition edges are `Weak`; the per-shape `index` is
+ > an `FxIndexMap` for `Equivalent`-probe parity).
+ >
++> **Update (2026-12-15):** attributes moved into the shape. A slot is now
++> the 16-byte `PropertyKind` (a value or an accessor pair) and each shape
++> node records its key's writable/enumerable/configurable bits; an
++> attribute change moves the object to the sibling shape (same keys, same
++> slots) and still never demotes. Dictionary mode keeps whole `Property`
++> records.
++>
+ > Original design note (2026-07-06): this answers the question
+ > [`js-performance-roadmap.md`](./js-performance-roadmap.md) §3.7 deferred —
+ > "revisit with fresh callgrind data; if `get_index_of` still dominates
+-- 
+2.43.0
+

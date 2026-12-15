@@ -1,0 +1,450 @@
+From 506388b6f612c7deffd2e4c822eeed78dc6b46ac Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 20:46:11 +0000
+Subject: [PATCH] engine: lean entry and exit for register-tier calls
+
+A call the register loop makes to a plain function now sets up only what
+the callee can use of its frame, and scrubs only what it can have touched
+when it leaves. The translator classifies each function's code
+(RegProto::lean): one that keeps to its registers, the function, `this`
+and `new.target` gets the minimal path; one that also uses the argument
+buffer, try-handlers or for-in enumerators has those cleared on exit; a
+function with cells, an `arguments` object, a function kernel, an await or
+global declarations keeps the ordinary entry (init_frame / recycle_frame),
+as does a closure that inherits a `with` or private-name scope, and every
+call from outside the loop. The op budget is charged exactly as before
+(the units of the skipped argument loads are precomputed).
+
+Console benchmark, cache simulation (D1 48K/12/64, LL 2M/16/64):
+  I refs      22,280,081,776 -> 21,152,270,314  (-5.1%)
+  D1 misses      176,168,366 ->    170,040,267  (-3.5%)
+  LLd misses      21,254,074 ->     21,259,516  (flat)
+About 88% of the 5.6M frames take the lean path (recycle_frame 1,487M ->
+182M Ir, call_direct_reg 1,090M -> 46M, init_frame 454M -> 74M;
+recycle_lean_frame 937M). CPU time: median 3.69 s -> 3.59 s over 10
+interleaved runs on a loaded machine, within its noise.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/compiler.rs |  41 ++++++--
+ crates/chidori-js/src/exec.rs     | 160 ++++++++++++++++++++++++++++--
+ crates/chidori-js/src/gc.rs       |   1 +
+ crates/chidori-js/src/image.rs    |   1 +
+ crates/chidori-js/src/reg.rs      |  76 +++++++++++++-
+ crates/chidori-js/src/vm.rs       |   5 +
+ 6 files changed, 262 insertions(+), 22 deletions(-)
+
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 3f1f06d..439b125 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2646,10 +2646,38 @@ impl Compiler {
+         // direct-eval machinery, suspension, and super/private class wiring.
+         let reg = if self.regify {
+             crate::reg::regify(&code, loc.num_locals, &fc.consts, &pos, &kernels)
+-                .map(std::rc::Rc::new)
+         } else {
+             None
+         };
++        let cells_live = loc
++            .localized
++            .iter()
++            .rposition(|&l| !l)
++            .map_or(0, |i| i as u32 + 1)
++            .max(if loc.localized.is_empty() {
++                fc.num_cells
++            } else {
++                0
++            });
++        // The function-level half of the lean call path's conditions (see
++        // `RegProto::lean`); the translator judged the code.
++        let reg = reg.map(|mut r| {
++            if cells_live != 0
++                || fc.uses_arguments
++                || fn_kernel.is_some()
++                || !matches!(
++                    fc.kind,
++                    FuncKind::Normal
++                        | FuncKind::Arrow
++                        | FuncKind::Method
++                        | FuncKind::Getter
++                        | FuncKind::Setter
++                )
++            {
++                r.lean = crate::reg::LEAN_NONE;
++            }
++            std::rc::Rc::new(r)
++        });
+         // Definition-site position for stack traces (0 = unknown: synthetic
+         // contexts, or a Compiler driven without its source text) — the
+         // fallback when a frame has no per-op position to resolve.
+@@ -2700,16 +2728,7 @@ impl Compiler {
+                 flags
+             },
+             stable_cells: fc.stable_cells.clone(),
+-            cells_live: loc
+-                .localized
+-                .iter()
+-                .rposition(|&l| !l)
+-                .map_or(0, |i| i as u32 + 1)
+-                .max(if loc.localized.is_empty() {
+-                    fc.num_cells
+-                } else {
+-                    0
+-                }),
++            cells_live,
+             localized: loc.localized,
+             this_cell: fc.this_cell,
+             inherit_home: fc.inherit_home,
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 8d1b503..34331f3 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3546,15 +3546,7 @@ impl Vm {
+             .skip(used)
+             .all(|v| matches!(v, Value::Undefined)));
+         let live = used.min(frame.locals.len());
+-        for slot in &mut frame.locals[..live] {
+-            // `put` releases a string/symbol/bigint and merely overwrites
+-            // anything else (objects are traced, not counted), so the common
+-            // leftovers — numbers, booleans, object handles — cost a tag
+-            // test and a store instead of a drop-glue call.
+-            if !matches!(slot, Value::Undefined) {
+-                Value::put(slot, Value::Undefined);
+-            }
+-        }
++        scrub_registers(&mut frame.locals[..live]);
+         if !frame.cells.is_empty() {
+             for cell in frame.cells.drain(..) {
+                 // A localized binding's slot is the shared placeholder (see
+@@ -3608,6 +3600,56 @@ impl Vm {
+         }
+     }
+ 
++    /// [`Vm::recycle_frame`] for a frame the register loop entered on its
++    /// lean path (`Frame::lean`): only the registers, the function, `this`
++    /// and the trace token were set, and the code could reach nothing else
++    /// but what its class names.
++    #[inline]
++    fn recycle_lean_frame(&mut self, mut frame: Box<Frame>, used: usize) {
++        if frame.lean == crate::reg::LEAN_FRAME {
++            if !frame.args.is_empty() {
++                frame.args.clear();
++            }
++            if !frame.handlers.is_empty() {
++                frame.handlers.clear();
++            }
++            if frame.pending_completion.is_some() {
++                frame.pending_completion = None;
++            }
++            if !frame.finally_parks.is_empty() {
++                frame.finally_parks.clear();
++            }
++            if !frame.enumerators.is_empty() {
++                frame.enumerators.clear();
++            }
++        }
++        debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
++        debug_assert!(matches!(frame.new_target, Value::Undefined));
++        debug_assert!(frame.handlers.is_empty() && frame.pending_completion.is_none());
++        debug_assert!(frame.finally_parks.is_empty() && frame.pending_throw.is_none());
++        debug_assert!(frame.pending_return.is_none() && frame.args.is_empty());
++        debug_assert!(frame.func_obj.is_none() && frame.dispose_scopes.is_empty());
++        debug_assert!(matches!(frame.completion, Value::Undefined));
++        debug_assert!(frame.enumerators.is_empty() && frame.with_scope.is_empty());
++        debug_assert!(!frame.skip_delegation_throw && frame.eval_vars.is_none());
++        debug_assert!(frame.priv_env.is_none());
++        debug_assert!(frame
++            .locals
++            .iter()
++            .skip(used)
++            .all(|v| matches!(v, Value::Undefined)));
++        let live = used.min(frame.locals.len());
++        scrub_registers(&mut frame.locals[..live]);
++        frame.func = self.dummy_bf.clone();
++        clear_value_slot(&mut frame.this);
++        frame.unwind_pos = None;
++        frame.trace_token = None;
++        frame.lean = 0;
++        // A lean frame came out of this pool, and the pool's cap exceeds
++        // any call depth, so there is room.
++        self.frame_pool.push(frame);
++    }
++
+     /// Pull a binding cell holding `v` from the pool, or allocate a fresh one.
+     pub(crate) fn take_cell(&mut self, v: Value) -> Rc<RefCell<Value>> {
+         match self.cell_pool.pop() {
+@@ -3697,6 +3739,7 @@ impl Vm {
+                 with_scope: Vec::new(),
+                 trace_token: None,
+                 skip_delegation_throw: false,
++                lean: 0,
+                 eval_vars: None,
+                 priv_env: None,
+             }),
+@@ -5827,7 +5870,11 @@ impl Vm {
+                     let token = frame.trace_token;
+                     let caller = self.gc_parked.pop().expect("parked caller frame");
+                     let callee = std::mem::replace(&mut frame, caller);
+-                    self.recycle_frame(callee);
++                    if callee.lean != 0 {
++                        self.recycle_lean_frame(callee, reg.num_regs as usize);
++                    } else {
++                        self.recycle_frame(callee);
++                    }
+                     self.gc_running_frames -= 1;
+                     depth -= 1;
+                     match outcome {
+@@ -6706,6 +6753,84 @@ impl Vm {
+                             // fixed for a run, so this is nearly always true).
+                             let same_loop =
+                                 (self.op_budget.is_some() || self.interrupt.is_some()) == COUNTING;
++                            // The lean entry (`RegProto::lean`): only what
++                            // the callee can use of its frame is set (a pooled
++                            // frame is blank otherwise) and only what it can
++                            // have touched is scrubbed when it leaves. A
++                            // closure that inherits a `with` or private-name
++                            // scope takes the ordinary entry, which seeds them.
++                            'lean: {
++                                let Some(creg) = bf.proto.get().reg.as_ref() else {
++                                    break 'lean;
++                                };
++                                if !(creg.lean != crate::reg::LEAN_NONE
++                                    && same_loop
++                                    && bf.captured_with.is_empty()
++                                    && bf.captured_priv_env.is_none()
++                                    && self.call_depth < self.max_call_depth
++                                    && !self.frame_pool.is_empty())
++                                {
++                                    break 'lean;
++                                }
++                                let direct = creg.direct_args.as_deref();
++                                // The argument loads a direct call skips are
++                                // paid for here (see `call_direct_reg`); a
++                                // budget that cannot cover them takes the
++                                // ordinary entry.
++                                if let (Some(budget), Some(_)) = (self.op_budget.as_mut(), direct) {
++                                    let units = u64::from(creg.direct_units);
++                                    if *budget < units {
++                                        break 'lean;
++                                    }
++                                    *budget -= units;
++                                }
++                                let Some(mut callee) = self.frame_pool.pop() else {
++                                    break 'lean;
++                                };
++                                self.call_depth += 1;
++                                if callee.locals.len() < REG_WINDOW {
++                                    callee.locals.resize(REG_WINDOW, Value::Undefined);
++                                }
++                                let (at, argc) = (*at as usize, *argc as usize);
++                                match direct {
++                                    Some(dsts) => {
++                                        for (i, dst) in dsts.iter().enumerate().take(argc) {
++                                            let v = std::mem::replace(
++                                                &mut regs[(at + i) & RM],
++                                                Value::Undefined,
++                                            );
++                                            Value::put(&mut callee.locals[*dst as usize & RM], v);
++                                        }
++                                        // A surplus argument is released.
++                                        for i in dsts.len()..argc {
++                                            Value::put(&mut regs[(at + i) & RM], Value::Undefined);
++                                        }
++                                        callee.ip = dsts.len();
++                                    }
++                                    None => {
++                                        for i in at..at + argc {
++                                            callee.args.push(std::mem::replace(
++                                                &mut regs[i & RM],
++                                                Value::Undefined,
++                                            ));
++                                        }
++                                        callee.ip = 0;
++                                    }
++                                }
++                                callee.trace_token = self.trace_enter(bf.proto.get());
++                                callee.lean = creg.lean;
++                                set_value_slot(&mut callee.this, this_v);
++                                callee.func = bf;
++                                frame.ip = pc;
++                                let caller = std::mem::replace(&mut frame, callee);
++                                self.gc_parked.push(caller);
++                                self.gc_running_frames += 1;
++                                depth += 1;
++                                if self.gc_due.get() && self.gc_block == 0 {
++                                    self.gc_safepoint(&frame);
++                                }
++                                continue 'frame;
++                            }
+                             match self.call_direct_reg(
+                                 &mut frame, *at, *argc, bf, func_v, this_v, same_loop,
+                             ) {
+@@ -10846,6 +10971,21 @@ fn set_value_slot(slot: &mut Value, v: Value) {
+     }
+ }
+ 
++/// Reset every register to `undefined`. A string, symbol or bigint is
++/// released; anything else is merely overwritten (objects are traced, not
++/// counted), so the common leftovers — numbers, booleans, object handles —
++/// cost a tag test and a store instead of a drop-glue call, and a slot that
++/// already holds `undefined` (most of them when a function returns) costs
++/// the tag test alone.
++#[inline(always)]
++fn scrub_registers(regs: &mut [Value]) {
++    for slot in regs {
++        if !matches!(slot, Value::Undefined) {
++            Value::put(slot, Value::Undefined);
++        }
++    }
++}
++
+ /// `*slot = Value::Undefined`, skipping the drop-glue call when it already is.
+ #[inline(always)]
+ fn clear_value_slot(slot: &mut Value) {
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index e714c42..21250c8 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1354,6 +1354,7 @@ impl Trace for Frame {
+             with_scope,
+             trace_token: _,
+             skip_delegation_throw: _,
++            lean: _,
+             eval_vars,
+             priv_env: _,
+         } = self;
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index ef59a68..2c6e49b 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -2359,6 +2359,7 @@ impl<'a> Decoder<'a> {
+             with_scope,
+             trace_token: None,
+             skip_delegation_throw: img.skip_delegation_throw,
++            lean: 0,
+             eval_vars: match &img.eval_vars {
+                 Some(o) => Some(self.obj(o)?),
+                 None => None,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 6c67210..8c9a8a1 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -149,6 +149,22 @@ pub struct RegProto {
+     /// their exact total before binding, and takes the ordinary entry when
+     /// the budget cannot cover it.
+     pub direct_args: Option<Box<[u16]>>,
++    /// The budget units of the argument loads a direct call skips (the sum
++    /// of their `costs`); 0 without `direct_args`.
++    pub direct_units: u32,
++    /// Whether, and how, the register loop may enter a call of this
++    /// function on its lean path, which sets up only what the function can
++    /// use of a frame and scrubs only what it can have touched (a pooled
++    /// frame is blank otherwise):
++    /// * [`LEAN_NONE`]: it may not. The function has cells, an `arguments`
++    ///   object or a function kernel (the compiler clears the class for
++    ///   those), or its code suspends or declares globals.
++    /// * [`LEAN_REGS`]: the code keeps to the registers, the function,
++    ///   `this` and `new.target`.
++    /// * [`LEAN_FRAME`]: it also uses the argument buffer, try-handlers
++    ///   with their parked completions, or for-in enumerators, which are
++    ///   cleared when it leaves.
++    pub lean: u8,
+     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
+     /// indexed by the op's `ic` payload. Same key-verified discipline as
+     /// [`crate::bytecode::FuncProto::ic`].
+@@ -1463,7 +1479,15 @@ pub fn regify(
+         .map(|&sip| (sip, rpc_at[sip as usize]))
+         .collect();
+     let direct_args = direct_args(&mut e.code, &kernel_resume);
++    let direct_units = direct_args
++        .as_deref()
++        .map_or(0, |d| e.costs[..d.len()].iter().sum());
++    // The leading argument loads are skipped by a direct call, so they do
++    // not count against the function.
++    let lean = lean_class(&e.code[direct_args.as_deref().map_or(0, <[u16]>::len)..]);
+     Some(RegProto {
++        direct_units,
++        lean,
+         code: e.code,
+         costs: e.costs.into_boxed_slice(),
+         num_regs: num_regs as u16,
+@@ -1474,7 +1498,57 @@ pub fn regify(
+     })
+ }
+ 
+-/// Mutable access to an op's branch target for the final remap.
++/// See [`RegProto::lean`].
++pub const LEAN_NONE: u8 = 0;
++/// See [`RegProto::lean`].
++pub const LEAN_REGS: u8 = 1;
++/// See [`RegProto::lean`].
++pub const LEAN_FRAME: u8 = 2;
++
++/// The [`RegProto::lean`] class of `code` (a function's ops after the
++/// argument loads a direct call skips). The function-level conditions are
++/// the compiler's to add.
++fn lean_class(code: &[ROp]) -> u8 {
++    let mut class = LEAN_REGS;
++    for op in code {
++        match op {
++            // Cells need a frame's cell vector; `arguments` needs the
++            // function object; a suspended frame leaves the loop whole;
++            // global declarations belong to scripts.
++            ROp::Arguments { .. }
++            | ROp::LoadCell { .. }
++            | ROp::StoreCell { .. }
++            | ROp::StoreCellChecked { .. }
++            | ROp::InitCell { .. }
++            | ROp::InitCellTdz { .. }
++            | ROp::IncCell { .. }
++            | ROp::LoadCellInit { .. }
++            | ROp::AddCellK { .. }
++            | ROp::ArithCellK { .. }
++            | ROp::CmpBrCellK { .. }
++            | ROp::Await { .. }
++            | ROp::DeclareGlobal { .. }
++            | ROp::CanDeclareGlobalFunc { .. }
++            | ROp::DefineGlobalFunc { .. } => return LEAN_NONE,
++            ROp::Arg { .. }
++            | ROp::RestArgs { .. }
++            | ROp::ArgsLength { .. }
++            | ROp::ArgsGet { .. }
++            | ROp::PushTryHandler { .. }
++            | ROp::PopTryHandler
++            | ROp::CompletionJump { .. }
++            | ROp::EnterFinally
++            | ROp::EndFinally
++            | ROp::IteratorClose { .. }
++            | ROp::ForInEnumerate { .. }
++            | ROp::ForInNext { .. }
++            | ROp::ForInPop => class = LEAN_FRAME,
++            _ => {}
++        }
++    }
++    class
++}
++
+ /// See [`RegProto::direct_args`].
+ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u16]>> {
+     let mut dsts = Vec::new();
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 3e5d7ef..1bff573 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -154,6 +154,11 @@ pub struct Frame {
+     /// completion propagates out of a `yield*` rather than being delegated to
+     /// the inner iterator's `throw`.
+     pub skip_delegation_throw: bool,
++    /// Nonzero while the frame runs a call the register loop entered on its
++    /// lean path: the function's `RegProto::lean` class, which says what of
++    /// the frame its code can have touched and so what leaving it scrubs.
++    /// Zero in every pooled, suspended or imaged frame.
++    pub lean: u8,
+     /// For functions containing direct `eval`: the object holding sloppy
+     /// eval-introduced `var`s (also pushed as the outermost with-scope, so
+     /// dynamic name ops and nested closures resolve them). `None` elsewhere.
+-- 
+2.43.0
+

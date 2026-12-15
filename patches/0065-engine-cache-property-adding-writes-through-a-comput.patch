@@ -1,0 +1,319 @@
+From 8b2eaccb11d34398cd8f3af1cd83e6c412d5883c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:11:57 +0000
+Subject: [PATCH] engine: cache property-adding writes through a computed
+ string key
+
+`dst[k] = v` that adds a property (object spread, copy loops, element
+factories) took the full [[Set]] path every time, about 1300
+instructions each, because a per-site cache cannot serve a site that
+sees many keys. A 256-entry table per VM, indexed by receiver shape and
+key, now remembers the transition and the prototype chain it was
+recorded against, exactly as the per-site add cache does for `o.k = v`.
+
+Console benchmark under the cache simulator (48 KiB D1, 2 MiB LL),
+before -> after:
+  instructions  22,282,577,959 -> 21,691,233,303  (-2.7%)
+  D1 misses        152,892,339 ->    156,007,201  (+2.0%)
+  LL data misses    18,169,965 ->     18,274,571  (+0.6%)
+CPU time of the whole series, 30 interleaved runs on a busy machine,
+median: 3649 ms -> 3447 ms; peak memory 123 MB -> 110 MB.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs     |  23 ++++++-
+ crates/chidori-js/src/gc.rs       |   3 +
+ crates/chidori-js/src/ic.rs       | 110 +++++++++++++++++++++++++++++-
+ crates/chidori-js/src/vm.rs       |   4 ++
+ crates/chidori-js/tests/shapes.rs |  61 +++++++++++++++++
+ 5 files changed, 195 insertions(+), 6 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 46f1441..8d1b503 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4989,12 +4989,29 @@ impl Vm {
+         // the chain can intervene, attributes and order are preserved) —
+         // the same condition `ic_set_prop`'s fast path relies on, resolved
+         // here with one own-map probe. `buckets[kind]++`'s write half.
++        //
++        // And when the key is ABSENT: a cached "this write appends the
++        // property" for the receiver's shape and this key (src/ic.rs) —
++        // the `props[name] = config[name]` copy loop. It is consulted
++        // first: an entry for (shape, key) says the shape lacks the key.
+         if let (Value::Object(o), Value::String(s)) = (obj, key_v) {
+             let mut b = o.borrow_mut();
+             if matches!(b.internal, Internal::Ordinary) {
+-                if let Some((_, _, prop)) = b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
+-                    if let (true, PropertyKind::Data { value: slot }) = (prop.writable, prop.kind) {
+-                        *slot = value.clone();
++                if self.keyed_add(&mut b, s, &value) {
++                    return Ok(value);
++                }
++                match b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
++                    Some((_, _, prop)) => {
++                        if let (true, PropertyKind::Data { value: slot }) =
++                            (prop.writable, prop.kind)
++                        {
++                            *slot = value.clone();
++                            return Ok(value);
++                        }
++                    }
++                    None => {
++                        drop(b);
++                        self.keyed_add_fill(o, s, value.clone(), strict)?;
+                         return Ok(value);
+                     }
+                 }
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 151879c..e714c42 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -866,6 +866,9 @@ impl Vm {
+             rec_calls: _,
+             forin_pool: _,
+             forin_hint: _,
++            // Shapes, a key and prototype-chain levels: no object is kept
++            // alive (a dictionary level is pinned by the epoch).
++            keyed_adds: _,
+             kernel_strs: _,
+             json_keys: _,
+         } = self;
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 5670db3..80792a2 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -266,6 +266,44 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
+     }
+ }
+ 
++/// A cached property-ADDING write through a computed string key
++/// (`props[name] = value`, the copy loop of an object spread or of an
++/// element factory): assigning `key` to a plain object at shape `from`
++/// appends it, moving the object to `to`, as long as the prototype chain is
++/// still `protos` (none of which holds the key). The per-site caches cannot
++/// hold this — one site sees many keys — so these live in one table per VM,
++/// indexed by shape and key ([`Vm::keyed_add`]).
++pub(crate) struct KeyedAdd {
++    from: Rc<crate::shape::Shape>,
++    key: JsString,
++    to: Rc<crate::shape::Shape>,
++    protos: Box<[ChainLevel]>,
++    epoch: u64,
++    has_dict: bool,
++}
++
++/// Entries in the keyed-add table (a power of two).
++const KEYED_ADDS: usize = 256;
++
++/// The table index for a write of `key` to an object at `shape`: the shape's
++/// address mixed with the key's length and its first and last bytes — cheap,
++/// and equal for equal keys however they are stored.
++#[inline]
++fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
++    let bytes = key.wtf8_bytes();
++    let n = bytes.len();
++    let mut h = n as u64;
++    if let (Some(head), Some(tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
++        h ^= u64::from_le_bytes(*head).rotate_left(7) ^ u64::from_le_bytes(*tail);
++    } else {
++        for &c in bytes {
++            h = (h << 8) | c as u64;
++        }
++    }
++    h ^= (Rc::as_ptr(shape) as usize as u64) >> 4;
++    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (KEYED_ADDS - 1)
++}
++
+ fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
+     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
+ }
+@@ -465,7 +503,7 @@ impl Vm {
+     ) -> Result<(), Value> {
+         let key = PropertyKey::Str(name.clone());
+         let base = Value::Object(*o);
+-        let plan = self.set_add_plan(o, &key, ic);
++        let plan = self.set_add_plan(o, &key, Some(ic));
+         if strict {
+             self.set_prop_strict(&base, &key, value)?;
+         } else {
+@@ -496,6 +534,72 @@ impl Vm {
+         Ok(())
+     }
+ 
++    /// `o[name] = value` for a plain object `o`, already mutably borrowed as
++    /// `b`, when a cached entry says the write appends the property.
++    /// `false` (nothing done) sends the write to [`Vm::keyed_add_fill`].
++    #[inline]
++    pub(crate) fn keyed_add(&self, b: &mut ObjectData, name: &JsString, value: &Value) -> bool {
++        if self.keyed_adds.is_empty() || !b.extensible {
++            return false;
++        }
++        let Some(shape) = b.own_shape() else {
++            return false;
++        };
++        let Some(e) = &self.keyed_adds[keyed_add_index(shape, name)] else {
++            return false;
++        };
++        Rc::ptr_eq(&e.from, shape)
++            && e.key == *name
++            && (!e.has_dict || e.epoch == dict_epoch())
++            && protos_match(b.proto.as_ref(), &e.protos)
++            && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
++    }
++
++    /// The miss path of [`Vm::keyed_add`]: perform the ordinary `[[Set]]`,
++    /// and when it turned out to be a plain append with nothing on the
++    /// prototype chain to consult, remember the transition.
++    #[cold]
++    #[inline(never)]
++    pub(crate) fn keyed_add_fill(
++        &mut self,
++        o: &JsObject,
++        name: &JsString,
++        value: Value,
++        strict: bool,
++    ) -> Result<(), Value> {
++        let key = PropertyKey::Str(name.clone());
++        let base = Value::Object(*o);
++        let plan = self.set_add_plan(o, &key, None);
++        if strict {
++            self.set_prop_strict(&base, &key, value)?;
++        } else {
++            self.set_prop(&base, &key, value)?;
++        }
++        if let Some((from, protos, dicts)) = plan {
++            let to = match o.borrow().own_shape() {
++                Some(s) if s.appends(&from, &key) => s.clone(),
++                _ => return Ok(()),
++            };
++            let has_dict = !dicts.is_empty();
++            for d in &dicts {
++                d.borrow_mut().watch_for_ic();
++            }
++            if self.keyed_adds.is_empty() {
++                self.keyed_adds.resize_with(KEYED_ADDS, || None);
++            }
++            let at = keyed_add_index(&from, name);
++            self.keyed_adds[at] = Some(KeyedAdd {
++                from,
++                key: name.clone(),
++                to,
++                protos: protos.into_boxed_slice(),
++                epoch: dict_epoch(),
++                has_dict,
++            });
++        }
++        Ok(())
++    }
++
+     /// The cacheable description of "assigning `key` to `o` appends an own
+     /// property": the receiver's current shape and its prototype chain, none
+     /// of whose levels holds the key. `None` when the write is anything else.
+@@ -503,9 +607,9 @@ impl Vm {
+         &self,
+         o: &JsObject,
+         key: &PropertyKey,
+-        ic: &IcEntry,
++        ic: Option<&IcEntry>,
+     ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
+-        if !key.as_str().is_some_and(plain_name) || !fillable(ic) {
++        if !key.as_str().is_some_and(plain_name) || !ic.is_none_or(fillable) {
+             return None;
+         }
+         let (from, mut cur) = {
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index cd2d539..3e5d7ef 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -577,6 +577,9 @@ pub struct Vm {
+     /// `&self`; fully re-verified at every use, cleared at `ForInPop` and
+     /// before cycle collection.
+     pub(crate) forin_hint: std::cell::Cell<Option<ForInHint>>,
++    /// Cached property-adding writes through a computed string key (see
++    /// [`crate::ic::KeyedAdd`]). Empty until the first such write.
++    pub(crate) keyed_adds: Vec<Option<crate::ic::KeyedAdd>>,
+     /// Pinned STRING bases for the active loop-kernel activation (mirrors
+     /// `kernel_objs`); cleared after every activation so the pool never
+     /// extends a string's lifetime.
+@@ -670,6 +673,7 @@ impl Vm {
+             rec_calls: Vec::new(),
+             forin_pool: Vec::new(),
+             forin_hint: std::cell::Cell::new(None),
++            keyed_adds: Vec::new(),
+             kernel_strs: Vec::new(),
+             json_keys: std::collections::HashMap::default(),
+             dummy_bf: Rc::new(BytecodeFunction {
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index 5122231..5804712 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -629,3 +629,64 @@ fn single_property_objects_behave_like_any_other() {
+         r#"780,80,2,B,C,abc,2,,0,again,got,got,2,2,true,{"a":2},{"a":2,"z":1},a,2,a,012345678910111213141516171819,5,{"v":2,"w":5},true,constructor,m,m,2,0,1,{"x":1},t,0,4,1,37"#
+     );
+ }
++
++/// `o[name] = value` that ADDS a property is answered from a cache keyed
++/// by shape and key. The cache must notice everything `[[Set]]` consults:
++/// setters and read-only properties appearing on the prototype chain,
++/// non-extensible receivers, differing prototypes, index-like keys, proxies.
++#[test]
++fn cached_keyed_adds_follow_ordinary_set() {
++    assert_eq!(
++        run(r#"
++            const out = [];
++            function copy(src) { const dst = {}; for (const k in src) dst[k] = src[k]; return dst; }
++            const srcs = [];
++            for (let i = 0; i < 30; i++) srcs.push({ alpha: i, beta: i + 1, gamma_long_property_name: i + 2, d: 'x' });
++            let acc = 0;
++            for (const s of srcs) { const c = copy(s); acc += c.alpha + c.beta + c.gamma_long_property_name; out.length || out.push(Object.keys(c).join('|')); }
++            out.push(acc);
++            // a setter appears on Object.prototype mid-way: cached adds must notice
++            function put(o, k, v) { o[k] = v; return o; }
++            for (let i = 0; i < 20; i++) put({}, 'zeta', i);
++            let seen = 0;
++            Object.defineProperty(Object.prototype, 'zeta', { set(v) { seen += v; }, configurable: true });
++            const z = put({}, 'zeta', 5);
++            out.push(seen, Object.keys(z).length);
++            delete Object.prototype.zeta;
++            out.push(Object.keys(put({}, 'zeta', 6)).join(''));
++            // read-only on the prototype
++            Object.defineProperty(Object.prototype, 'eta', { value: 1, writable: false, configurable: true });
++            for (let i = 0; i < 5; i++) out.push(Object.keys(put({}, 'eta', 2)).length);
++            delete Object.prototype.eta;
++            out.push(put({}, 'eta', 3).eta);
++            // non-extensible and frozen receivers
++            for (let i = 0; i < 20; i++) put({ a: 1 }, 'theta', i);
++            const ne = Object.preventExtensions({ a: 1 }); put(ne, 'theta', 1); out.push(Object.keys(ne).join(''));
++            const fr = Object.freeze({ a: 1 }); put(fr, 'theta', 1); out.push(Object.keys(fr).join(''));
++            out.push((function () { 'use strict'; try { put(Object.freeze({ a: 1 }), 'theta', 1); return 'no'; } catch (e) { return e.constructor.name; } })());
++            // class instances with a prototype setter for the key
++            class P { set iota(v) { this._i = v * 2; } }
++            for (let i = 0; i < 20; i++) put({}, 'iota', i);
++            const p = put(new P(), 'iota', 21); out.push(p._i, Object.keys(p).join(''));
++            // same key, objects whose prototype differs
++            const protoA = { kappa: 'inherited' }; const oa = Object.create(protoA);
++            for (let i = 0; i < 20; i++) put({}, 'kappa', i);
++            put(oa, 'kappa', 'own'); out.push(oa.kappa, protoA.kappa, Object.keys(oa).join(''));
++            // index-like and special keys go the long way
++            const ix = {}; put(ix, '3', 'three'); put(ix, 'length', 9); put(ix, '-0', 1); put(ix, 'b', 2); put(ix, '1', 'one');
++            out.push(Object.keys(ix).join(','));
++            const arr = []; put(arr, 'name', 'n'); put(arr, '0', 'zero'); out.push(arr.length, arr.name, arr[0]);
++            // proxy receiver / proxy prototype
++            let traps = 0; const px = new Proxy({}, { set(t, k, v) { traps++; t[k] = v; return true; } });
++            put(px, 'lambda', 1); const ch = Object.create(px); put(ch, 'lambda', 2); out.push(traps, Object.keys(ch).length);
++            // many distinct keys on one shape lineage, twice (second pass hits the cache)
++            function build(n) { const o = {}; for (let i = 0; i < n; i++) o['k' + i] = i; return o; }
++            const b1 = build(40), b2 = build(40); out.push(Object.keys(b1).length, b2.k39, JSON.stringify(build(3)));
++            // values survive GC-ish churn
++            const keep = []; for (let i = 0; i < 2000; i++) { const o = {}; o['name'] = 'n' + i; o['val'] = { i }; keep.push(o); }
++            out.push(keep[1999].name, keep[1234].val.i);
++            out.join(';')
++        "#),
++        r#"alpha|beta|gamma_long_property_name|d;1395;5;0;zeta;0;0;0;0;0;3;a;a;no;42;_i;own;inherited;kappa;1,3,length,-0,b;1;n;zero;2;0;40;39;{"k0":0,"k1":1,"k2":2};n1999;1234"#
++    );
++}
+-- 
+2.43.0
+

@@ -1,0 +1,352 @@
+From 9ce95269fb91fc6a583d572743137bb899765846 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:11:56 +0000
+Subject: [PATCH] engine: an inline-cache entry is 24 bytes; the rest is
+ allocated on first fill
+
+Every bytecode operand slot carries a cache entry, and most are never
+filled or only ever hit their single-shape fast path. The entry now
+holds just what that fast path reads (shape address, own slot, holder
+slot); the shape references that pin those addresses, the holder and
+the polymorphic lists move to a record allocated the first time the
+site caches anything.
+
+Console benchmark under the cache simulator (48 KiB D1, 2 MiB LL),
+before -> after:
+  instructions  22,238,086,152 -> 22,235,065,607
+  D1 misses        174,207,307 ->    162,553,472  (-6.7%)
+  LL data misses    19,233,944 ->     19,067,367  (-0.9%)
+  peak memory           112 MB ->         110 MB
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs  | 120 ++++++++++++++++++++++-------
+ crates/chidori-js/src/codecache.rs |  11 +--
+ crates/chidori-js/src/compiler.rs  |  11 +--
+ crates/chidori-js/src/exec.rs      |  16 ++--
+ crates/chidori-js/src/ic.rs        |  10 +--
+ crates/chidori-js/src/reg.rs       |  13 +---
+ 6 files changed, 106 insertions(+), 75 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index c6829f5..85aa25b 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -325,52 +325,96 @@ impl std::fmt::Debug for ObjTemplate {
+ }
+ 
+ /// One inline-cache entry (see [`FuncProto::ic`]). `own_slot` indexes the
+-/// RECEIVER's own property map; independently, `proto_slot` indexes `holder`
+-/// (the receiver's direct prototype as last seen). Two separate slots keep
+-/// the hot own-property hit path from ever touching the holder `RefCell`.
++/// RECEIVER's own property map; independently, `proto_slot` indexes the
++/// cached holder (the receiver's direct prototype as last seen).
+ ///
+-/// Layout (`repr(C)`): the five fields a hit reads come first and fill 32
+-/// contiguous bytes; the strong shape references and the polymorphic table
+-/// behind them are only read on a miss. Entries are read on every property
+-/// operation, so how many fit in the cache matters (measured: this order,
+-/// 88 -> 80 bytes, removed 2.5% of first-level cache misses).
+-#[derive(Debug, Default)]
++/// The entry itself is the 24 bytes a cached own-property read or write
++/// needs: the shape address to compare and the slot to use. Everything else
++/// a site may come to need — the strong shape references, the one-level
++/// prototype cache, the polymorphic tables — sits in [`IcCold`], allocated
++/// when the site first caches something. Entries are read on every property
++/// operation and there is one per site, so how many share a cache line
++/// matters (measured on the console benchmark; see the commit that
++/// introduced the split).
++#[derive(Debug)]
+ #[repr(C)]
+ pub struct IcEntry {
+-    /// The address of `own_shape`'s shape (0 when none), so a hit is one
+-    /// load and compare. The `Rc` below keeps the address from being
+-    /// reused while it is cached; the two are only ever set together
+-    /// ([`IcEntry::set_own_shape`]).
++    /// The address of the cached own shape (0 when none), so a hit is one
++    /// load and compare. [`IcCold::own_shape`] holds that shape strongly,
++    /// which keeps the address from being reused while it is cached; the
++    /// two are only ever set together ([`IcEntry::set_own_shape`]).
+     pub own_id: std::cell::Cell<usize>,
+-    /// As `own_id`, for `proto_shape`.
+-    pub proto_id: std::cell::Cell<usize>,
+     pub own_slot: std::cell::Cell<u32>,
+     pub proto_slot: std::cell::Cell<u32>,
+-    pub holder: std::cell::Cell<Option<crate::value::JsObject>>,
++    cold: std::cell::OnceCell<Box<IcCold>>,
++}
++
++/// The part of an inline-cache site that a cached own-property hit does not
++/// read (see [`IcEntry`]).
++#[derive(Default)]
++pub struct IcCold {
++    /// As [`IcEntry::own_id`], for `proto_shape`.
++    proto_id: std::cell::Cell<usize>,
++    holder: std::cell::Cell<Option<crate::value::JsObject>>,
+     /// The receiver's shape when `own_slot` was resolved (`None` when it was
+-    /// in dictionary mode). A pointer-identical CURRENT shape upgrades the
+-    /// hit check to one `Rc::ptr_eq` — no key compare, no probe. Holds the
+-    /// shape strongly: an IC pins at most one small key chain per site.
+-    pub own_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
++    /// in dictionary mode). Holds the shape strongly: an IC pins at most one
++    /// small key chain per site.
++    own_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
+     /// As `own_shape`, for the prototype holder's `proto_slot`.
+-    pub proto_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+-    /// Polymorphic caches for everything the monomorphic fields above do
+-    /// not cover; allocated on a site's first such access. See [`IcExt`].
+-    pub ext: std::cell::RefCell<Option<Box<IcExt>>>,
++    proto_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
++    /// Polymorphic caches for everything the monomorphic fields do not
++    /// cover. See [`IcExt`].
++    ext: std::cell::RefCell<IcExt>,
++}
++
++impl std::fmt::Debug for IcCold {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("IcCold")
++            .field("proto_id", &self.proto_id.get())
++            .field("ext", &self.ext)
++            .finish_non_exhaustive()
++    }
++}
++
++impl Default for IcEntry {
++    fn default() -> Self {
++        IcEntry::new()
++    }
+ }
+ 
+ impl IcEntry {
++    /// A fresh, empty entry.
++    #[inline]
++    pub fn new() -> IcEntry {
++        IcEntry {
++            own_id: std::cell::Cell::new(0),
++            own_slot: std::cell::Cell::new(u32::MAX),
++            proto_slot: std::cell::Cell::new(u32::MAX),
++            cold: std::cell::OnceCell::new(),
++        }
++    }
++    #[inline]
++    fn cold(&self) -> Option<&IcCold> {
++        self.cold.get().map(|c| &**c)
++    }
++    #[inline]
++    fn cold_or_init(&self) -> &IcCold {
++        self.cold.get_or_init(Default::default)
++    }
+     #[inline]
+     pub fn set_own_shape(&self, s: Option<Rc<crate::shape::Shape>>) {
+         self.own_id
+             .set(s.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize));
+-        *self.own_shape.borrow_mut() = s;
++        if s.is_some() || self.cold().is_some() {
++            self.cold_or_init().own_shape.set(s);
++        }
+     }
+     #[inline]
+     pub fn set_proto_shape(&self, s: Option<Rc<crate::shape::Shape>>) {
+-        self.proto_id
++        let cold = self.cold_or_init();
++        cold.proto_id
+             .set(s.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize));
+-        *self.proto_shape.borrow_mut() = s;
++        cold.proto_shape.set(s);
+     }
+     /// Whether `s` is the cached own shape.
+     #[inline(always)]
+@@ -379,7 +423,27 @@ impl IcEntry {
+     }
+     #[inline(always)]
+     pub fn proto_is(&self, s: &Rc<crate::shape::Shape>) -> bool {
+-        Rc::as_ptr(s) as usize == self.proto_id.get()
++        self.cold()
++            .is_some_and(|c| Rc::as_ptr(s) as usize == c.proto_id.get())
++    }
++    /// The cached one-level prototype holder, if any.
++    #[inline]
++    pub fn holder(&self) -> Option<crate::value::JsObject> {
++        self.cold().and_then(|c| c.holder.get())
++    }
++    #[inline]
++    pub fn set_holder(&self, h: Option<crate::value::JsObject>) {
++        self.cold_or_init().holder.set(h);
++    }
++    /// The site's polymorphic caches, if it has any.
++    #[inline]
++    pub fn ext(&self) -> Option<std::cell::Ref<'_, IcExt>> {
++        self.cold().map(|c| c.ext.borrow())
++    }
++    /// The site's polymorphic caches, for filling.
++    #[inline]
++    pub fn ext_mut(&self) -> std::cell::RefMut<'_, IcExt> {
++        self.cold_or_init().ext.borrow_mut()
+     }
+ }
+ 
+diff --git a/crates/chidori-js/src/codecache.rs b/crates/chidori-js/src/codecache.rs
+index 1863939..8cf2c4b 100644
+--- a/crates/chidori-js/src/codecache.rs
++++ b/crates/chidori-js/src/codecache.rs
+@@ -297,15 +297,6 @@ fn wire_decode(bytes: &[u8]) -> bincode::Result<FuncProto> {
+     wire().deserialize(bytes)
+ }
+ 
+-/// A fresh, empty inline-cache entry, as the compiler makes them.
+-fn empty_ic() -> IcEntry {
+-    IcEntry {
+-        own_slot: std::cell::Cell::new(u32::MAX),
+-        proto_slot: std::cell::Cell::new(u32::MAX),
+-        ..IcEntry::default()
+-    }
+-}
+-
+ #[derive(serde::Serialize, serde::Deserialize)]
+ enum StrWire {
+     Str(String),
+@@ -355,7 +346,7 @@ pub(crate) mod ic_len {
+         if n > MAX_LEN {
+             return Err(serde::de::Error::custom("inline-cache count out of range"));
+         }
+-        Ok((0..n).map(|_| empty_ic()).collect())
++        Ok((0..n).map(|_| IcEntry::new()).collect())
+     }
+ }
+ 
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index be9c380..3f1f06d 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2671,16 +2671,7 @@ impl Compiler {
+             reg,
+             ic: code
+                 .iter()
+-                .map(|_| crate::bytecode::IcEntry {
+-                    own_slot: std::cell::Cell::new(u32::MAX),
+-                    proto_slot: std::cell::Cell::new(u32::MAX),
+-                    holder: std::cell::Cell::new(None),
+-                    own_shape: std::cell::RefCell::new(None),
+-                    proto_shape: std::cell::RefCell::new(None),
+-                    own_id: std::cell::Cell::new(0),
+-                    proto_id: std::cell::Cell::new(0),
+-                    ext: std::cell::RefCell::new(None),
+-                })
++                .map(|_| crate::bytecode::IcEntry::new())
+                 .collect(),
+             code,
+             pos: pos.into_boxed_slice(),
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 4ee0672..2ddfe81 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4619,7 +4619,7 @@ impl Vm {
+                     // own props (nothing can shadow) and its CURRENT
+                     // direct proto is the cached holder.
+                     if b.own_is_empty() {
+-                        let holder = ic.holder.get();
++                        let holder = ic.holder();
+                         if let Some(h) = &holder {
+                             if b.proto.as_ref().is_some_and(|p| p.ptr_eq(h)) {
+                                 let hb = h.borrow();
+@@ -4655,8 +4655,8 @@ impl Vm {
+                     // shape, a getter) would otherwise pay a full — and
+                     // failing — own-property lookup on every visit before
+                     // reaching the entry that answers it.
+-                    let poly = match ic.ext.borrow().as_deref() {
+-                        Some(ext) => crate::ic::chain_lookup(o, ext),
++                    let poly = match ic.ext() {
++                        Some(ext) => crate::ic::chain_lookup(o, &ext),
+                         None => crate::ic::ChainHit::Miss,
+                     };
+                     match poly {
+@@ -4700,7 +4700,7 @@ impl Vm {
+                                         let holder_obj = *p;
+                                         ic.set_proto_shape(pb.own_shape().cloned());
+                                         drop(pb);
+-                                        ic.holder.set(Some(holder_obj));
++                                        ic.set_holder(Some(holder_obj));
+                                         return Ok(v);
+                                     }
+                                 }
+@@ -4717,8 +4717,8 @@ impl Vm {
+                 let hit = if poly_missed {
+                     crate::ic::ChainHit::Miss
+                 } else {
+-                    match ic.ext.borrow().as_deref() {
+-                        Some(ext) => crate::ic::chain_lookup(&start, ext),
++                    match ic.ext() {
++                        Some(ext) => crate::ic::chain_lookup(&start, &ext),
+                         None => crate::ic::ChainHit::Miss,
+                     }
+                 };
+@@ -4785,8 +4785,8 @@ impl Vm {
+                     }
+                     // Polymorphic entries (src/ic.rs): further shapes, and
+                     // cached transitions for writes that add the property.
+-                    if let Some(ext) = ic.ext.borrow().as_deref() {
+-                        if crate::ic::set_lookup(&mut b, ext, &value) {
++                    if let Some(ext) = ic.ext() {
++                        if crate::ic::set_lookup(&mut b, &ext, &value) {
+                             return Ok(value);
+                         }
+                     }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 8ab518a..e3d4677 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -250,8 +250,7 @@ fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
+ 
+ /// Run `f` on the site's extension if it may still take new entries.
+ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
+-    let mut slot = ic.ext.borrow_mut();
+-    let ext = slot.get_or_insert_with(Default::default);
++    let mut ext = ic.ext_mut();
+     if ext.fills >= IC_MAX_FILLS {
+         return;
+     }
+@@ -262,14 +261,11 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
+         ext.sets = Vec::new();
+         return;
+     }
+-    f(ext);
++    f(&mut ext);
+ }
+ 
+ fn fillable(ic: &IcEntry) -> bool {
+-    ic.ext
+-        .borrow()
+-        .as_ref()
+-        .is_none_or(|e| e.fills < IC_MAX_FILLS)
++    ic.ext().is_none_or(|e| e.fills < IC_MAX_FILLS)
+ }
+ 
+ fn push_chain(ic: &IcEntry, entry: ChainIc) {
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 5a3108c..6c67210 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1455,18 +1455,7 @@ pub fn regify(
+     if num_regs >= TAKE as u32 || num_regs as usize > REG_WINDOW {
+         return None;
+     }
+-    let ic = (0..e.ics)
+-        .map(|_| IcEntry {
+-            own_slot: std::cell::Cell::new(u32::MAX),
+-            proto_slot: std::cell::Cell::new(u32::MAX),
+-            holder: std::cell::Cell::new(None),
+-            own_shape: std::cell::RefCell::new(None),
+-            proto_shape: std::cell::RefCell::new(None),
+-            own_id: std::cell::Cell::new(0),
+-            proto_id: std::cell::Cell::new(0),
+-            ext: std::cell::RefCell::new(None),
+-        })
+-        .collect();
++    let ic = (0..e.ics).map(|_| IcEntry::new()).collect();
+     debug_assert_eq!(e.code.len(), e.costs.len());
+     debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
+     let kernel_resume: Vec<(u32, u32)> = kernel_resume_ips
+-- 
+2.43.0
+

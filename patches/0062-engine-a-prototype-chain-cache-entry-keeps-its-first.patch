@@ -1,0 +1,304 @@
+From 0df3dcf609a8188374a750d2c670cb1fd8177993 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:11:56 +0000
+Subject: [PATCH] engine: a prototype-chain cache entry keeps its first two
+ levels inline
+
+A polymorphic read entry boxed its list of chain levels, and the entries
+themselves sat in a separate list. The first entry now lives in the
+site's record and each entry holds its first two levels in place, so a
+method found on the receiver's prototype is checked without following
+either pointer. Also the base the next change builds on.
+
+Console benchmark under the cache simulator (48 KiB D1, 2 MiB LL),
+before -> after:
+  instructions  22,235,065,607 -> 22,240,269,133
+  D1 misses        162,553,472 ->    159,681,787  (-1.8%, at the edge of
+                                                   layout noise on its own)
+  LL data misses    19,067,367 ->     19,049,490
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |  65 ++++++++++++++++--
+ crates/chidori-js/src/ic.rs       | 106 ++++++++++++++++--------------
+ 2 files changed, 116 insertions(+), 55 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 85aa25b..4ab6f07 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -350,9 +350,14 @@ pub struct IcEntry {
+ }
+ 
+ /// The part of an inline-cache site that a cached own-property hit does not
+-/// read (see [`IcEntry`]).
++/// read (see [`IcEntry`]). `repr(C)`: the polymorphic caches come first, so
++/// that their inline first entry starts the allocation.
+ #[derive(Default)]
++#[repr(C)]
+ pub struct IcCold {
++    /// Polymorphic caches for everything the monomorphic fields do not
++    /// cover. See [`IcExt`].
++    ext: std::cell::RefCell<IcExt>,
+     /// As [`IcEntry::own_id`], for `proto_shape`.
+     proto_id: std::cell::Cell<usize>,
+     holder: std::cell::Cell<Option<crate::value::JsObject>>,
+@@ -362,9 +367,6 @@ pub struct IcCold {
+     own_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
+     /// As `own_shape`, for the prototype holder's `proto_slot`.
+     proto_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
+-    /// Polymorphic caches for everything the monomorphic fields do not
+-    /// cover. See [`IcExt`].
+-    ext: std::cell::RefCell<IcExt>,
+ }
+ 
+ impl std::fmt::Debug for IcCold {
+@@ -448,12 +450,20 @@ impl IcEntry {
+ }
+ 
+ /// The polymorphic part of an inline-cache site.
++///
++/// Layout (`repr(C)`): the first read-side entry is stored inline and comes
++/// first, so a site that settled on one outcome — a method found on the
++/// prototype of same-shaped receivers is the usual one — answers from this
++/// record alone, without following a pointer to an entry list.
+ #[derive(Default)]
++#[repr(C)]
+ pub struct IcExt {
+     /// Read-side entries: further receiver shapes, properties found any
+     /// number of levels up the prototype chain, getters, keys absent from
+     /// the whole chain, and receivers that are not plain objects
+-    /// (functions, arrays, primitives).
++    /// (functions, arrays, primitives). `chain0` is the first entry; it is
++    /// `None` exactly when there are no entries at all.
++    pub chain0: Option<ChainIc>,
+     pub chain: Vec<ChainIc>,
+     /// Write-side entries: further receiver shapes for in-place writes, and
+     /// shape transitions for writes that ADD a property.
+@@ -470,7 +480,7 @@ impl std::fmt::Debug for IcExt {
+         write!(
+             f,
+             "IcExt({} reads, {} writes)",
+-            self.chain.len(),
++            self.chain.len() + usize::from(self.chain0.is_some()),
+             self.sets.len()
+         )
+     }
+@@ -499,16 +509,57 @@ pub enum ChainLevel {
+ /// receiver, its wrapper prototype), `levels` are the objects walked, none
+ /// but the last holding the key. `slot` is the key's slot on the last level,
+ /// or [`ChainIc::ABSENT`] when the chain ends without it.
++///
++/// The first level is stored inline, and so is a lone second one: a lookup
++/// that ends on the receiver or on its direct prototype — nearly all of
++/// them — is checked without leaving the entry.
+ pub struct ChainIc {
+-    pub levels: Box<[ChainLevel]>,
++    pub first: ChainLevel,
++    pub rest: ChainRest,
+     pub slot: u32,
+     /// `value::dict_epoch()` at fill; checked only when `has_dict`.
+     pub epoch: u64,
+     pub has_dict: bool,
+ }
+ 
++/// The levels of a [`ChainIc`] after the first.
++pub enum ChainRest {
++    None,
++    One(ChainLevel),
++    Many(Box<[ChainLevel]>),
++}
++
++impl ChainRest {
++    #[inline]
++    pub fn as_slice(&self) -> &[ChainLevel] {
++        match self {
++            ChainRest::None => &[],
++            ChainRest::One(l) => std::slice::from_ref(l),
++            ChainRest::Many(ls) => ls,
++        }
++    }
++}
++
+ impl ChainIc {
+     pub const ABSENT: u32 = u32::MAX;
++
++    /// An entry for the walked `levels` (at least one).
++    pub fn new(levels: Vec<ChainLevel>, slot: u32, epoch: u64, has_dict: bool) -> ChainIc {
++        let mut it = levels.into_iter();
++        let first = it.next().expect("a lookup walks at least the start object");
++        let rest = match it.len() {
++            0 => ChainRest::None,
++            1 => ChainRest::One(it.next().expect("one left")),
++            _ => ChainRest::Many(it.collect()),
++        };
++        ChainIc {
++            first,
++            rest,
++            slot,
++            epoch,
++            has_dict,
++        }
++    }
+ }
+ 
+ /// A cached `[[Set]]` outcome for a plain-object receiver at shape `from`.
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index e3d4677..b72d5a3 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -123,50 +123,57 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+ /// Consult the read entries for a lookup starting at `start`.
+ #[inline]
+ pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
+-    if ext.chain.is_empty() {
++    let Some(first) = &ext.chain0 else {
+         return ChainHit::Miss;
+-    }
++    };
+     // The receiver is borrowed once; most entries are rejected by the
+     // pointer compare on their first level.
+     let sb = start.borrow();
+     let epoch = dict_epoch();
+-    'entries: for e in &ext.chain {
+-        if !level_ok(&e.levels[0], start, &sb) {
+-            continue;
++    match entry_lookup(first, start, &sb, epoch) {
++        ChainHit::Miss => {}
++        hit => return hit,
++    }
++    for e in &ext.chain {
++        match entry_lookup(e, start, &sb, epoch) {
++            ChainHit::Miss => {}
++            hit => return hit,
+         }
+-        if e.has_dict && e.epoch != epoch {
+-            continue;
++    }
++    ChainHit::Miss
++}
++
++/// Whether entry `e` answers a lookup starting at `start` (borrowed as
++/// `sb`), and with what.
++#[inline(always)]
++fn entry_lookup(e: &ChainIc, start: &JsObject, sb: &ObjectData, epoch: u64) -> ChainHit {
++    if !level_ok(&e.first, start, sb) {
++        return ChainHit::Miss;
++    }
++    if e.has_dict && e.epoch != epoch {
++        return ChainHit::Miss;
++    }
++    let rest = e.rest.as_slice();
++    if rest.is_empty() {
++        return read_slot(sb, e.slot);
++    }
++    let Some(mut cur) = sb.proto else {
++        return ChainHit::Miss;
++    };
++    let last = rest.len() - 1;
++    for (i, level) in rest.iter().enumerate() {
++        let b = cur.borrow();
++        if !level_ok(level, &cur, &b) {
++            return ChainHit::Miss;
+         }
+-        let last = e.levels.len() - 1;
+-        if last == 0 {
+-            match read_slot(&sb, e.slot) {
+-                ChainHit::Miss => continue,
+-                hit => return hit,
+-            }
++        if i == last {
++            return read_slot(&b, e.slot);
+         }
+-        let mut cur = match &sb.proto {
+-            Some(p) => *p,
+-            None => continue,
++        let Some(next) = b.proto else {
++            return ChainHit::Miss;
+         };
+-        for (i, level) in e.levels.iter().enumerate().skip(1) {
+-            let next = {
+-                let b = cur.borrow();
+-                if !level_ok(level, &cur, &b) {
+-                    continue 'entries;
+-                }
+-                if i == last {
+-                    match read_slot(&b, e.slot) {
+-                        ChainHit::Miss => continue 'entries,
+-                        hit => return hit,
+-                    }
+-                }
+-                match &b.proto {
+-                    Some(p) => *p,
+-                    None => continue 'entries,
+-                }
+-            };
+-            cur = next;
+-        }
++        drop(b);
++        cur = next;
+     }
+     ChainHit::Miss
+ }
+@@ -257,6 +264,7 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
+     ext.fills += 1;
+     if ext.fills == IC_MAX_FILLS {
+         // Megamorphic: stop paying for entries that keep missing.
++        ext.chain0 = None;
+         ext.chain = Vec::new();
+         ext.sets = Vec::new();
+         return;
+@@ -270,18 +278,28 @@ fn fillable(ic: &IcEntry) -> bool {
+ 
+ fn push_chain(ic: &IcEntry, entry: ChainIc) {
+     with_fillable(ic, |ext| {
++        let same = |o: &ChainIc| {
++            same_level(&o.first, &entry.first)
++                && same_levels(o.rest.as_slice(), entry.rest.as_slice())
++        };
+         if let Some(old) = ext
+-            .chain
++            .chain0
+             .iter_mut()
+-            .find(|o| same_levels(&o.levels, &entry.levels))
++            .chain(ext.chain.iter_mut())
++            .find(|o| same(o))
+         {
+             *old = entry;
+-        } else if ext.chain.len() < IC_WAYS {
++        } else if ext.chain0.is_none() {
++            ext.chain0 = Some(entry);
++        } else if ext.chain.len() + 1 < IC_WAYS {
+             ext.chain.push(entry);
+         } else {
+             let v = ext.victim as usize % IC_WAYS;
+             ext.victim = ext.victim.wrapping_add(1);
+-            ext.chain[v] = entry;
++            match v.checked_sub(1) {
++                None => ext.chain0 = Some(entry),
++                Some(i) => ext.chain[i] = entry,
++            }
+         }
+     });
+ }
+@@ -400,15 +418,7 @@ impl Vm {
+         for d in &dicts {
+             d.borrow_mut().watch_for_ic();
+         }
+-        push_chain(
+-            ic,
+-            ChainIc {
+-                levels: levels.into_boxed_slice(),
+-                slot,
+-                epoch: dict_epoch(),
+-                has_dict,
+-            },
+-        );
++        push_chain(ic, ChainIc::new(levels, slot, dict_epoch(), has_dict));
+         match hit {
+             ChainHit::Value(v) => Ok(v),
+             ChainHit::Getter(g) => self.call(g, receiver.clone(), &[]),
+-- 
+2.43.0
+

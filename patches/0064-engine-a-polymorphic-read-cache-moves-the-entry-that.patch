@@ -1,0 +1,131 @@
+From 753488a13be6412e20f696a019830550328989f0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 19:11:57 +0000
+Subject: [PATCH] engine: a polymorphic read cache moves the entry that
+ answered toward the front
+
+A site with many receiver shapes scanned its entries in fill order, so
+the shapes it sees most could sit at the end. A hit now swaps the entry
+one place forward, and a full list replaces its last entry rather than
+a rotating victim.
+
+Console benchmark under the cache simulator (48 KiB D1, 2 MiB LL),
+before -> after:
+  instructions  22,291,065,919 -> 22,282,577,959
+  D1 misses        158,114,409 ->    152,892,339  (-3.3%)
+  LL data misses    18,152,799 ->     18,169,965
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |  6 ++++++
+ crates/chidori-js/src/exec.rs     |  8 ++++----
+ crates/chidori-js/src/ic.rs       | 32 +++++++++++++++++++++----------
+ 3 files changed, 32 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 4ab6f07..22f0f05 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -442,6 +442,12 @@ impl IcEntry {
+     pub fn ext(&self) -> Option<std::cell::Ref<'_, IcExt>> {
+         self.cold().map(|c| c.ext.borrow())
+     }
++    /// The site's polymorphic caches, if it has any, for a lookup that may
++    /// reorder them.
++    #[inline]
++    pub fn ext_reorder(&self) -> Option<std::cell::RefMut<'_, IcExt>> {
++        self.cold().map(|c| c.ext.borrow_mut())
++    }
+     /// The site's polymorphic caches, for filling.
+     #[inline]
+     pub fn ext_mut(&self) -> std::cell::RefMut<'_, IcExt> {
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index a158f3c..46f1441 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4655,8 +4655,8 @@ impl Vm {
+                     // shape, a getter) would otherwise pay a full — and
+                     // failing — own-property lookup on every visit before
+                     // reaching the entry that answers it.
+-                    let poly = match ic.ext() {
+-                        Some(ext) => crate::ic::chain_lookup(o, &ext),
++                    let poly = match ic.ext_reorder() {
++                        Some(mut ext) => crate::ic::chain_lookup(o, &mut ext),
+                         None => crate::ic::ChainHit::Miss,
+                     };
+                     match poly {
+@@ -4717,8 +4717,8 @@ impl Vm {
+                 let hit = if poly_missed {
+                     crate::ic::ChainHit::Miss
+                 } else {
+-                    match ic.ext() {
+-                        Some(ext) => crate::ic::chain_lookup(&start, &ext),
++                    match ic.ext_reorder() {
++                        Some(mut ext) => crate::ic::chain_lookup(&start, &mut ext),
+                         None => crate::ic::ChainHit::Miss,
+                     }
+                 };
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index b72d5a3..5670db3 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -121,8 +121,13 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+ }
+ 
+ /// Consult the read entries for a lookup starting at `start`.
++///
++/// The entries are searched in order, and one that answers moves a place
++/// toward the front: a site that sees many receiver shapes (a field read on
++/// every kind of tree node, say) still sees a few of them most of the time,
++/// and those end up being the first ones compared.
+ #[inline]
+-pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
++pub(crate) fn chain_lookup(start: &JsObject, ext: &mut IcExt) -> ChainHit {
+     let Some(first) = &ext.chain0 else {
+         return ChainHit::Miss;
+     };
+@@ -134,10 +139,20 @@ pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
+         ChainHit::Miss => {}
+         hit => return hit,
+     }
+-    for e in &ext.chain {
++    for (i, e) in ext.chain.iter().enumerate() {
+         match entry_lookup(e, start, &sb, epoch) {
+             ChainHit::Miss => {}
+-            hit => return hit,
++            hit => {
++                match i.checked_sub(1) {
++                    Some(prev) => ext.chain.swap(prev, i),
++                    None => {
++                        if let Some(first) = &mut ext.chain0 {
++                            std::mem::swap(first, &mut ext.chain[0]);
++                        }
++                    }
++                }
++                return hit;
++            }
+         }
+     }
+     ChainHit::Miss
+@@ -293,13 +308,10 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
+             ext.chain0 = Some(entry);
+         } else if ext.chain.len() + 1 < IC_WAYS {
+             ext.chain.push(entry);
+-        } else {
+-            let v = ext.victim as usize % IC_WAYS;
+-            ext.victim = ext.victim.wrapping_add(1);
+-            match v.checked_sub(1) {
+-                None => ext.chain0 = Some(entry),
+-                Some(i) => ext.chain[i] = entry,
+-            }
++        } else if let Some(last) = ext.chain.last_mut() {
++            // Full: hits move entries toward the front, so the last one is
++            // the one that has gone longest without answering.
++            *last = entry;
+         }
+     });
+ }
+-- 
+2.43.0
+
