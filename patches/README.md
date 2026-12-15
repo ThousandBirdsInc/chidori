@@ -60,6 +60,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0051 | Design phase 3b: the isolated worker's system-call filter denies executable memory (`mprotect`/`pkey_mprotect` with `PROT_EXEC`, anonymous executable `mmap`) | Two probes are killed by the filter; runtime tests 1149 passed, 0 failed |
 | 0052 | Lint fix for 0051 (a cast in the filter test) | Clippy clean across the workspace |
 | 0053 | Test fix: the 24-byte property-record assertion applies to the default build, not the experimental `jit` feature | `jit`-feature tests 242 passed, 0 failed (was 1 failing since 0047) |
+| 0054 | Design phase 3b: the checker requires a loop's out-of-budget exit to return at once; without it the budget counter could wrap and a loop outlive its budget | Hole found by the arm64 fuzzer; regression test added; all native-tier tests pass |
+| 0055 | Design phase 3b: arm64 emitter, checker and loader path for the native tier | Encodings equal LLVM's; 3,000 programs agree between arm64 (emulated) and x86-64 (native); ~120,000 mutants safe; cross-compiles; not run on arm64 hardware |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
