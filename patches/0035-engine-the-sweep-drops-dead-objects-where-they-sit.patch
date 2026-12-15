@@ -1,0 +1,81 @@
+From ea0760ab4f0726b92f07197b69ca1dd6b1b0d620 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 03:49:26 +0000
+Subject: [PATCH] engine: the sweep drops dead objects where they sit
+
+The sweep moved every dead object record into a side list before dropping
+it, a buffer of about 20 MB per collection on the console benchmark. Dead
+slots are now flagged free and taken off the object list first, then each
+one's contents are dropped in place, so no dead object counts as live while
+a destructor runs.
+
+Console benchmark full run, median of six: 4046 -> 3974 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/gc.rs | 45 +++++++++++++++++--------------------
+ 1 file changed, 21 insertions(+), 24 deletions(-)
+
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 8b1131d..18f9087 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -707,33 +707,30 @@ impl Vm {
+             }
+         }
+ 
+-        // Sweep. The dead objects' contents are moved out first and dropped
+-        // only after every dead slot has been emptied, so a destructor never
+-        // observes a half-swept heap.
+-        let mut dead: Vec<ObjectData> = Vec::new();
++        // Sweep, in two steps so that no dead object still counts as live
++        // while a destructor runs: first every unmarked slot leaves the
++        // object list and is flagged free, then each one's contents are
++        // dropped where they sit.
+         let mut freed: Vec<&'static GcBox> = Vec::new();
+-        {
+-            let mut lists = self.gc_lists.borrow_mut();
+-            lists.objects.retain(|o| {
+-                if o.0.mark.get() == epoch {
+-                    return true;
+-                }
+-                match o.0.cell.try_borrow_mut() {
+-                    Ok(mut b) => {
+-                        dead.push(std::mem::replace(&mut *b, ObjectData::dead()));
+-                        o.0.heap.set(HEAP_FREE);
+-                        freed.push(o.0);
+-                        true
+-                    }
+-                    // Still borrowed by someone: it stays (unmarked objects
+-                    // are reconsidered by the next collection).
+-                    Err(_) => true,
+-                }
+-            });
+-            lists.objects.retain(|o| o.0.is_live());
++        self.gc_lists.borrow_mut().objects.retain(|o| {
++            if o.0.mark.get() == epoch {
++                return true;
++            }
++            // Still borrowed by someone: it stays (unmarked objects are
++            // reconsidered by the next collection).
++            if o.0.cell.try_borrow_mut().is_err() {
++                return true;
++            }
++            o.0.heap.set(HEAP_FREE);
++            freed.push(o.0);
++            false
++        });
++        for slot in &freed {
++            if let Ok(mut b) = slot.cell.try_borrow_mut() {
++                *b = ObjectData::dead();
++            }
+         }
+         let swept = freed.len();
+-        drop(dead);
+         if swept > 0 {
+             // A dictionary-mode prototype cached by an inline cache may have
+             // been reclaimed; a new object in its slot must not match.
+-- 
+2.43.0
+

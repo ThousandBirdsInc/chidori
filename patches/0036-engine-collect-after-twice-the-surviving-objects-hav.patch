@@ -1,0 +1,55 @@
+From d4f947b86d5eaaf52e8ccc6891536beaf2ef4215 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 03:49:26 +0000
+Subject: [PATCH] engine: collect after twice the surviving objects have been
+ allocated
+
+A collection costs time in proportion to the objects that survive it. The
+trigger was re-armed at one allocation per survivor; it is now two, which
+on the console benchmark takes collections from 10 to 8 and collector time
+from about 8% to 6% of the run. Peak resident memory rose from 157 to
+167 MB in one measurement.
+
+Console benchmark full run, median of six: 3974 -> 3827 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/gc.rs | 10 ++++++++--
+ 1 file changed, 8 insertions(+), 2 deletions(-)
+
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 18f9087..af6c753 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -66,11 +66,17 @@ use crate::vm::{
+ };
+ 
+ /// Minimum allocations between automatic collections. The trigger is re-armed
+-/// to `max(GC_AUTO_FLOOR, live)` after every collection, so a collection
++/// to `max(GC_AUTO_FLOOR, GC_GROWTH * live)` after every collection, so a collection
+ /// (which is O(live)) happens at most once per that many allocations —
+ /// amortized O(1) work per allocation regardless of heap size.
+ pub(crate) const GC_AUTO_FLOOR: usize = 8192;
+ 
++/// Allocations allowed before the next automatic collection, as a multiple
++/// of the objects that survived the last one. A collection costs time in
++/// proportion to the survivors, so collector time per allocation falls as
++/// this rises, and the heap's high-water mark rises with it.
++const GC_GROWTH: usize = 2;
++
+ /// Slots allocated at a time when the free lists are empty.
+ const CHUNK: usize = 256;
+ 
+@@ -747,7 +753,7 @@ impl Vm {
+         self.gc_allocs_since_collect.set(0);
+         if self.gc_stress == 0 {
+             let live = self.gc_lists.borrow().objects.len();
+-            self.gc_auto_threshold.set(live.max(GC_AUTO_FLOOR));
++            self.gc_auto_threshold.set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
+         }
+         swept
+     }
+-- 
+2.43.0
+

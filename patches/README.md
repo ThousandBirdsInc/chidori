@@ -41,6 +41,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0032 | Design phase 2, specialised ops: compares written constant-first (`null === x`, as minifiers emit) fuse too, by comparing the other way round | About 5.6% faster wall time (median of six 4330 → 4088 ms) |
 | 0033 | Design phase 2, specialised ops: an assignment statement to an initialized local is written by the op that computes the value (no checked-store op, no move) | About 1.7% faster wall time, within noise (median of six 4035 → 3968 ms) |
 | 0034 | Fix to 0029: the dictionary property map is inline again (boxing it made every dead-slot placeholder allocate); object records are 120 bytes | 2.5% fewer instructions (5.939 → 5.789 G); median of six 3998 → 3944 ms |
+| 0035 | Design phase 2: the collector's sweep drops dead objects in place instead of copying each record to a side list first | Median of six 4046 → 3974 ms |
+| 0036 | Design phase 2: a collection is due after twice the surviving objects have been allocated (was once) | Collections 10 → 8; median of six 3974 → 3827 ms; peak memory 157 → 167 MB in one measurement |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
