@@ -193,7 +193,7 @@ fn install_weakmap(vm: &mut Vm) {
         |vm, _t, args| {
             let m = vm.alloc(ObjectData::new(
                 Some(vm.realm.weak_map_proto),
-                Internal::WeakMap(FxIndexMap::default()),
+                Internal::WeakMap(Box::new(FxIndexMap::default())),
             ));
             // AddEntriesFromIterable through the observable `set` method —
             // same shape as the Map constructor.
@@ -255,7 +255,7 @@ fn install_weakset(vm: &mut Vm) {
         |vm, _t, args| {
             let s = vm.alloc(ObjectData::new(
                 Some(vm.realm.weak_set_proto),
-                Internal::WeakSet(FxIndexMap::default()),
+                Internal::WeakSet(Box::new(FxIndexMap::default())),
             ));
             // Per-element calls through the observable `add` method.
             init_weak_entries(vm, &s, &arg(args, 0), "add", false)?;
@@ -305,7 +305,7 @@ fn install_map(vm: &mut Vm) {
         |vm, _t, args| {
             let m = vm.alloc(ObjectData::new(
                 Some(vm.realm.map_proto),
-                Internal::Map(FxIndexMap::default()),
+                Internal::Map(Box::new(FxIndexMap::default())),
             ));
             init_map_entries(vm, &m, &arg(args, 0))?;
             Ok(Value::Object(m))
@@ -345,7 +345,7 @@ fn install_map(vm: &mut Vm) {
         }
         let m = vm.alloc(ObjectData::new(
             Some(vm.realm.map_proto),
-            Internal::Map(map),
+            Internal::Map(Box::new(map)),
         ));
         Ok(Value::Object(m))
     });
@@ -483,7 +483,7 @@ fn install_set(vm: &mut Vm) {
         |vm, _t, args| {
             let s = vm.alloc(ObjectData::new(
                 Some(vm.realm.set_proto),
-                Internal::Set(FxIndexMap::default()),
+                Internal::Set(Box::new(FxIndexMap::default())),
             ));
             init_set_entries(vm, &s, &arg(args, 0))?;
             Ok(Value::Object(s))
@@ -913,7 +913,7 @@ fn new_set(vm: &mut Vm, values: Vec<Value>) -> Value {
     }
     Value::Object(vm.alloc(ObjectData::new(
         Some(vm.realm.set_proto),
-        Internal::Set(map),
+        Internal::Set(Box::new(map)),
     )))
 }
 

@@ -1399,7 +1399,7 @@ pub(crate) enum PropStorage {
         shape: Rc<crate::shape::Shape>,
         slots: Vec<Property>,
     },
-    Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
+    Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
 }
 
 thread_local! {
@@ -1673,7 +1673,7 @@ impl ObjectData {
                 for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
                     map.insert(k.clone(), p);
                 }
-                self.props = PropStorage::Dict(map);
+                self.props = PropStorage::Dict(Box::new(map));
             }
         }
         match &mut self.props {
@@ -2066,7 +2066,7 @@ impl ObjectData {
         if self.ic_watched {
             bump_dict_epoch();
         }
-        self.props = PropStorage::Dict(map);
+        self.props = PropStorage::Dict(Box::new(map));
     }
 
     /// Take every own property VALUE, leaving the storage empty (teardown /
@@ -2269,26 +2269,26 @@ pub enum Internal {
     Number(f64),
     StringObj(JsString),
     Symbol(JsSymbol),
-    Map(crate::fxhash::FxIndexMap<MapKey, Value>),
-    Set(crate::fxhash::FxIndexMap<MapKey, ()>),
+    Map(Box<crate::fxhash::FxIndexMap<MapKey, Value>>),
+    Set(Box<crate::fxhash::FxIndexMap<MapKey, ()>>),
     /// WeakMap/WeakSet. Our GC is reference-counting with no weak references, so
     /// these hold strong refs — observationally identical for all of Test262
     /// (which cannot force collection); only `WeakRef`/`FinalizationRegistry`
     /// expose collection and remain unsupported (determinism contract).
-    WeakMap(crate::fxhash::FxIndexMap<MapKey, Value>),
-    WeakSet(crate::fxhash::FxIndexMap<MapKey, ()>),
+    WeakMap(Box<crate::fxhash::FxIndexMap<MapKey, Value>>),
+    WeakSet(Box<crate::fxhash::FxIndexMap<MapKey, ()>>),
     /// Boxed: `PromiseData` is the largest inline payload (104 bytes) and
     /// promises are allocation-rare next to plain objects — boxing it (and
     /// `NamespaceData`) shrinks EVERY `ObjectData` by ~32 bytes.
     Promise(Box<crate::vm::PromiseData>),
-    Generator(crate::vm::GeneratorData),
+    Generator(Box<crate::vm::GeneratorData>),
     Date(f64),
     /// The `arguments` exotic object. For a MAPPED one (sloppy, simple
     /// parameter list) the vec aliases each index to its parameter's live
     /// cell (`None` = unmapped index); empty for unmapped arguments.
     Arguments(Vec<Option<Rc<RefCell<Value>>>>),
     /// A built-in iterator over an array/string/Map/Set.
-    Iterator(IterState),
+    Iterator(Box<IterState>),
     /// Raw byte buffer backing typed arrays / data views. `None` = detached.
     ArrayBuffer(Option<Vec<u8>>),
     /// A typed-array view onto an `ArrayBuffer`.
@@ -2601,9 +2601,9 @@ pub fn strict_equals_nonnumeric(a: &Value, b: &Value) -> bool {
 pub type NativeFn = Rc<dyn Fn(&mut crate::vm::Vm, Value, &[Value]) -> Result<Value, Value>>;
 
 pub enum FunctionInner {
-    Native(NativeFunction),
+    Native(Box<NativeFunction>),
     Bytecode(Rc<BytecodeFunction>),
-    Bound(BoundFunction),
+    Bound(Box<BoundFunction>),
 }
 
 pub struct NativeFunction {

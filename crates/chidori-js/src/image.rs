@@ -555,13 +555,13 @@ fn walk_internal(internal: &Internal, b: &mut Baseline, q: &mut VecDeque<JsObjec
             }
         }
         Internal::Map(m) | Internal::WeakMap(m) => {
-            for (k, v) in m {
+            for (k, v) in m.iter() {
                 walk_value(&k.0, b, q);
                 walk_value(v, b, q);
             }
         }
         Internal::Set(s) | Internal::WeakSet(s) => {
-            for (k, _) in s {
+            for (k, _) in s.iter() {
                 walk_value(&k.0, b, q);
             }
         }
@@ -1386,28 +1386,28 @@ impl<'a> Encoder<'a> {
             Internal::Symbol(s) => IntImg::Symbol(self.sym_ref(s)),
             Internal::Map(m) => {
                 let mut out = Vec::with_capacity(m.len());
-                for (k, v) in m {
+                for (k, v) in m.iter() {
                     out.push((self.value(&k.0)?, self.value(v)?));
                 }
                 IntImg::Map(out)
             }
             Internal::WeakMap(m) => {
                 let mut out = Vec::with_capacity(m.len());
-                for (k, v) in m {
+                for (k, v) in m.iter() {
                     out.push((self.value(&k.0)?, self.value(v)?));
                 }
                 IntImg::WeakMap(out)
             }
             Internal::Set(s) => {
                 let mut out = Vec::with_capacity(s.len());
-                for (k, _) in s {
+                for (k, _) in s.iter() {
                     out.push(self.value(&k.0)?);
                 }
                 IntImg::Set(out)
             }
             Internal::WeakSet(s) => {
                 let mut out = Vec::with_capacity(s.len());
-                for (k, _) in s {
+                for (k, _) in s.iter() {
                     out.push(self.value(&k.0)?);
                 }
                 IntImg::WeakSet(out)
@@ -2414,11 +2414,11 @@ impl<'a> Decoder<'a> {
                 for v in args {
                     bound_args.push(self.value(v)?);
                 }
-                Internal::Function(FunctionInner::Bound(BoundFunction {
+                Internal::Function(FunctionInner::Bound(Box::new(BoundFunction {
                     target: self.obj(target)?,
                     bound_this: self.value(this)?,
                     bound_args,
-                }))
+                })))
             }
             IntImg::Error => Internal::Error,
             IntImg::Boolean(b) => Internal::Boolean(*b),
@@ -2430,28 +2430,28 @@ impl<'a> Decoder<'a> {
                 for (k, v) in entries {
                     m.insert(MapKey(self.value(k)?), self.value(v)?);
                 }
-                Internal::Map(m)
+                Internal::Map(Box::new(m))
             }
             IntImg::WeakMap(entries) => {
                 let mut m = crate::fxhash::FxIndexMap::default();
                 for (k, v) in entries {
                     m.insert(MapKey(self.value(k)?), self.value(v)?);
                 }
-                Internal::WeakMap(m)
+                Internal::WeakMap(Box::new(m))
             }
             IntImg::Set(items) => {
                 let mut m = crate::fxhash::FxIndexMap::default();
                 for v in items {
                     m.insert(MapKey(self.value(v)?), ());
                 }
-                Internal::Set(m)
+                Internal::Set(Box::new(m))
             }
             IntImg::WeakSet(items) => {
                 let mut m = crate::fxhash::FxIndexMap::default();
                 for v in items {
                     m.insert(MapKey(self.value(v)?), ());
                 }
-                Internal::WeakSet(m)
+                Internal::WeakSet(Box::new(m))
             }
             IntImg::Promise(p) => {
                 let state = match &p.state {
@@ -2493,11 +2493,11 @@ impl<'a> Decoder<'a> {
                         result: self.obj(&req.result)?,
                     });
                 }
-                Internal::Generator(GeneratorData {
+                Internal::Generator(Box::new(GeneratorData {
                     state,
                     is_async: g.is_async,
                     queue,
-                })
+                }))
             }
             IntImg::Date(bits) => Internal::Date(f64::from_bits(*bits)),
             IntImg::Arguments(slots) => {
@@ -2510,7 +2510,7 @@ impl<'a> Decoder<'a> {
                 }
                 Internal::Arguments(out)
             }
-            IntImg::Iterator(it) => Internal::Iterator(IterState {
+            IntImg::Iterator(it) => Internal::Iterator(Box::new(IterState {
                 target: match &it.target {
                     Some(t) => Some(self.obj(t)?),
                     None => None,
@@ -2520,7 +2520,7 @@ impl<'a> Decoder<'a> {
                 index: it.index as usize,
                 kind: iter_kind_of(it.kind)?,
                 done: it.done,
-            }),
+            })),
             IntImg::ArrayBuffer(b) => Internal::ArrayBuffer(b.clone()),
             IntImg::TypedArray {
                 buffer,

@@ -900,7 +900,7 @@ impl Vm {
         };
         let obj = self.alloc(ObjectData::new(
             Some(self.realm.function_proto),
-            Internal::Function(FunctionInner::Native(nf)),
+            Internal::Function(FunctionInner::Native(Box::new(nf))),
         ));
         {
             let mut b = obj.borrow_mut();
@@ -950,7 +950,7 @@ impl Vm {
         };
         let obj = self.alloc(ObjectData::new(
             Some(self.realm.function_proto),
-            Internal::Function(FunctionInner::Native(nf)),
+            Internal::Function(FunctionInner::Native(Box::new(nf))),
         ));
         {
             let mut b = obj.borrow_mut();

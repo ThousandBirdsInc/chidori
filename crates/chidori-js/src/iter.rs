@@ -212,14 +212,14 @@ impl Vm {
     ) -> Value {
         Value::Object(self.alloc(ObjectData::new(
             Some(*proto),
-            Internal::Iterator(IterState {
+            Internal::Iterator(Box::new(IterState {
                 target,
                 string,
                 string_units: None,
                 index: 0,
                 kind,
                 done: false,
-            }),
+            })),
         )))
     }
 

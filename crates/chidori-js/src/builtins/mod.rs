@@ -252,7 +252,7 @@ fn install_restricted_properties(vm: &mut Vm) {
     };
     let tte = vm.alloc(ObjectData::new(
         Some(vm.realm.function_proto),
-        Internal::Function(FunctionInner::Native(nf)),
+        Internal::Function(FunctionInner::Native(Box::new(nf))),
     ));
     {
         let mut b = tte.borrow_mut();

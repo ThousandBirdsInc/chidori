@@ -664,7 +664,7 @@ impl Vm {
                     break;
                 };
                 if let Internal::WeakMap(m) = &b.internal {
-                    for (k, v) in m {
+                    for (k, v) in m.iter() {
                         let key_live = match &k.0 {
                             Value::Object(ko) => t.marked(*ko),
                             // Non-object keys (symbols) have no traced
@@ -1095,13 +1095,13 @@ impl Trace for Internal {
         match self {
             Internal::Array(v) => v.trace(t),
             Internal::Map(m) => {
-                for (k, v) in m {
+                for (k, v) in m.iter() {
                     t.value(&k.0);
                     t.value(v);
                 }
             }
             Internal::Set(s) => {
-                for (k, ()) in s {
+                for (k, ()) in s.iter() {
                     t.value(&k.0);
                 }
             }
@@ -1145,7 +1145,7 @@ impl Trace for Internal {
                     index: _,
                     kind: _,
                     done: _,
-                } = it;
+                } = &**it;
                 target.trace(t);
             }
             Internal::RegExpStringIterator(st) => {
@@ -1189,7 +1189,7 @@ impl Trace for Internal {
                         target,
                         bound_this,
                         bound_args,
-                    } = bound;
+                    } = &**bound;
                     t.obj(*target);
                     t.value(bound_this);
                     bound_args.trace(t);
@@ -1203,7 +1203,7 @@ impl Trace for Internal {
                         length: _,
                         func: _,
                         construct: _,
-                    } = nf;
+                    } = &**nf;
                 }
             },
             Internal::Promise(p) => {
@@ -1226,7 +1226,7 @@ impl Trace for Internal {
                     state,
                     is_async: _,
                     queue,
-                } = g;
+                } = &**g;
                 match state {
                     GeneratorState::SuspendedStart(fr) | GeneratorState::SuspendedYield(fr) => {
                         fr.trace(t);

@@ -85,11 +85,11 @@ impl Vm {
         };
         let gen = self.alloc(ObjectData::new(
             Some(proto),
-            Internal::Generator(GeneratorData {
+            Internal::Generator(Box::new(GeneratorData {
                 state,
                 is_async,
                 queue: std::collections::VecDeque::new(),
-            }),
+            })),
         ));
         Ok(Value::Object(gen))
     }

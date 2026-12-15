@@ -2181,11 +2181,11 @@ fn install_function(vm: &mut Vm) {
 
         let bound = vm.alloc(ObjectData::new(
             Some(vm.realm.function_proto),
-            Internal::Function(FunctionInner::Bound(BoundFunction {
+            Internal::Function(FunctionInner::Bound(Box::new(BoundFunction {
                 target,
                 bound_this,
                 bound_args,
-            })),
+            }))),
         ));
         {
             let mut b = bound.borrow_mut();
@@ -2250,12 +2250,13 @@ fn install_function(vm: &mut Vm) {
         )))
     });
     // Function.prototype itself is callable (returns undefined).
-    proto.borrow_mut().internal = Internal::Function(FunctionInner::Native(NativeFunction {
-        name: std::rc::Rc::from(""),
-        length: 0,
-        func: std::rc::Rc::new(|_vm, _t, _a| Ok(Value::Undefined)),
-        construct: None,
-    }));
+    proto.borrow_mut().internal =
+        Internal::Function(FunctionInner::Native(Box::new(NativeFunction {
+            name: std::rc::Rc::from(""),
+            length: 0,
+            func: std::rc::Rc::new(|_vm, _t, _a| Ok(Value::Undefined)),
+            construct: None,
+        })));
 
     let has_instance = vm.realm.symbol_has_instance.clone();
     let f = vm.new_native("[Symbol.hasInstance]", 1, |vm, this, args| {
