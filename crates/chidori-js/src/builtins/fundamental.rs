@@ -293,7 +293,7 @@ pub(crate) fn define_own_property(
             if let Some(v) = sync_value {
                 let k = PropertyKey::from_index(idx);
                 if let Some(p) = b.own_get_mut(&k) {
-                    if let PropertyKind::Data { value, .. } = &mut p.kind {
+                    if let PropertyKind::Data { value, .. } = p.kind {
                         *value = v;
                     }
                 }
@@ -378,7 +378,7 @@ fn define_own_property_inner(
     let (current, extensible, is_array) = {
         let b = obj.borrow();
         let cur = match b.own_get(key) {
-            Some(p) => Some(p.clone()),
+            Some(p) => Some(p.to_property()),
             None => array_exotic_current(&b, key).or_else(|| string_exotic_current(&b, key)),
         };
         (cur, b.extensible, matches!(b.internal, Internal::Array(_)))
@@ -403,7 +403,7 @@ fn define_own_property_inner(
                 idx >= len
                     && matches!(
                         b.own_get(&PropertyKey::str("length")),
-                        Some(Property {
+                        Some(PropRef {
                             kind: PropertyKind::Data { .. },
                             writable: false,
                             ..
@@ -1897,7 +1897,7 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
 pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option<Property> {
     let b = o.borrow();
     if let Some(p) = b.own_get(key) {
-        let mut p = p.clone();
+        let mut p = p.to_property();
         // Mapped arguments: the descriptor's value reads the parameter cell.
         if let Internal::Arguments(map) = &b.internal {
             if let Some(idx) = key.array_index() {

@@ -137,7 +137,7 @@ fn locale_internal(vm: &Vm, v: &Value) -> Option<String> {
         .borrow()
         .own_get(&PropertyKey::Sym(vm.realm.symbol_intl_locale.clone()))
     {
-        Some(Property {
+        Some(PropRef {
             kind:
                 PropertyKind::Data {
                     value: Value::String(s),
@@ -587,7 +587,7 @@ fn set_digit_options(
 /// Read a string field of the internal PluralRules record.
 fn rec_str(rec: &JsObject, key: &str) -> String {
     match rec.borrow().own_get(&PropertyKey::str(key)) {
-        Some(Property {
+        Some(PropRef {
             kind:
                 PropertyKind::Data {
                     value: Value::String(s),
@@ -602,7 +602,7 @@ fn rec_str(rec: &JsObject, key: &str) -> String {
 /// Read a numeric field of the internal PluralRules record (`None` if absent).
 fn rec_num(rec: &JsObject, key: &str) -> Option<u32> {
     match rec.borrow().own_get(&PropertyKey::str(key)) {
-        Some(Property {
+        Some(PropRef {
             kind:
                 PropertyKind::Data {
                     value: Value::Number(n),
@@ -621,7 +621,7 @@ fn plural_record(vm: &Vm, this: &Value) -> Option<JsObject> {
         .borrow()
         .own_get(&PropertyKey::Sym(vm.realm.symbol_intl_plural_rules.clone()))
     {
-        Some(Property {
+        Some(PropRef {
             kind:
                 PropertyKind::Data {
                     value: Value::Object(rec),
@@ -977,7 +977,7 @@ fn nf_record(vm: &Vm, this: &Value) -> Option<JsObject> {
     match o.borrow().own_get(&PropertyKey::Sym(
         vm.realm.symbol_intl_number_format.clone(),
     )) {
-        Some(Property {
+        Some(PropRef {
             kind:
                 PropertyKind::Data {
                     value: Value::Object(rec),

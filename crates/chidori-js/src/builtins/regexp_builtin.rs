@@ -209,9 +209,9 @@ fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
 /// `@@replace` (first and last in pin order) are data properties, the rest
 /// are accessors and it is their getter. A member that changed kind does not
 /// count, even if it holds the same function.
-fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
+fn prop_target(prop: PropRef<'_>, pin_index: usize) -> Option<JsObject> {
     let accessor = pin_index != 0 && pin_index != PRISTINE_KEYS.len();
-    match &prop.kind {
+    match prop.kind {
         PropertyKind::Data {
             value: Value::Object(f),
             ..
@@ -237,7 +237,7 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
             return None;
         }
         match b.own_get(&PropertyKey::str("lastIndex"))? {
-            Property {
+            PropRef {
                 kind:
                     PropertyKind::Data {
                         value: Value::Number(n),

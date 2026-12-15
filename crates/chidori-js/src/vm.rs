@@ -836,7 +836,7 @@ impl Vm {
             }
         };
         let mut slots = Vec::with_capacity(tpl.map.len());
-        slots.extend(values.map(Property::data));
+        slots.extend(values.map(|value| PropertyKind::Data { value }));
         debug_assert_eq!(slots.len(), tpl.map.len(), "template arity");
         self.alloc(ObjectData::new_shaped_with(
             Some(self.realm.object_proto),
@@ -1119,7 +1119,7 @@ impl Vm {
         let Some(prop) = b.own_get_mut(&crate::value::StrKeyRef("stack")) else {
             return;
         };
-        let PropertyKind::Data { value, .. } = &mut prop.kind else {
+        let PropertyKind::Data { value, .. } = prop.kind else {
             return;
         };
         let Value::String(s) = &*value else { return };
@@ -1796,18 +1796,18 @@ impl Vm {
             let accessor = {
                 let b = cur.borrow();
                 match b.own_get(key) {
-                    Some(Property {
+                    Some(PropRef {
                         kind: PropertyKind::Accessor(acc),
                         ..
                     }) => Some(acc.set.map(Value::Object)),
-                    Some(Property {
+                    Some(PropRef {
                         kind: PropertyKind::Data { .. },
                         writable,
                         ..
                     }) => {
                         if cur.same(&obj) {
                             // own data property: overwrite if writable
-                            if *writable {
+                            if writable {
                                 None // handled below by direct set
                             } else if strict {
                                 return Err(self.throw_type(&format!(
@@ -1819,7 +1819,7 @@ impl Vm {
                             }
                         } else {
                             // inherited data property: shadow on receiver if writable
-                            if *writable {
+                            if writable {
                                 break;
                             } else if strict {
                                 return Err(self.throw_type(&format!(
@@ -1962,7 +1962,7 @@ impl Vm {
         // A non-writable `length` marker blocks index writes past the end.
         let len_not_writable = matches!(
             b.own_get(&PropertyKey::str("length")),
-            Some(Property {
+            Some(PropRef {
                 kind: PropertyKind::Data { .. },
                 writable: false,
                 ..
@@ -2028,7 +2028,7 @@ impl Vm {
         }
         let mut ok = true;
         match b.own_get_mut(key) {
-            Some(p) => match &mut p.kind {
+            Some(p) => match p.kind {
                 PropertyKind::Data { value: slot } => {
                     if p.writable {
                         *slot = value;

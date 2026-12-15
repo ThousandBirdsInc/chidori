@@ -87,7 +87,7 @@ use crate::typed_array::ARRAY_BUFFER_MAX_SLOT as AB_MAX;
 /// The resizable max for a buffer, or `None` when it is fixed-length.
 fn ab_max_byte_length(o: &JsObject) -> Option<usize> {
     match o.borrow().own_get(&PropertyKey::str(AB_MAX)) {
-        Some(Property {
+        Some(PropRef {
             kind:
                 PropertyKind::Data {
                     value: Value::Number(n),

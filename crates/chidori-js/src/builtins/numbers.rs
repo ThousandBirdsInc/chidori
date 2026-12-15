@@ -1541,7 +1541,7 @@ impl<'a> JsonParser<'a> {
     /// replace/demote edges as `ObjectData::own_insert`.
     fn parse_object_members(&mut self, vm: &mut Vm) -> Result<Value, Value> {
         let mut shape = vm.realm.shape_root.clone();
-        let mut slots: Vec<Property> = Vec::with_capacity(8);
+        let mut slots: Vec<PropertyKind> = Vec::with_capacity(8);
         let mut dict: Option<crate::fxhash::FxIndexMap<PropertyKey, Property>> = None;
         let mut on_path = true;
         let mut has_idx_keys = false;
@@ -1558,9 +1558,9 @@ impl<'a> JsonParser<'a> {
             self.pos += 1;
             has_idx_keys |= key.array_index().is_some();
             let v = self.parse_value(vm)?;
-            let prop = Property::data(v);
+            let prop = PropertyKind::Data { value: v };
             if let Some(map) = &mut dict {
-                map.insert(key, prop);
+                map.insert(key, Property::from_parts(prop, crate::shape::ATTR_DEFAULT));
             } else {
                 let cursor_hit = on_path
                     .then(|| self.shape_paths[self.depth - 1].get(slots.len()))
@@ -1586,9 +1586,12 @@ impl<'a> JsonParser<'a> {
                         Default::default(),
                     );
                     for (k, p) in shape.keys_in_order().into_iter().zip(slots.drain(..)) {
-                        map.insert(k.clone(), p);
+                        map.insert(
+                            k.clone(),
+                            Property::from_parts(p, crate::shape::ATTR_DEFAULT),
+                        );
                     }
-                    map.insert(key, prop);
+                    map.insert(key, Property::from_parts(prop, crate::shape::ATTR_DEFAULT));
                     dict = Some(map);
                 }
             }

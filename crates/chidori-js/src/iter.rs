@@ -363,7 +363,7 @@ impl Vm {
                                             None
                                         } else {
                                             tb.own_get(&PropertyKey::from_index(idx as u32))
-                                                .cloned()
+                                                .map(|p| p.to_property())
                                         };
                                         if idx < len
                                             && matches!(

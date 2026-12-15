@@ -285,7 +285,7 @@ fn reflect_get(
                     }
                 }
             }
-            b.own_get(key).cloned()
+            b.own_get(key).map(|p| p.to_property())
         };
         match found {
             Some(prop) => match prop.kind {

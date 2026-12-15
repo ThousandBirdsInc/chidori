@@ -65,7 +65,7 @@ impl Vm {
         let proto = {
             let own = func_obj.borrow();
             match own.own_get(&PropertyKey::str("prototype")) {
-                Some(Property {
+                Some(PropRef {
                     kind:
                         PropertyKind::Data {
                             value: Value::Object(p),

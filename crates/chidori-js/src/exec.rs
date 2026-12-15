@@ -558,7 +558,7 @@ impl Vm {
             let g = self.realm.global.borrow();
             let math_ok = matches!(
                 g.own_get(&crate::value::StrKeyRef("Math")),
-                Some(Property {
+                Some(PropRef {
                     kind: PropertyKind::Data { value: Value::Object(o), .. },
                     ..
                 }) if o.ptr_eq(canon)
@@ -571,7 +571,7 @@ impl Vm {
         used.iter().all(|k| {
             matches!(
                 mb.own_get(&crate::value::StrKeyRef(k.name())),
-                Some(Property {
+                Some(PropRef {
                     kind: PropertyKind::Data { value: Value::Object(o), .. },
                     ..
                 }) if o.ptr_eq(&self.realm.math_kernel[*k as usize])
@@ -592,7 +592,7 @@ impl Vm {
         };
         matches!(
             self.realm.array_proto.borrow().own_get(&crate::value::StrKeyRef(name)),
-            Some(Property {
+            Some(PropRef {
                 kind: PropertyKind::Data { value: Value::Object(o), .. },
                 ..
             }) if o.ptr_eq(canon)
@@ -614,7 +614,7 @@ impl Vm {
                 .string_proto
                 .borrow()
                 .own_get(&crate::value::StrKeyRef("charCodeAt")),
-            Some(Property {
+            Some(PropRef {
                 kind: PropertyKind::Data { value: Value::Object(o), .. },
                 ..
             }) if o.ptr_eq(canon)
@@ -901,14 +901,14 @@ impl Vm {
                     if let Some((
                         idx,
                         _,
-                        Property {
+                        PropRef {
                             kind: PropertyKind::Data { value },
                             writable,
                             ..
                         },
                     )) = b.own_get_full(&PropertyKey::str(&p.key))
                     {
-                        if matches!(value, Value::Number(_)) && (!p.store || *writable) {
+                        if matches!(value, Value::Number(_)) && (!p.store || writable) {
                             let id = (o.ptr_id(), idx as u32);
                             if !prop_ids.contains(&id) {
                                 prop_ids.push(id);
@@ -998,7 +998,7 @@ impl Vm {
                     match b.own_get_index(prop_slots[i] as usize) {
                         Some((
                             _,
-                            Property {
+                            PropRef {
                                 kind:
                                     PropertyKind::Data {
                                         value: Value::Number(n),
@@ -1067,7 +1067,7 @@ impl Vm {
                         crate::bytecode::KCalleeSrc::Global(name) => {
                             let g = self.realm.global.borrow();
                             match g.own_get(&PropertyKey::str(name)) {
-                                Some(Property {
+                                Some(PropRef {
                                     kind:
                                         PropertyKind::Data {
                                             value: Value::Object(o),
@@ -2394,7 +2394,7 @@ impl Vm {
                     g.own_get_index(c.slot as usize),
                     Some((
                         k,
-                        Property {
+                        PropRef {
                             kind: PropertyKind::Data { value: Value::Object(o), .. },
                             ..
                         },
@@ -2514,7 +2514,7 @@ impl Vm {
                                 Some((
                                     slot,
                                     key,
-                                    Property {
+                                    PropRef {
                                         kind:
                                             PropertyKind::Data {
                                                 value: Value::Object(o),
@@ -2558,7 +2558,7 @@ impl Vm {
                             Some((
                                 slot,
                                 key,
-                                Property {
+                                PropRef {
                                     kind:
                                         PropertyKind::Data {
                                             value: Value::Object(o),
@@ -4590,17 +4590,17 @@ impl Vm {
                     if is_ord {
                         // Shape-verified hit (docs §3.3): one `Rc::ptr_eq`
                         // replaces the key compare + probe — shape identity
-                        // pins the key at every slot; only the property KIND
-                        // can differ (attributes live per-object), checked
-                        // as before. Dictionary-mode receivers keep the
+                        // pins the key (and its attributes) at every slot;
+                        // only the property KIND can differ, checked as
+                        // before. Dictionary-mode receivers keep the
                         // key-verified slot hint unchanged.
                         let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
                         if shape_ok {
-                            if let Some(prop) = b.own_prop_at(ic.own_slot.get() as usize) {
-                                if let PropertyKind::Data { value, .. } = &prop.kind {
-                                    let v = value.clone();
-                                    return Ok(v);
-                                }
+                            if let Some(PropertyKind::Data { value, .. }) =
+                                b.own_kind_at(ic.own_slot.get() as usize)
+                            {
+                                let v = value.clone();
+                                return Ok(v);
                             }
                         } else if b.own_shape().is_none() {
                             if let Some((PropertyKey::Str(k), prop)) =
@@ -4628,12 +4628,11 @@ impl Vm {
                                 // compare when the holder is shaped.
                                 let shape_ok = hb.own_shape().is_some_and(|s| ic.proto_is(s));
                                 if shape_ok {
-                                    if let Some(prop) = hb.own_prop_at(ic.proto_slot.get() as usize)
+                                    if let Some(PropertyKind::Data { value, .. }) =
+                                        hb.own_kind_at(ic.proto_slot.get() as usize)
                                     {
-                                        if let PropertyKind::Data { value, .. } = &prop.kind {
-                                            let v = value.clone();
-                                            return Ok(v);
-                                        }
+                                        let v = value.clone();
+                                        return Ok(v);
                                     }
                                 } else if hb.own_shape().is_none() {
                                     if let Some((PropertyKey::Str(k), prop)) =
@@ -4757,17 +4756,18 @@ impl Vm {
             if let Some(ic) = ic {
                 let mut b = o.borrow_mut();
                 if matches!(b.internal, Internal::Ordinary) {
-                    // Shape-verified write (docs §3.3): pointer compare, then
-                    // the same writable-data-kind check as before.
+                    // Shape-verified write (docs §3.3): a pointer compare.
+                    // The site only ever records a WRITABLE data property,
+                    // and a shape fixes its keys' attributes, so the shape
+                    // match stands for the writable check; the slot is
+                    // still checked to hold a value and not an accessor.
                     let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
                     if shape_ok {
-                        if let Some(prop) = b.own_prop_at_mut(ic.own_slot.get() as usize) {
-                            if let (true, PropertyKind::Data { value: slot }) =
-                                (prop.writable, &mut prop.kind)
-                            {
-                                Value::put(slot, value.clone());
-                                return Ok(value);
-                            }
+                        if let Some(PropertyKind::Data { value: slot }) =
+                            b.own_shaped_kind_at_mut(ic.own_slot.get() as usize)
+                        {
+                            Value::put(slot, value.clone());
+                            return Ok(value);
                         }
                     } else if b.own_shape().is_none() {
                         if let Some((PropertyKey::Str(k), prop)) =
@@ -4775,7 +4775,7 @@ impl Vm {
                         {
                             if k == name {
                                 if let (true, PropertyKind::Data { value: slot }) =
-                                    (prop.writable, &mut prop.kind)
+                                    (prop.writable, prop.kind)
                                 {
                                     Value::put(slot, value.clone());
                                     return Ok(value);
@@ -4798,7 +4798,7 @@ impl Vm {
                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
                         absent = false;
                         if let (true, PropertyKind::Data { value: slot }) =
-                            (prop.writable, &mut prop.kind)
+                            (prop.writable, prop.kind)
                         {
                             Value::put(slot, value.clone());
                             match new_shape {
@@ -4875,7 +4875,7 @@ impl Vm {
                     let b = o.borrow();
                     if b.own_shape().is_some_and(|sh| Rc::ptr_eq(sh, &h.shape)) {
                         if let Some(PropertyKind::Data { value, .. }) =
-                            b.own_prop_at(h.slot as usize).map(|p| &p.kind)
+                            b.own_kind_at(h.slot as usize)
                         {
                             let v = value.clone();
                             drop(b);
@@ -4993,9 +4993,7 @@ impl Vm {
             let mut b = o.borrow_mut();
             if matches!(b.internal, Internal::Ordinary) {
                 if let Some((_, _, prop)) = b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
-                    if let (true, PropertyKind::Data { value: slot }) =
-                        (prop.writable, &mut prop.kind)
-                    {
+                    if let (true, PropertyKind::Data { value: slot }) = (prop.writable, prop.kind) {
                         *slot = value.clone();
                         return Ok(value);
                     }
@@ -5026,10 +5024,8 @@ impl Vm {
             if ic.proto_slot.get() == lexicals {
                 let b = g.borrow();
                 if b.own_shape().is_some_and(|s| ic.own_is(s)) {
-                    if let Some(Property {
-                        kind: PropertyKind::Data { value, .. },
-                        ..
-                    }) = b.own_prop_at(ic.own_slot.get() as usize)
+                    if let Some(PropertyKind::Data { value, .. }) =
+                        b.own_kind_at(ic.own_slot.get() as usize)
                     {
                         return Ok(value.clone());
                     }
@@ -5078,7 +5074,7 @@ impl Vm {
                 Some((
                     idx,
                     _,
-                    Property {
+                    PropRef {
                         kind: PropertyKind::Data { value, .. },
                         ..
                     },
@@ -5226,7 +5222,7 @@ impl Vm {
             // script-created `var`) may not be shadowed by a lexical.
             let restricted = matches!(
                 g.borrow().own_get(&PropertyKey::str(name)),
-                Some(Property {
+                Some(PropRef {
                     configurable: false,
                     ..
                 })
@@ -5343,7 +5339,7 @@ impl Vm {
                 },
             );
         } else if let Some(p) = b.own_get_mut(&key) {
-            if let PropertyKind::Data { value: slot, .. } = &mut p.kind {
+            if let PropertyKind::Data { value: slot, .. } = p.kind {
                 *slot = value;
             }
         }
@@ -6508,10 +6504,8 @@ impl Vm {
                                 if matches!(b.internal, Internal::Ordinary)
                                     && b.own_shape().is_some_and(|s| site.own_is(s))
                                 {
-                                    if let Some(Property {
-                                        kind: PropertyKind::Data { value, .. },
-                                        ..
-                                    }) = b.own_prop_at(site.own_slot.get() as usize)
+                                    if let Some(PropertyKind::Data { value, .. }) =
+                                        b.own_kind_at(site.own_slot.get() as usize)
                                     {
                                         let d = *dst as usize & RM;
                                         // A consumed temp is left `undefined`,
@@ -9393,7 +9387,7 @@ impl Vm {
         if let Value::Object(o) = obj {
             let mut b = o.borrow_mut();
             match b.own_get_mut(&key) {
-                Some(Property {
+                Some(PropMut {
                     kind: PropertyKind::Accessor(acc),
                     ..
                 }) => {
@@ -9460,12 +9454,7 @@ impl Vm {
             .realm
             .fn_shapes
             .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
-        let hidden = |value: Value, writable: bool, configurable: bool| Property {
-            kind: PropertyKind::Data { value },
-            writable,
-            enumerable: false,
-            configurable,
-        };
+        let hidden = |value: Value| PropertyKind::Data { value };
         let ctor_like = matches!(
             kind,
             FuncKind::Normal | FuncKind::ClassCtor | FuncKind::DerivedCtor
@@ -9479,12 +9468,16 @@ impl Vm {
         );
         let has_prototype = ctor_like || generator_like;
         let mut slots = Vec::with_capacity(2 + usize::from(has_prototype));
-        slots.push(hidden(Value::Number(length as f64), false, true));
-        slots.push(hidden(Value::str(&name), false, true));
-        let shape = if has_prototype {
-            &shapes.with_prototype
-        } else {
+        slots.push(hidden(Value::Number(length as f64)));
+        slots.push(hidden(Value::str(&name)));
+        // A CLASS constructor's `prototype` is read-only (spec
+        // ClassDefinitionEvaluation); other functions' are writable.
+        let shape = if !has_prototype {
             &shapes.plain
+        } else if kind.is_class_ctor() {
+            &shapes.with_prototype_ro
+        } else {
+            &shapes.with_prototype
         };
         // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`
         // holding `constructor`. A generator/async-generator function's is
@@ -9495,7 +9488,7 @@ impl Vm {
             Some(self.alloc(ObjectData::new_shaped_with(
                 Some(self.realm.object_proto),
                 shapes.prototype_object.clone(),
-                vec![Property::builtin(Value::Undefined)],
+                vec![hidden(Value::Undefined)],
                 false,
             )))
         } else if generator_like {
@@ -9509,16 +9502,14 @@ impl Vm {
             None
         };
         if let Some(p) = &proto_obj {
-            // A CLASS constructor's `prototype` is read-only (spec
-            // ClassDefinitionEvaluation); other functions' are writable.
-            slots.push(hidden(Value::Object(*p), !kind.is_class_ctor(), false));
+            slots.push(hidden(Value::Object(*p)));
         }
         let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
         data.internal = Internal::Function(FunctionInner::Bytecode(bf));
         let obj = self.alloc(data);
         if ctor_like {
             if let Some(p) = &proto_obj {
-                if let Some(Property {
+                if let Some(PropMut {
                     kind: PropertyKind::Data { value, .. },
                     ..
                 }) = p.borrow_mut().own_prop_at_mut(0)
@@ -10262,7 +10253,7 @@ fn writeback_kernel_props(
         match b.own_get_index_mut(prop_slots[i] as usize) {
             Some((
                 _,
-                Property {
+                PropMut {
                     kind: PropertyKind::Data { value, .. },
                     ..
                 },
@@ -11037,7 +11028,7 @@ fn ic_own_hit(obj: &Value, ic: &crate::bytecode::IcEntry) -> Option<Value> {
     if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
         return None;
     }
-    match &b.own_prop_at(ic.own_slot.get() as usize)?.kind {
+    match b.own_kind_at(ic.own_slot.get() as usize)? {
         PropertyKind::Data { value, .. } => Some(value.clone()),
         _ => None,
     }
@@ -11045,8 +11036,9 @@ fn ic_own_hit(obj: &Value, ic: &crate::bytecode::IcEntry) -> Option<Value> {
 
 /// The write counterpart of [`ic_own_hit`]: an ordinary object of the cached
 /// shape with a writable data property at the cached slot takes the value in
-/// place. Exactly the first hit [`Vm::ic_set_prop`] would take; `false`
-/// sends the write there.
+/// place. Exactly the first hit [`Vm::ic_set_prop`] would take (see there
+/// for why the shape match covers the writable check); `false` sends the
+/// write there.
 #[inline(always)]
 fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bool {
     let Value::Object(o) = obj else { return false };
@@ -11054,12 +11046,8 @@ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bo
     if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
         return false;
     }
-    match b.own_prop_at_mut(ic.own_slot.get() as usize) {
-        Some(Property {
-            kind: PropertyKind::Data { value: slot },
-            writable: true,
-            ..
-        }) => {
+    match b.own_shaped_kind_at_mut(ic.own_slot.get() as usize) {
+        Some(PropertyKind::Data { value: slot }) => {
             Value::put(slot, value.clone());
             true
         }

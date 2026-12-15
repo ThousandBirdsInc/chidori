@@ -234,20 +234,30 @@ pub struct FnShapes {
     pub plain: Rc<crate::shape::Shape>,
     /// `length`, `name`, `prototype` — constructors and generators.
     pub with_prototype: Rc<crate::shape::Shape>,
+    /// As `with_prototype` with a read-only `prototype` — class
+    /// constructors.
+    pub with_prototype_ro: Rc<crate::shape::Shape>,
     /// `constructor` — a constructor's fresh `prototype` object.
     pub prototype_object: Rc<crate::shape::Shape>,
 }
 
 impl FnShapes {
     pub fn new(root: &Rc<crate::shape::Shape>) -> FnShapes {
+        use crate::shape::{ATTR_CONFIGURABLE, ATTR_WRITABLE};
         use crate::value::PropertyKey;
+        // `length` and `name`: read-only, hidden, configurable.
         let plain = root
-            .transition(PropertyKey::str("length"))
-            .transition(PropertyKey::str("name"));
+            .transition_with(PropertyKey::str("length"), ATTR_CONFIGURABLE)
+            .transition_with(PropertyKey::str("name"), ATTR_CONFIGURABLE);
         FnShapes {
-            with_prototype: plain.transition(PropertyKey::str("prototype")),
+            with_prototype: plain.transition_with(PropertyKey::str("prototype"), ATTR_WRITABLE),
+            with_prototype_ro: plain.transition_with(PropertyKey::str("prototype"), 0),
             plain,
-            prototype_object: root.transition(PropertyKey::str("constructor")),
+            // `constructor`: writable, hidden, configurable.
+            prototype_object: root.transition_with(
+                PropertyKey::str("constructor"),
+                ATTR_WRITABLE | ATTR_CONFIGURABLE,
+            ),
         }
     }
 }

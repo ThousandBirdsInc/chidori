@@ -1070,9 +1070,7 @@ impl Trace for ObjectData {
         if let Some(p) = &self.proto {
             t.obj(*p);
         }
-        for (_k, prop) in self.own_iter() {
-            prop.trace(t);
-        }
+        self.own_trace(t);
         if let Some(privs) = &self.privates {
             for el in privs.values() {
                 match el {
@@ -1091,7 +1089,14 @@ impl Trace for ObjectData {
 impl Trace for Property {
     #[inline]
     fn trace(&self, t: &mut Tracer) {
-        match &self.kind {
+        self.kind.trace(t);
+    }
+}
+
+impl Trace for PropertyKind {
+    #[inline]
+    fn trace(&self, t: &mut Tracer) {
+        match self {
             PropertyKind::Data { value, .. } => t.value(value),
             PropertyKind::Accessor(acc) => {
                 acc.get.trace(t);

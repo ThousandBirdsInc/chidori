@@ -2526,27 +2526,28 @@ impl Vm {
             Some(s) => s.clone(),
             None => {
                 let mut leaf = self.realm.shape_root.clone();
-                for k in [REGEXP_MARK, "[[Source]]", "[[Flags]]", "lastIndex"] {
-                    leaf = leaf.transition(PropertyKey::str(k));
+                // Hidden, fixed slots; only `lastIndex` is writable.
+                for (k, flags) in [
+                    (REGEXP_MARK, 0),
+                    ("[[Source]]", 0),
+                    ("[[Flags]]", 0),
+                    ("lastIndex", crate::shape::ATTR_WRITABLE),
+                ] {
+                    leaf = leaf.transition_with(PropertyKey::str(k), flags);
                 }
                 self.realm.regexp_shape = Some(leaf.clone());
                 leaf
             }
         };
-        let hidden = |value: Value, writable: bool| Property {
-            kind: PropertyKind::Data { value },
-            writable,
-            enumerable: false,
-            configurable: false,
-        };
+        let hidden = |value: Value| PropertyKind::Data { value };
         let slots = vec![
             // Hidden brand marker.
-            hidden(Value::Bool(true), false),
+            hidden(Value::Bool(true)),
             // Internal source/flags strings used by exec to re-parse per call.
-            hidden(Value::str(source), false),
-            hidden(Value::str(flags), false),
+            hidden(Value::str(source)),
+            hidden(Value::str(flags)),
             // The writable lastIndex data property.
-            hidden(Value::Number(0.0), true),
+            hidden(Value::Number(0.0)),
         ];
         let o = self.alloc(ObjectData::new_shaped_with(
             Some(self.realm.regexp_proto),

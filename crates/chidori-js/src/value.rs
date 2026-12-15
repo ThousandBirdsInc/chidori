@@ -1395,17 +1395,122 @@ impl Property {
             PropertyKind::Accessor(_) => None,
         }
     }
+    /// The attributes as shape bits (`crate::shape::ATTR_*`).
+    #[inline]
+    pub fn flags(&self) -> u8 {
+        attr_bits(self.writable, self.enumerable, self.configurable)
+    }
+    #[inline]
+    pub fn from_parts(kind: PropertyKind, flags: u8) -> Property {
+        Property {
+            kind,
+            writable: flags & crate::shape::ATTR_WRITABLE != 0,
+            enumerable: flags & crate::shape::ATTR_ENUMERABLE != 0,
+            configurable: flags & crate::shape::ATTR_CONFIGURABLE != 0,
+        }
+    }
+    #[inline]
+    pub fn as_ref(&self) -> PropRef<'_> {
+        PropRef {
+            kind: &self.kind,
+            writable: self.writable,
+            enumerable: self.enumerable,
+            configurable: self.configurable,
+        }
+    }
+    #[inline]
+    fn as_mut(&mut self) -> PropMut<'_> {
+        PropMut {
+            kind: &mut self.kind,
+            writable: self.writable,
+            enumerable: self.enumerable,
+            configurable: self.configurable,
+        }
+    }
+}
+
+/// Attribute booleans as shape bits (`crate::shape::ATTR_*`).
+#[inline]
+pub fn attr_bits(writable: bool, enumerable: bool, configurable: bool) -> u8 {
+    ((writable as u8) * crate::shape::ATTR_WRITABLE)
+        | ((enumerable as u8) * crate::shape::ATTR_ENUMERABLE)
+        | ((configurable as u8) * crate::shape::ATTR_CONFIGURABLE)
+}
+
+/// A borrowed view of one own property: what the `own_*` readers hand out.
+/// A shaped object stores only the [`PropertyKind`] per slot (its
+/// attributes are the shape's), so there is no stored [`Property`] to
+/// borrow; the fields mirror `Property`'s so reading code is the same.
+#[derive(Clone, Copy)]
+pub struct PropRef<'a> {
+    pub kind: &'a PropertyKind,
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl<'a> PropRef<'a> {
+    #[inline]
+    fn shaped(kind: &'a PropertyKind, flags: u8) -> Self {
+        PropRef {
+            kind,
+            writable: flags & crate::shape::ATTR_WRITABLE != 0,
+            enumerable: flags & crate::shape::ATTR_ENUMERABLE != 0,
+            configurable: flags & crate::shape::ATTR_CONFIGURABLE != 0,
+        }
+    }
+    #[inline]
+    pub fn value(&self) -> Option<&'a Value> {
+        match self.kind {
+            PropertyKind::Data { value, .. } => Some(value),
+            PropertyKind::Accessor(_) => None,
+        }
+    }
+    /// An owned copy of the property.
+    #[inline]
+    pub fn to_property(&self) -> Property {
+        Property {
+            kind: self.kind.clone(),
+            writable: self.writable,
+            enumerable: self.enumerable,
+            configurable: self.configurable,
+        }
+    }
+}
+
+/// The mutable counterpart of [`PropRef`]: the kind (and so the value) can
+/// be changed in place; the attributes are a copy. Changing an attribute
+/// goes through [`ObjectData::own_insert`], which moves a shaped object to
+/// the matching shape.
+pub struct PropMut<'a> {
+    pub kind: &'a mut PropertyKind,
+    pub writable: bool,
+    pub enumerable: bool,
+    pub configurable: bool,
+}
+
+impl<'a> PropMut<'a> {
+    #[inline]
+    fn shaped(kind: &'a mut PropertyKind, flags: u8) -> Self {
+        PropMut {
+            kind,
+            writable: flags & crate::shape::ATTR_WRITABLE != 0,
+            enumerable: flags & crate::shape::ATTR_ENUMERABLE != 0,
+            configurable: flags & crate::shape::ATTR_CONFIGURABLE != 0,
+        }
+    }
 }
 
 /// Ordinary own-property storage (see docs/js-object-shapes-design.md §3.1).
 ///
 /// `Shaped` is the append-only common case: the [`Shape`] holds the shared,
-/// insertion-ordered key list and `slots[i]` holds the full [`Property`] for
-/// the key at chain depth `i`. Keeping whole `Property` values in the slots
-/// (rather than bare values) means attribute mutation and accessor
-/// properties need NO demotion — the shape encodes key ORDER only, so the
-/// only edges that demote are the order-destroying ones (`delete`) and
-/// integer-key spam (see [`Shape::can_append`]). `Dict` is today's map,
+/// insertion-ordered key list with each key's attributes, and `slots[i]`
+/// holds the [`PropertyKind`] (a value, or an accessor pair) for the key at
+/// chain depth `i` — 16 bytes a property. An attribute change moves the
+/// object to another shape and an accessor is just another slot content, so
+/// neither demotes; the only edges that demote are the order-destroying
+/// ones (`delete`) and integer-key spam (see [`Shape::can_append`]). `Dict`
+/// is a private map of full [`Property`] records,
 /// verbatim: the battle-tested path every demoted object falls back to
 /// (objects never re-promote), and the birth mode for exotics/intrinsics.
 ///
@@ -1413,7 +1518,7 @@ impl Property {
 pub(crate) enum PropStorage {
     Shaped {
         shape: Rc<crate::shape::Shape>,
-        slots: Vec<Property>,
+        slots: Vec<PropertyKind>,
     },
     Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
 }
@@ -1465,29 +1570,33 @@ pub enum OwnIter<'a> {
     /// Positional stepping over a short shaped chain (alloc-free).
     Shaped {
         shape: &'a crate::shape::Shape,
-        slots: &'a [Property],
+        slots: &'a [PropertyKind],
         pos: u32,
     },
     /// Pre-collected keys for a wide shaped chain.
     ShapedWide {
-        keys: std::vec::IntoIter<&'a PropertyKey>,
-        slots: std::slice::Iter<'a, Property>,
+        keys: std::vec::IntoIter<(&'a PropertyKey, u8)>,
+        slots: std::slice::Iter<'a, PropertyKind>,
     },
 }
 
 impl<'a> Iterator for OwnIter<'a> {
-    type Item = (&'a PropertyKey, &'a Property);
+    type Item = (&'a PropertyKey, PropRef<'a>);
     #[inline]
     fn next(&mut self) -> Option<Self::Item> {
         match self {
-            OwnIter::Dict(it) => it.next(),
+            OwnIter::Dict(it) => it.next().map(|(k, p)| (k, p.as_ref())),
             OwnIter::Shaped { shape, slots, pos } => {
                 let i = *pos as usize;
-                let prop = slots.get(i)?;
+                let kind = slots.get(i)?;
                 *pos += 1;
-                Some((shape.key_at(i as u32).expect("slot in range"), prop))
+                let (k, flags) = shape.entry_at(i as u32).expect("slot in range");
+                Some((k, PropRef::shaped(kind, flags)))
             }
-            OwnIter::ShapedWide { keys, slots } => Some((keys.next()?, slots.next()?)),
+            OwnIter::ShapedWide { keys, slots } => {
+                let (k, flags) = keys.next()?;
+                Some((k, PropRef::shaped(slots.next()?, flags)))
+            }
         }
     }
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -1554,15 +1663,15 @@ impl ExactSizeIterator for OwnKeys<'_> {}
 /// [`ObjectData::take_props_values`]).
 pub enum PropsIntoValues {
     Dict(indexmap::map::IntoValues<PropertyKey, Property>),
-    Slots(std::vec::IntoIter<Property>),
+    Slots(std::vec::IntoIter<PropertyKind>),
 }
 
 impl Iterator for PropsIntoValues {
-    type Item = Property;
+    type Item = PropertyKind;
     #[inline]
-    fn next(&mut self) -> Option<Property> {
+    fn next(&mut self) -> Option<PropertyKind> {
         match self {
-            PropsIntoValues::Dict(it) => it.next(),
+            PropsIntoValues::Dict(it) => it.next().map(|p| p.kind),
             PropsIntoValues::Slots(it) => it.next(),
         }
     }
@@ -1648,11 +1757,11 @@ impl ObjectData {
 
     /// A plain object born shaped at a KNOWN shape with its slots pre-built
     /// (object-literal template instantiation). `slots.len()` must equal
-    /// `shape.len()`.
+    /// `shape.len()`; the properties' attributes are the shape's.
     pub fn new_shaped_with(
         proto: Option<JsObject>,
         shape: Rc<crate::shape::Shape>,
-        slots: Vec<Property>,
+        slots: Vec<PropertyKind>,
         has_idx_keys: bool,
     ) -> Self {
         debug_assert_eq!(slots.len(), shape.len());
@@ -1689,8 +1798,8 @@ impl ObjectData {
                     slots.len() + 1,
                     Default::default(),
                 );
-                for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
-                    map.insert(k.clone(), p);
+                for ((k, flags), kind) in shape.entries_in_order().into_iter().zip(slots) {
+                    map.insert(k.clone(), Property::from_parts(kind, flags));
                 }
                 self.props = PropStorage::Dict(Box::new(map));
             }
@@ -1722,29 +1831,29 @@ impl ObjectData {
 
     /// The own property for `key`, if present.
     #[inline]
-    pub fn own_get<Q>(&self, key: &Q) -> Option<&Property>
+    pub fn own_get<Q>(&self, key: &Q) -> Option<PropRef<'_>>
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
         match &self.props {
-            PropStorage::Dict(m) => m.get(key),
-            PropStorage::Shaped { shape, slots } => {
-                shape.lookup(key).map(|slot| &slots[slot as usize])
-            }
+            PropStorage::Dict(m) => m.get(key).map(Property::as_ref),
+            PropStorage::Shaped { shape, slots } => shape
+                .find(key)
+                .map(|(slot, _, flags)| PropRef::shaped(&slots[slot as usize], flags)),
         }
     }
 
     /// Mutable access to the own property for `key`, if present.
     #[inline]
-    pub fn own_get_mut<Q>(&mut self, key: &Q) -> Option<&mut Property>
+    pub fn own_get_mut<Q>(&mut self, key: &Q) -> Option<PropMut<'_>>
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
         match &mut self.props {
-            PropStorage::Dict(m) => m.get_mut(key),
-            PropStorage::Shaped { shape, slots } => {
-                shape.lookup(key).map(|slot| &mut slots[slot as usize])
-            }
+            PropStorage::Dict(m) => m.get_mut(key).map(Property::as_mut),
+            PropStorage::Shaped { shape, slots } => shape
+                .find(key)
+                .map(|(slot, _, flags)| PropMut::shaped(&mut slots[slot as usize], flags)),
         }
     }
 
@@ -1752,30 +1861,38 @@ impl ObjectData {
     /// index the inline caches and kernel prop localization cache; it is
     /// stable for the property's lifetime).
     #[inline]
-    pub fn own_get_full<Q>(&self, key: &Q) -> Option<(usize, &PropertyKey, &Property)>
+    pub fn own_get_full<Q>(&self, key: &Q) -> Option<(usize, &PropertyKey, PropRef<'_>)>
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
         match &self.props {
-            PropStorage::Dict(m) => m.get_full(key),
+            PropStorage::Dict(m) => m.get_full(key).map(|(i, k, p)| (i, k, p.as_ref())),
             PropStorage::Shaped { shape, slots } => {
-                let (slot, k) = shape.lookup_full(key)?;
-                Some((slot as usize, k, &slots[slot as usize]))
+                let (slot, k, flags) = shape.find(key)?;
+                Some((
+                    slot as usize,
+                    k,
+                    PropRef::shaped(&slots[slot as usize], flags),
+                ))
             }
         }
     }
 
     /// Mutable variant of [`Self::own_get_full`].
     #[inline]
-    pub fn own_get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &PropertyKey, &mut Property)>
+    pub fn own_get_full_mut<Q>(&mut self, key: &Q) -> Option<(usize, &PropertyKey, PropMut<'_>)>
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
         match &mut self.props {
-            PropStorage::Dict(m) => m.get_full_mut(key),
+            PropStorage::Dict(m) => m.get_full_mut(key).map(|(i, k, p)| (i, k, p.as_mut())),
             PropStorage::Shaped { shape, slots } => {
-                let (slot, k) = shape.lookup_full(key)?;
-                Some((slot as usize, k, &mut slots[slot as usize]))
+                let (slot, k, flags) = shape.find(key)?;
+                Some((
+                    slot as usize,
+                    k,
+                    PropMut::shaped(&mut slots[slot as usize], flags),
+                ))
             }
         }
     }
@@ -1808,13 +1925,19 @@ impl ObjectData {
                 return old;
             }
             PropStorage::Shaped { shape, slots } => {
-                if let Some(slot) = shape.lookup(&key) {
+                let flags = prop.flags();
+                if let Some((slot, _, old_flags)) = shape.find(&key) {
                     // Replacing at an existing key keeps slot order in both
-                    // modes; the shape is unchanged.
-                    return Some(std::mem::replace(&mut slots[slot as usize], prop));
+                    // modes; the shape changes only with the attributes.
+                    let old = std::mem::replace(&mut slots[slot as usize], prop.kind);
+                    if flags != old_flags {
+                        let next = shape.with_flags_at(slot, flags);
+                        *shape = next;
+                    }
+                    return Some(Property::from_parts(old, old_flags));
                 }
                 if crate::shape::Shape::can_append(&key, slots.len()) {
-                    let next = shape.transition(key);
+                    let next = shape.transition_with(key, flags);
                     let reach = shape.note_step(&next);
                     // Another holder of `next` means objects have taken this
                     // step before: size the buffer as the cached path does.
@@ -1824,7 +1947,7 @@ impl ObjectData {
                         slots.reserve_exact(want - len);
                     }
                     *shape = next;
-                    slots.push(prop);
+                    slots.push(prop.kind);
                     return None;
                 }
             }
@@ -1874,23 +1997,20 @@ impl ObjectData {
     #[inline]
     pub fn has_enumerable_str_prop(&self) -> bool {
         match &self.props {
-            PropStorage::Shaped { shape, slots } => slots.iter().enumerate().any(|(i, p)| {
-                p.enumerable && matches!(shape.key_at(i as u32), Some(PropertyKey::Str(_)))
-            }),
+            PropStorage::Shaped { shape, .. } => shape.has_enumerable_str_key(),
             PropStorage::Dict(m) => m
                 .iter()
                 .any(|(k, p)| p.enumerable && matches!(k, PropertyKey::Str(_))),
         }
     }
 
-    /// Whether EVERY own property is enumerable — the per-object half of
-    /// the shape's cached for-in plan (attributes live in the slots, so two
-    /// objects of one shape can differ here). A flag scan over the slots:
-    /// no keys fetched, no chain walk.
+    /// Whether EVERY own property is enumerable — the condition for using
+    /// the shape's cached for-in plan. A shape records its keys'
+    /// attributes, so this is one flag of the shape.
     #[inline]
     pub fn all_own_enumerable(&self) -> bool {
         match &self.props {
-            PropStorage::Shaped { slots, .. } => slots.iter().all(|p| p.enumerable),
+            PropStorage::Shaped { shape, .. } => shape.all_enumerable(),
             // Dictionary mode has no shape, so no plan to qualify.
             PropStorage::Dict(_) => false,
         }
@@ -1945,7 +2065,7 @@ impl ObjectData {
                     slots.reserve_exact(want - len);
                 }
                 *shape = to.clone();
-                slots.push(Property::data(value));
+                slots.push(PropertyKind::Data { value });
                 Ok(())
             }
             _ => Err(value),
@@ -1956,39 +2076,89 @@ impl ObjectData {
     /// shape-verified cache hits, where shape identity already pins the key
     /// at every slot.
     #[inline]
-    pub fn own_prop_at(&self, i: usize) -> Option<&Property> {
+    pub fn own_prop_at(&self, i: usize) -> Option<PropRef<'_>> {
         match &self.props {
-            PropStorage::Shaped { slots, .. } => slots.get(i),
-            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p),
+            PropStorage::Shaped { shape, slots } => slots
+                .get(i)
+                .map(|k| PropRef::shaped(k, shape.flags_at(i as u32))),
+            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p.as_ref()),
         }
     }
 
     /// Mutable variant of [`Self::own_prop_at`].
     #[inline]
-    pub fn own_prop_at_mut(&mut self, i: usize) -> Option<&mut Property> {
+    pub fn own_prop_at_mut(&mut self, i: usize) -> Option<PropMut<'_>> {
+        match &mut self.props {
+            PropStorage::Shaped { shape, slots } => slots
+                .get_mut(i)
+                .map(|k| PropMut::shaped(k, shape.flags_at(i as u32))),
+            PropStorage::Dict(m) => m.get_index_mut(i).map(|(_, p)| p.as_mut()),
+        }
+    }
+
+    /// The kind (value or accessor pair) at slot `i`, without the
+    /// property's attributes: all a cached READ needs, and for a shaped
+    /// object one load from the slot buffer with no look at the shape.
+    #[inline]
+    pub fn own_kind_at(&self, i: usize) -> Option<&PropertyKind> {
+        match &self.props {
+            PropStorage::Shaped { slots, .. } => slots.get(i),
+            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
+        }
+    }
+
+    /// Mutable variant of [`Self::own_kind_at`] for a SHAPED object (`None`
+    /// in dictionary mode). The caller must already know the slot is
+    /// writable — a cache that recorded a writable data property under the
+    /// object's current shape does, because a shape fixes its attributes.
+    #[inline]
+    pub fn own_shaped_kind_at_mut(&mut self, i: usize) -> Option<&mut PropertyKind> {
         match &mut self.props {
             PropStorage::Shaped { slots, .. } => slots.get_mut(i),
-            PropStorage::Dict(m) => m.get_index_mut(i).map(|(_, p)| p),
+            PropStorage::Dict(_) => None,
         }
     }
 
     /// The own property at insertion-order slot `i` (IC/kernel verification:
     /// callers compare the returned key against the expected one).
     #[inline]
-    pub fn own_get_index(&self, i: usize) -> Option<(&PropertyKey, &Property)> {
+    pub fn own_get_index(&self, i: usize) -> Option<(&PropertyKey, PropRef<'_>)> {
         match &self.props {
-            PropStorage::Dict(m) => m.get_index(i),
-            PropStorage::Shaped { shape, slots } => Some((shape.key_at(i as u32)?, slots.get(i)?)),
+            PropStorage::Dict(m) => m.get_index(i).map(|(k, p)| (k, p.as_ref())),
+            PropStorage::Shaped { shape, slots } => {
+                let (k, flags) = shape.entry_at(i as u32)?;
+                Some((k, PropRef::shaped(slots.get(i)?, flags)))
+            }
         }
     }
 
     /// Mutable variant of [`Self::own_get_index`].
     #[inline]
-    pub fn own_get_index_mut(&mut self, i: usize) -> Option<(&PropertyKey, &mut Property)> {
+    pub fn own_get_index_mut(&mut self, i: usize) -> Option<(&PropertyKey, PropMut<'_>)> {
         match &mut self.props {
-            PropStorage::Dict(m) => m.get_index_mut(i),
+            PropStorage::Dict(m) => m.get_index_mut(i).map(|(k, p)| (k, p.as_mut())),
             PropStorage::Shaped { shape, slots } => {
-                Some((shape.key_at(i as u32)?, slots.get_mut(i)?))
+                let (k, flags) = shape.entry_at(i as u32)?;
+                Some((k, PropMut::shaped(slots.get_mut(i)?, flags)))
+            }
+        }
+    }
+
+    /// Trace every own property's references (the collector's mark step):
+    /// a pass over the slots that needs neither keys nor attributes.
+    #[inline]
+    pub(crate) fn own_trace(&self, t: &mut crate::gc::Tracer) {
+        use crate::gc::Trace;
+        match &self.props {
+            PropStorage::Shaped { slots, .. } => {
+                for kind in slots {
+                    kind.trace(t);
+                }
+            }
+            PropStorage::Dict(m) => {
+                for p in m.values() {
+                    p.kind.trace(t);
+                }
             }
         }
     }
@@ -2037,7 +2207,7 @@ impl ObjectData {
                 }
             }
             PropStorage::Shaped { shape, slots } => OwnIter::ShapedWide {
-                keys: shape.keys_in_order().into_iter(),
+                keys: shape.entries_in_order().into_iter(),
                 slots: slots.iter(),
             },
         }

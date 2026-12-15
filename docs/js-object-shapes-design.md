@@ -12,6 +12,13 @@ description: "Hidden-class (object shapes) design for the JS engine \u2014 imple
 > edges never demote; transition edges are `Weak`; the per-shape `index` is
 > an `FxIndexMap` for `Equivalent`-probe parity).
 >
+> **Update (2026-12-15):** attributes moved into the shape. A slot is now
+> the 16-byte `PropertyKind` (a value or an accessor pair) and each shape
+> node records its key's writable/enumerable/configurable bits; an
+> attribute change moves the object to the sibling shape (same keys, same
+> slots) and still never demotes. Dictionary mode keeps whole `Property`
+> records.
+>
 > Original design note (2026-07-06): this answers the question
 > [`js-performance-roadmap.md`](./js-performance-roadmap.md) §3.7 deferred —
 > "revisit with fresh callgrind data; if `get_index_of` still dominates

@@ -110,7 +110,7 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
             ChainHit::Miss
         };
     }
-    match b.own_prop_at(slot as usize).map(|p| &p.kind) {
+    match b.own_kind_at(slot as usize) {
         Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
         Some(PropertyKind::Accessor(acc)) => match acc.get {
             Some(g) => ChainHit::Getter(Value::Object(g)),
@@ -228,12 +228,13 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
     };
     match &e.kind {
         SetIcKind::Own(slot) => {
-            if let Some(prop) = b.own_prop_at_mut(*slot as usize) {
-                if let (true, PropertyKind::Data { value: cell }) = (prop.writable, &mut prop.kind)
-                {
-                    *cell = value.clone();
-                    return true;
-                }
+            // The entry was recorded for a writable data property, and
+            // `from` (the object's shape) fixes the attributes.
+            if let Some(PropertyKind::Data { value: cell }) =
+                b.own_shaped_kind_at_mut(*slot as usize)
+            {
+                *cell = value.clone();
+                return true;
             }
             false
         }

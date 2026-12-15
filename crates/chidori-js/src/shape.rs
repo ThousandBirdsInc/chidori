@@ -8,10 +8,12 @@
 //! owning N `IndexMap`s and N copies of every key string.
 //!
 //! Invariants (docs §3.2):
-//! - A shape encodes ONLY the insertion-ordered key list. Property
-//!   attributes/kinds live in the per-object slots, so attribute mutation
-//!   never forks the tree and never demotes; only key REMOVAL (which would
-//!   shift slot indices) demotes to dictionary mode.
+//! - A shape encodes the insertion-ordered key list and each key's
+//!   attributes (writable / enumerable / configurable). Whether a property
+//!   is a data or an accessor property, and its value, live in the
+//!   per-object slots. Changing an attribute moves the object to the shape
+//!   with that attribute changed (same keys, same slots); only key REMOVAL
+//!   (which would shift slot indices) demotes to dictionary mode.
 //! - Shapes derive purely from program behavior (keys in insertion order):
 //!   no addresses, no RNG, nothing serialized — replay determinism is
 //!   untouched. Shape identity (`Rc::ptr_eq`) is a pure cache-verification
@@ -38,15 +40,27 @@ enum Transitions {
     #[default]
     None,
     /// The common linear-chain case, inline (no table allocation).
-    One(PropertyKey, Weak<Shape>),
-    /// A branching node (two+ successors seen).
-    Many(FxHashMap<PropertyKey, Weak<Shape>>),
+    One(PropertyKey, u8, Weak<Shape>),
+    /// A branching node (two+ successors seen). The same key can lead to
+    /// several children that differ in attributes; almost always one.
+    Many(FxHashMap<PropertyKey, Vec<(u8, Weak<Shape>)>>),
 }
+
+/// Attribute bits of one property, as a shape records them (see
+/// [`Shape::flags_at`]).
+pub const ATTR_WRITABLE: u8 = 1;
+pub const ATTR_ENUMERABLE: u8 = 2;
+pub const ATTR_CONFIGURABLE: u8 = 4;
+/// Writable, enumerable, configurable: a property made by assignment.
+pub const ATTR_DEFAULT: u8 = 7;
 
 /// Chain length at and above which key lookup goes through the per-shape
 /// [`Shape::index`] table. Below it, walking the parent chain is cheaper
 /// than a hash for the 2–5 key objects that dominate real code.
 const INDEX_THRESHOLD: usize = 8;
+
+/// The per-shape index packs a key's attributes above its slot number.
+const INDEX_FLAG_SHIFT: u32 = 24;
 
 /// Appending an integer-index key once an object already has this many
 /// properties demotes to dictionary mode (docs §3.4): the object is being
@@ -64,6 +78,12 @@ pub struct Shape {
     key: PropertyKey,
     /// Slot index of `key` in the owning object's slot vector (== depth-1).
     slot: u32,
+    /// The attributes of `key` (`ATTR_*` bits).
+    flags: u8,
+    /// Every property of the chain has [`ATTR_DEFAULT`] attributes.
+    all_default: bool,
+    /// Every property of the chain is enumerable.
+    all_enumerable: bool,
     /// key → child shape for the next appended property; weak — see the
     /// module docs. Inline up to one entry: almost every node sits on a
     /// linear chain with exactly one successor, and the inline slot spares
@@ -87,9 +107,8 @@ pub struct Shape {
     /// Cached for-in key plan: this shape's string keys IN SLOT ORDER, or
     /// `None` when the shape carries an integer-index key (those enumerate
     /// first, ascending, so slot order is not enumeration order). A shape
-    /// is immutable, so the list never changes — but ENUMERABILITY lives
-    /// per object (attributes never fork the tree), so a user of this plan
-    /// must first confirm every slot is an enumerable data property
+    /// is immutable, so the list never changes. The plan lists every key,
+    /// so a user must first confirm that all of them are enumerable
     /// ([`crate::value::ObjectData::all_own_enumerable`]). Reusing it
     /// spares each `for-in` the chain walk, the per-key `array_index`
     /// digit parse, and the plan allocation.
@@ -136,6 +155,9 @@ impl Shape {
             parent: None,
             key: PropertyKey::Str(crate::value::JsString::new("")),
             slot: 0,
+            flags: ATTR_DEFAULT,
+            all_default: true,
+            all_enumerable: true,
             transitions: RefCell::new(Transitions::None),
             index: OnceCell::new(),
             index_armed: std::cell::Cell::new(false),
@@ -177,11 +199,21 @@ impl Shape {
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
-        self.lookup_full(key).map(|(slot, _)| slot)
+        self.find(key).map(|(slot, _, _)| slot)
     }
 
     /// Slot and canonical (shape-owned) key for `key`, if present.
+    #[inline]
     pub fn lookup_full<Q>(&self, key: &Q) -> Option<(u32, &PropertyKey)>
+    where
+        Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+    {
+        self.find(key).map(|(slot, k, _)| (slot, k))
+    }
+
+    /// Slot, canonical (shape-owned) key and attributes for `key`, if
+    /// present.
+    pub fn find<Q>(&self, key: &Q) -> Option<(u32, &PropertyKey, u8)>
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
@@ -190,17 +222,26 @@ impl Shape {
                 let mut m = FxIndexMap::with_capacity_and_hasher(self.len(), Default::default());
                 let mut cur = self;
                 while cur.parent.is_some() {
-                    m.insert(cur.key.clone(), cur.slot);
+                    m.insert(
+                        cur.key.clone(),
+                        cur.slot | (cur.flags as u32) << INDEX_FLAG_SHIFT,
+                    );
                     cur = cur.parent.as_deref().expect("checked");
                 }
                 m
             });
-            return index.get_full(key).map(|(_, k, slot)| (*slot, k));
+            return index.get_full(key).map(|(_, k, packed)| {
+                (
+                    *packed & ((1 << INDEX_FLAG_SHIFT) - 1),
+                    k,
+                    (*packed >> INDEX_FLAG_SHIFT) as u8,
+                )
+            });
         }
         let mut cur = self;
         while cur.parent.is_some() {
             if key.equivalent(&cur.key) {
-                return Some((cur.slot, &cur.key));
+                return Some((cur.slot, &cur.key, cur.flags));
             }
             cur = cur.parent.as_deref().expect("checked");
         }
@@ -254,6 +295,102 @@ impl Shape {
         Some(&cur.key)
     }
 
+    /// The attributes of the key at slot `i` (`ATTR_*` bits). One load for a
+    /// chain of all-default properties, otherwise a walk as in
+    /// [`Shape::key_at`]. `i` must be in range.
+    #[inline]
+    pub fn flags_at(&self, i: u32) -> u8 {
+        if self.all_default {
+            return ATTR_DEFAULT;
+        }
+        self.flags_at_walk(i)
+    }
+
+    fn flags_at_walk(&self, i: u32) -> u8 {
+        let mut cur = self;
+        while cur.slot > i {
+            match cur.parent.as_deref() {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        cur.flags
+    }
+
+    /// The attributes of this shape's last key.
+    #[inline]
+    pub fn last_flags(&self) -> u8 {
+        self.flags
+    }
+
+    /// Whether every property has default attributes.
+    #[inline]
+    pub fn all_default(&self) -> bool {
+        self.all_default
+    }
+
+    /// Whether every property is enumerable.
+    #[inline]
+    pub fn all_enumerable(&self) -> bool {
+        self.all_enumerable
+    }
+
+    /// Whether some property is enumerable and string-keyed.
+    pub fn has_enumerable_str_key(&self) -> bool {
+        let mut cur = self;
+        while cur.parent.is_some() {
+            if cur.flags & ATTR_ENUMERABLE != 0 && matches!(cur.key, PropertyKey::Str(_)) {
+                return true;
+            }
+            cur = cur.parent.as_deref().expect("checked");
+        }
+        false
+    }
+
+    /// The shape with the same keys in the same order whose key at `slot`
+    /// has attributes `flags` instead: the path is re-walked from the
+    /// ancestor below `slot`. Attribute changes are rare next to reads, and
+    /// the result is memoized in the transition tables like any other step.
+    pub fn with_flags_at(self: &Rc<Self>, slot: u32, flags: u8) -> Rc<Shape> {
+        let mut tail: Vec<(&PropertyKey, u8)> = Vec::new();
+        let mut cur: &Rc<Shape> = self;
+        while cur.parent.is_some() && cur.slot >= slot {
+            tail.push((&cur.key, if cur.slot == slot { flags } else { cur.flags }));
+            cur = cur.parent.as_ref().expect("checked");
+        }
+        let mut out = cur.clone();
+        for (k, f) in tail.into_iter().rev() {
+            out = out.transition_with(k.clone(), f);
+        }
+        out
+    }
+
+    /// The key stored at slot `i` and its attributes, if in range (one walk,
+    /// as [`Shape::key_at`]).
+    pub fn entry_at(&self, i: u32) -> Option<(&PropertyKey, u8)> {
+        let len = self.len() as u32;
+        if i >= len {
+            return None;
+        }
+        let mut cur = self;
+        for _ in 0..(len - 1 - i) {
+            cur = cur.parent.as_deref().expect("depth checked");
+        }
+        Some((&cur.key, cur.flags))
+    }
+
+    /// All keys with their attributes, insertion order (slot order).
+    pub fn entries_in_order(&self) -> Vec<(&PropertyKey, u8)> {
+        let mut keys = Vec::with_capacity(self.len());
+        let mut cur = self;
+        while cur.parent.is_some() {
+            keys.push((&cur.key, cur.flags));
+            cur = cur.parent.as_deref().expect("checked");
+        }
+        keys.reverse();
+        keys
+    }
+
     /// All keys, insertion order (slot order).
     pub fn keys_in_order(&self) -> Vec<&PropertyKey> {
         let mut keys = Vec::with_capacity(self.len());
@@ -281,24 +418,34 @@ impl Shape {
     // interior length cache — a memoized DERIVED value; `Hash`/`Eq` read
     // only the string bytes, so the key is stable (the engine's property
     // maps use the same key type; the lint cannot see through `IndexMap`).
+    #[inline]
+    pub fn transition(self: &Rc<Self>, key: PropertyKey) -> Rc<Shape> {
+        self.transition_with(key, ATTR_DEFAULT)
+    }
+
+    /// As [`Shape::transition`], for a key with attributes `flags`.
     #[expect(
         clippy::mutable_key_type,
         reason = "JsString's interior Cell caches a derived length; Hash/Eq use the immutable bytes"
     )]
-    pub fn transition(self: &Rc<Self>, key: PropertyKey) -> Rc<Shape> {
+    pub fn transition_with(self: &Rc<Self>, key: PropertyKey, flags: u8) -> Rc<Shape> {
         let mut tr = self.transitions.borrow_mut();
         match &*tr {
             Transitions::None => {}
-            Transitions::One(k, w) => {
-                if *k == key {
+            Transitions::One(k, f, w) => {
+                if *f == flags && *k == key {
                     if let Some(child) = w.upgrade() {
                         return child;
                     }
                 }
             }
             Transitions::Many(m) => {
-                if let Some(w) = m.get(&key) {
-                    if let Some(child) = w.upgrade() {
+                if let Some(ws) = m.get(&key) {
+                    if let Some(child) = ws
+                        .iter()
+                        .find(|(f, _)| *f == flags)
+                        .and_then(|(_, w)| w.upgrade())
+                    {
                         return child;
                     }
                 }
@@ -308,6 +455,9 @@ impl Shape {
             parent: Some(self.clone()),
             key: key.clone(),
             slot: self.len() as u32,
+            flags,
+            all_default: self.all_default && flags == ATTR_DEFAULT,
+            all_enumerable: self.all_enumerable && flags & ATTR_ENUMERABLE != 0,
             transitions: RefCell::new(Transitions::None),
             index: OnceCell::new(),
             index_armed: std::cell::Cell::new(false),
@@ -317,21 +467,24 @@ impl Shape {
         });
         let weak = Rc::downgrade(&child);
         match &mut *tr {
-            Transitions::None => *tr = Transitions::One(key, weak),
-            Transitions::One(k, w) => {
-                if *k == key || w.strong_count() == 0 {
-                    // Same key (dead child re-minted) or a dead sibling:
+            Transitions::None => *tr = Transitions::One(key, flags, weak),
+            Transitions::One(k, f, w) => {
+                if (*k == key && *f == flags) || w.strong_count() == 0 {
+                    // Same step (dead child re-minted) or a dead sibling:
                     // reuse the inline slot.
-                    *tr = Transitions::One(key, weak);
+                    *tr = Transitions::One(key, flags, weak);
                 } else {
-                    let mut m = FxHashMap::default();
-                    m.insert(k.clone(), w.clone());
-                    m.insert(key, weak);
+                    let mut m: FxHashMap<PropertyKey, Vec<(u8, Weak<Shape>)>> =
+                        FxHashMap::default();
+                    m.entry(k.clone()).or_default().push((*f, w.clone()));
+                    m.entry(key).or_default().push((flags, weak));
                     *tr = Transitions::Many(m);
                 }
             }
             Transitions::Many(m) => {
-                m.insert(key, weak);
+                let ws = m.entry(key).or_default();
+                ws.retain(|(f, w)| *f != flags && w.strong_count() > 0);
+                ws.push((flags, weak));
             }
         }
         child
@@ -342,7 +495,9 @@ impl Shape {
     /// where interned keys hit the `Rc` fast path).
     #[inline]
     pub fn appends(&self, parent: &Rc<Shape>, key: &PropertyKey) -> bool {
-        self.parent.as_ref().is_some_and(|p| Rc::ptr_eq(p, parent)) && self.key == *key
+        self.flags == ATTR_DEFAULT
+            && self.parent.as_ref().is_some_and(|p| Rc::ptr_eq(p, parent))
+            && self.key == *key
     }
 
     /// The chain from the first appended key down to this shape (root

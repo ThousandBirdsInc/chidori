@@ -362,9 +362,9 @@ fn for_in_guard_and_cursor_hint_edges() {
         "a=10,b=20"
     );
 
-    // defineProperty to an accessor mid-loop keeps the SAME shape
-    // (attributes live in slots) — the hint must fall back so the getter
-    // actually runs.
+    // defineProperty to an accessor mid-loop can keep the SAME shape (a
+    // slot holds a value or an accessor pair; the shape only the key and
+    // its attributes) — the hint must fall back so the getter actually runs.
     assert_eq!(
         run(r#"
             const o = {a: 1, b: 2};
@@ -441,10 +441,10 @@ fn for_in_guard_and_cursor_hint_edges() {
 
 #[test]
 fn for_in_plan_cache_respects_per_object_attributes() {
-    // The for-in key plan is cached on the SHAPE, but enumerability lives
-    // per object (attributes never fork the transition tree). These cases
-    // pin that the shared plan can never leak one object's attributes onto
-    // a same-shaped sibling.
+    // The for-in key plan is cached on the SHAPE, and so is enumerability:
+    // an attribute change moves that one object to another shape. These
+    // cases pin that the plan can never leak one object's attributes onto
+    // a sibling that started at the same shape.
 
     // Same shape, different enumerability: the plan must not be applied to
     // the object that hid a key.
@@ -532,4 +532,46 @@ fn for_in_plan_cache_respects_per_object_attributes() {
 #[test]
 fn property_record_is_24_bytes() {
     assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 24);
+}
+
+/// A shaped object's slot is the 16-byte property kind alone; the
+/// attributes are the shape's (the 24-byte record above is what a
+/// dictionary-mode object stores). Measured on the console benchmark: 16
+/// against 24 bytes a slot is about 10% fewer second-level cache misses.
+#[cfg(not(feature = "jit"))]
+#[test]
+fn shaped_slot_is_16_bytes() {
+    assert_eq!(std::mem::size_of::<chidori_js::value::PropertyKind>(), 16);
+}
+
+/// Attributes are part of the shape: two objects with the same keys but
+/// different attributes have different shapes, changing an attribute keeps
+/// the values and the key order, and a cached write never lands on a
+/// property that became read-only.
+#[test]
+fn attributes_live_in_the_shape() {
+    assert_eq!(
+        run(r#"
+            function mk() { return { a: 1, b: 2, c: 3 }; }
+            function put(o, v) { o.b = v; return o.b; }
+            const out = [];
+            const o1 = mk(), o2 = mk();
+            for (let i = 0; i < 50; i++) put(o1, i);
+            Object.defineProperty(o1, 'b', { writable: false });
+            out.push(put(o1, 99));
+            out.push(put(o2, 7));
+            Object.defineProperty(o2, 'a', { enumerable: false });
+            out.push(Object.keys(o2).join(''), o2.a, o2.b, o2.c);
+            Object.defineProperty(o2, 'a', { enumerable: true });
+            out.push(Object.keys(o2).join(''));
+            const f = Object.freeze(mk());
+            out.push(put(f, 5), Object.isFrozen(f), JSON.stringify(f));
+            const s = Object.seal(mk());
+            out.push(put(s, 5), Object.isSealed(s), delete s.a, JSON.stringify(s));
+            Object.defineProperty(o1, 'c', { get() { return 'g'; } });
+            out.push(o1.c, JSON.stringify(Object.getOwnPropertyDescriptor(o1, 'b')));
+            out.join(',')
+        "#),
+        r#"49,7,bc,1,7,3,abc,2,true,{"a":1,"b":2,"c":3},5,true,false,{"a":1,"b":5,"c":3},g,{"value":49,"writable":false,"enumerable":true,"configurable":true}"#
+    );
 }

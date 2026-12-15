@@ -67,7 +67,8 @@ use crate::bytecode::{Const, FuncProto};
 use crate::value::{
     BoundFunction, BytecodeFunction, DataViewData, FunctionInner, Internal, IterKind, IterState,
     JsObject, JsString, JsSymbol, MapKey, NamespaceData, PrivateElement, PrivateEnv, PrivateName,
-    Property, PropertyKey, PropertyKind, ProxyData, SymbolData, TAKind, TypedArrayData, Value,
+    PropRef, Property, PropertyKey, PropertyKind, ProxyData, SymbolData, TAKind, TypedArrayData,
+    Value,
 };
 use crate::vm::{
     AsyncGenRequest, Completion, Frame, GeneratorData, GeneratorState, Microtask, PromiseData,
@@ -426,8 +427,8 @@ fn intern_symbol(b: &mut Baseline, s: &JsSymbol) -> bool {
 /// setter. The order is load-bearing — it decides the order the walk discovers
 /// objects in, hence their baseline ids, hence the digest — so it must not
 /// change even though nothing here reads it back.
-fn for_each_prop_value(p: &Property, mut f: impl FnMut(&Value)) {
-    match &p.kind {
+fn for_each_prop_value(p: PropRef<'_>, mut f: impl FnMut(&Value)) {
+    match p.kind {
         PropertyKind::Data { value, .. } => f(value),
         PropertyKind::Accessor(acc) => {
             if let Some(g) = acc.get {
@@ -1280,8 +1281,8 @@ impl<'a> Encoder<'a> {
         }
     }
 
-    fn prop(&mut self, p: &Property) -> R<PropImg> {
-        Ok(match &p.kind {
+    fn prop(&mut self, p: PropRef<'_>) -> R<PropImg> {
+        Ok(match p.kind {
             PropertyKind::Data { value } => PropImg::Data {
                 value: self.value(value)?,
                 writable: p.writable,
