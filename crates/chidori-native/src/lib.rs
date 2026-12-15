@@ -9,7 +9,8 @@
 //!   accepts it only if every instruction is one of the known templates,
 //!   every memory access is an 8-byte slot inside the register window,
 //!   every jump lands on an instruction boundary inside the buffer, every
-//!   backward jump first spends one unit of the poll budget, and control
+//!   backward jump first spends one unit of the poll budget, the budget
+//!   is only ever spent just before a jump-if-zero to a return, and control
 //!   cannot run off the end. This is the trusted part, and it is small
 //!   enough to read in one sitting.
 //! - [`a64`] — the same emitter and checker for arm64.
@@ -21,7 +22,7 @@
 //! on: accepted code reads and writes only `window[0..slots]`, touches only
 //! `rax`, `rsi`, `xmm0`, `xmm1` and flags (all caller-saved), uses no stack
 //! besides the final `ret`, and returns after at most
-//! `budget × code length` instructions.
+//! `(budget + 1) × code length` instructions.
 #![deny(unsafe_code)]
 
 pub mod a64;

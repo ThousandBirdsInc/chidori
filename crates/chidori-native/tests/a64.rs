@@ -644,3 +644,19 @@ fn arm64_in_the_emulator_matches_x86_on_the_processor() {
         }
     }
 }
+
+/// A decrement that is not the poll of a back-edge could take the budget
+/// through zero, after which a later poll would not fire for 2^64 turns.
+#[test]
+fn rejects_a_spend_without_its_exit() {
+    let mut a = a64::Asm::new();
+    let (top, poll) = (a.label(), a.label());
+    a.spend();
+    a.bind(top);
+    a.spend();
+    a.jcc(Cc::E, poll);
+    a.jmp(top);
+    a.bind(poll);
+    a.ret_imm(0);
+    assert!(a64::check(&a.finish().unwrap(), 4).is_err());
+}

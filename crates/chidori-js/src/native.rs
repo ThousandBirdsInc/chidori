@@ -356,3 +356,49 @@ pub fn compile(code: &[KOp]) -> Option<Unit> {
     }
     Unit::new(&e.a.finish()?, KWIN)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The tier falls back silently when the checker declines, so a checker
+    /// rule that rejected the emitter's own loop shape would only show up as
+    /// lost speed. Pin that a loop with every kind of back-edge loads.
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn loops_pass_the_checker() {
+        let code = [
+            KOp::Const { dst: 0, k: 0.0 },
+            KOp::BrCmpK {
+                cmp: CmpOp::Ge,
+                a: 0,
+                k: 10.0,
+                if_true: true,
+                target: 6,
+            },
+            KOp::BrTruthy { src: 1, target: 1 },
+            KOp::BrCmpK {
+                cmp: CmpOp::Lt,
+                a: 1,
+                k: 3.0,
+                if_true: true,
+                target: 2,
+            },
+            KOp::AddKBr {
+                dst: 0,
+                a: 0,
+                k: 1.0,
+                target: 1,
+            },
+            KOp::Br { target: 1 },
+            KOp::Exit {
+                resume_ip: 0,
+                shape: 0,
+            },
+        ];
+        assert!(compile(&code).is_some());
+    }
+}

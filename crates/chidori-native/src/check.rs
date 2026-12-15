@@ -42,17 +42,20 @@
 //! - `ret` pops the return address. With (I2) `rsp` is the entry value, so
 //!   it returns to the loader. No template pushes or pops otherwise.
 //!
-//! **Termination.** Call an execution of a backward jump a *back step*.
-//! Offsets strictly increase between back steps, so at most one pass over
-//! the buffer happens between two of them. A backward jump is accepted
-//! only as the last of `sub rsi,1; jz F; jmp back`, with no jump into the
-//! `jz` or the `jmp`. So every back step is preceded, with nothing in
-//! between, by a decrement of `rsi` that did not reach zero. `rsi` is
-//! written by nothing else. Starting from `rsi` = `budget` >= 1, the
-//! decrement reaches zero at the `budget`-th time at the latest, and then
-//! the `jz` is taken. Its target `F` is a return (`ret`, or `mov eax` then
-//! `ret`), so execution ends there. Total: fewer than `budget` back steps,
-//! and at most `budget` passes over the buffer.
+//! **Termination.** `rsi` is written only by `sub rsi,1`, which is
+//! accepted only when directly followed by `jz F` with `F` a return
+//! (`ret`, or `mov eax` then `ret`). So, by induction, `rsi` >= 1 before
+//! every decrement: it starts at `budget` >= 1, and a decrement that
+//! reaches zero is followed by the `jz`, which is then taken and ends
+//! execution at `F`. The count therefore never wraps past zero.
+//!
+//! Call an execution of a backward jump a *back step*. Offsets strictly
+//! increase between back steps, so at most one pass over the buffer
+//! happens between two of them. A backward jump is accepted only as the
+//! last of `sub rsi,1; jz F; jmp back`, with no jump into the `jz` or the
+//! `jmp`. So every back step is preceded, with nothing in between, by a
+//! decrement of `rsi` that did not reach zero. Total: fewer than `budget`
+//! back steps, and at most `budget` passes over the buffer.
 //!
 //! **Registers.** The templates write only `rax`, `rsi`, `xmm0`, `xmm1`
 //! and flags, all of which the calling convention lets a callee destroy.
@@ -71,14 +74,20 @@ pub enum CheckError {
     WindowAccess(usize),
     /// Jump target is not the start of an instruction in the buffer.
     JumpTarget(usize),
-    /// Backward jump that does not spend poll budget first.
+    /// Backward jump that does not spend poll budget first, or a jump
+    /// that lands between a spend and its backward jump.
     UnpolledBackEdge(usize),
+    /// A budget decrement that is not directly followed by a jump-if-zero
+    /// to a return.
+    UnguardedSpend(usize),
     /// The last instruction can fall off the end of the buffer.
     FallsOffEnd,
 }
 
+/// What a decoded template does to control flow. Shared with the arm64
+/// checker, where a jump target is a word index and `jz` is `b.eq`.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     Plain,
     Spend,
     /// conditional jump (target offset, is `jz`)
@@ -87,104 +96,183 @@ enum Kind {
     Ret,
 }
 
-fn u32_at(code: &[u8], at: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
+/// What the checker has decided about one offset of the buffer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Mark {
+    /// Not the start of a template: no jump may land here.
+    Inside,
+    /// Start of a template.
+    Start,
+    /// Start of a return (`ret`, or `mov eax, imm32` directly followed by
+    /// `ret`; on arm64 the three-word return unit).
+    Return,
+    /// The `jz` or the `jmp` of a polled back-edge: no jump may land here.
+    Guarded,
 }
+
+/// The longest template, `mov rax, imm64`.
+const MAX_LEN: usize = 10;
 
 /// Decode one template at `at`: its length and kind.
 fn decode(code: &[u8], at: usize, slots: usize) -> Result<(usize, Kind), CheckError> {
     let unknown = CheckError::UnknownInstruction(at);
-    let rest = &code[at..];
-    let jump = |len: usize| -> Result<usize, CheckError> {
-        let rel = u32_at(code, at + len - 4).ok_or(unknown)? as i32 as i64;
-        usize::try_from(at as i64 + len as i64 + rel).map_err(|_| CheckError::JumpTarget(at))
-    };
-    match rest {
+    // The bytes at `at`, zero-filled past the end of the buffer. A match
+    // below counts only if all `len` bytes of the template are real.
+    let avail = code.len() - at;
+    let b = |k: usize| if k < avail { code[at + k] } else { 0 };
+    let w: [u8; MAX_LEN] = [b(0), b(1), b(2), b(3), b(4), b(5), b(6), b(7), b(8), b(9)];
+    // What the template is, before its operands are looked at.
+    enum Shape {
+        Window,
+        Plain,
+        Spend,
+        Jcc(bool),
+        Jmp,
+        Ret,
+    }
+    let (len, shape) = match w {
         // movsd xmm0|xmm1, [rdi+disp32]  /  movsd [rdi+disp32], xmm0
-        [0xF2, 0x0F, 0x10, 0x87 | 0x8F, ..] | [0xF2, 0x0F, 0x11, 0x87, ..] => {
-            let d = u32_at(code, at + 4).ok_or(unknown)? as usize;
+        [0xF2, 0x0F, 0x10, 0x87 | 0x8F, ..] | [0xF2, 0x0F, 0x11, 0x87, ..] => (8, Shape::Window),
+        // addsd / mulsd / subsd / divsd xmm0, xmm1
+        [0xF2, 0x0F, 0x58 | 0x59 | 0x5C | 0x5E, 0xC1, ..] => (4, Shape::Plain),
+        // mov rax, imm64
+        [0x48, 0xB8, ..] => (10, Shape::Plain),
+        // movq xmm0|xmm1, rax
+        [0x66, 0x48, 0x0F, 0x6E, 0xC0 | 0xC8, ..] => (5, Shape::Plain),
+        // ucomisd xmm0, xmm1  /  ucomisd xmm1, xmm0
+        [0x66, 0x0F, 0x2E, 0xC1 | 0xC8, ..] => (4, Shape::Plain),
+        // sub rsi, 1
+        [0x48, 0x83, 0xEE, 0x01, ..] => (4, Shape::Spend),
+        // cmp edx, imm32
+        [0x81, 0xFA, ..] => (6, Shape::Plain),
+        // mov eax, imm32
+        [0xB8, ..] => (5, Shape::Plain),
+        // jcc rel32 (b, ae, e, ne, be, a, p, np)
+        [0x0F, cc @ (0x82..=0x87 | 0x8A | 0x8B), ..] => (6, Shape::Jcc(cc == 0x84)),
+        // jmp rel32
+        [0xE9, ..] => (5, Shape::Jmp),
+        // ret
+        [0xC3, ..] => (1, Shape::Ret),
+        _ => return Err(unknown),
+    };
+    if avail < len {
+        return Err(unknown);
+    }
+    // The last four bytes of a longer template: its displacement.
+    let last = if len >= 4 {
+        i32::from_le_bytes([w[len - 4], w[len - 3], w[len - 2], w[len - 1]])
+    } else {
+        0
+    };
+    let jump = || {
+        usize::try_from(at as i64 + len as i64 + last as i64)
+            .map_err(|_| CheckError::JumpTarget(at))
+    };
+    let kind = match shape {
+        Shape::Window => {
+            // The processor sign-extends the displacement: a negative
+            // one is below the window whatever `slots` is.
+            let d = usize::try_from(last).map_err(|_| CheckError::WindowAccess(at))?;
             if !d.is_multiple_of(8) || d / 8 >= slots {
                 return Err(CheckError::WindowAccess(at));
             }
-            Ok((8, Kind::Plain))
+            Kind::Plain
         }
-        // addsd / mulsd / subsd / divsd xmm0, xmm1
-        [0xF2, 0x0F, 0x58 | 0x59 | 0x5C | 0x5E, 0xC1, ..] => Ok((4, Kind::Plain)),
-        // mov rax, imm64
-        [0x48, 0xB8, ..] if rest.len() >= 10 => Ok((10, Kind::Plain)),
-        // movq xmm0|xmm1, rax
-        [0x66, 0x48, 0x0F, 0x6E, 0xC0 | 0xC8, ..] => Ok((5, Kind::Plain)),
-        // ucomisd xmm0, xmm1  /  ucomisd xmm1, xmm0
-        [0x66, 0x0F, 0x2E, 0xC1 | 0xC8, ..] => Ok((4, Kind::Plain)),
-        // sub rsi, 1
-        [0x48, 0x83, 0xEE, 0x01, ..] => Ok((4, Kind::Spend)),
-        // cmp edx, imm32
-        [0x81, 0xFA, ..] if rest.len() >= 6 => Ok((6, Kind::Plain)),
-        // mov eax, imm32
-        [0xB8, ..] if rest.len() >= 5 => Ok((5, Kind::Plain)),
-        // jcc rel32 (b, ae, e, ne, be, a, p, np)
-        [0x0F, cc @ (0x82..=0x87 | 0x8A | 0x8B), ..] if rest.len() >= 6 => {
-            Ok((6, Kind::Jcc(jump(6)?, *cc == 0x84)))
-        }
-        // jmp rel32
-        [0xE9, ..] if rest.len() >= 5 => Ok((5, Kind::Jmp(jump(5)?))),
-        [0xC3, ..] => Ok((1, Kind::Ret)),
-        _ => Err(unknown),
-    }
-}
-
-/// Whether the instruction at offset `t` is `ret`, or `mov eax, imm32`
-/// directly followed by `ret`.
-fn returns_at(code: &[u8], insns: &[(usize, Kind)], t: usize) -> bool {
-    let Ok(i) = insns.binary_search_by_key(&t, |&(at, _)| at) else {
-        return false;
+        Shape::Plain => Kind::Plain,
+        Shape::Spend => Kind::Spend,
+        Shape::Jcc(jz) => Kind::Jcc(jump()?, jz),
+        Shape::Jmp => Kind::Jmp(jump()?),
+        Shape::Ret => Kind::Ret,
     };
-    insns[i].1 == Kind::Ret || (code[t] == 0xB8 && matches!(insns.get(i + 1), Some((_, Kind::Ret))))
+    Ok((len, kind))
 }
 
 /// Accept `code` for a window of `slots` f64 registers, or say why not.
 pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
+    let mut marks = vec![Mark::Inside; code.len()];
+    let mut insns = vec![(0, Kind::Plain); code.len()];
+    check_bytes(code, slots, &mut marks, &mut insns)
+}
+
+/// The checker proper. `marks` (all [`Mark::Inside`] on entry) and `insns`
+/// are scratch space as long as `code`; it allocates nothing, which is
+/// what lets a model checker cover it exhaustively.
+pub(crate) fn check_bytes(
+    code: &[u8],
+    slots: usize,
+    marks: &mut [Mark],
+    insns: &mut [(usize, Kind)],
+) -> Result<(), CheckError> {
     if code.is_empty() {
         return Err(CheckError::Empty);
     }
-    let mut starts = vec![false; code.len()];
-    let mut insns: Vec<(usize, Kind)> = Vec::new();
+    let mut count = 0;
     let mut at = 0;
     while at < code.len() {
         let (len, kind) = decode(code, at, slots)?;
-        starts[at] = true;
-        insns.push((at, kind));
+        marks[at] = Mark::Start;
+        if kind == Kind::Ret {
+            marks[at] = Mark::Return;
+            // `mov eax, imm32` directly before the `ret` returns too.
+            if count > 0 && code[insns[count - 1].0] == 0xB8 {
+                marks[insns[count - 1].0] = Mark::Return;
+            }
+        }
+        insns[count] = (at, kind);
+        count += 1;
         at += len;
     }
-    for (i, &(at, kind)) in insns.iter().enumerate() {
+    control_flow(&insns[..count], marks, 1)
+}
+
+/// The control-flow rules, for both processors. `units` are the decoded
+/// templates in order as (index into `marks`, kind); `marks` says where
+/// templates and returns start. `scale` turns an index into the byte
+/// offset reported in errors.
+pub(crate) fn control_flow(
+    units: &[(usize, Kind)],
+    marks: &mut [Mark],
+    scale: usize,
+) -> Result<(), CheckError> {
+    for n in 0..units.len() {
+        let (at, kind) = units[n];
+        if kind == Kind::Spend {
+            // The budget may only be decremented as `spend; jz <return>`.
+            // The count is at least 1 before every spend, so it never
+            // wraps: when it reaches zero the `jz` is taken and execution
+            // ends at the return.
+            let exits = matches!(units.get(n + 1), Some(&(_, Kind::Jcc(t, true)))
+                if t < marks.len() && marks[t] == Mark::Return);
+            if !exits {
+                return Err(CheckError::UnguardedSpend(at * scale));
+            }
+        }
         let target = match kind {
             Kind::Jcc(t, _) | Kind::Jmp(t) => t,
             _ => continue,
         };
-        if !starts.get(target).copied().unwrap_or(false) {
-            return Err(CheckError::JumpTarget(at));
+        if target >= marks.len() || marks[target] == Mark::Inside {
+            return Err(CheckError::JumpTarget(at * scale));
         }
         if target <= at {
-            // A backward jump must be `sub rsi,1; jz <forward>; jmp <back>`:
-            // each one spends budget, and at zero control leaves forward.
-            let polled = matches!(kind, Kind::Jmp(_))
-                && i >= 2
-                && insns[i - 2].1 == Kind::Spend
-                // ... and at zero budget control must return at once (`ret`,
-                // or `mov eax, imm32; ret`): if it could reach another
-                // back-edge the count would wrap and never be zero again.
-                && matches!(insns[i - 1], (jz_at, Kind::Jcc(t, true))
-                    if t > jz_at && returns_at(code, &insns, t))
-                // nothing may jump between the spend and the back jump
-                && !insns.iter().any(|&(_, k)| {
-                    matches!(k, Kind::Jcc(t, _) | Kind::Jmp(t) if t == insns[i - 1].0 || t == at)
-                });
-            if !polled {
-                return Err(CheckError::UnpolledBackEdge(at));
+            // A backward jump must be the last of `spend; jz <return>;
+            // jmp <back>`, so each one spends budget first.
+            if !(matches!(kind, Kind::Jmp(_)) && n >= 2 && units[n - 2].1 == Kind::Spend) {
+                return Err(CheckError::UnpolledBackEdge(at * scale));
+            }
+            marks[units[n - 1].0] = Mark::Guarded;
+            marks[at] = Mark::Guarded;
+        }
+    }
+    // Nothing may jump between a spend and its backward jump.
+    for &(at, kind) in units {
+        if let Kind::Jcc(t, _) | Kind::Jmp(t) = kind {
+            if marks[t] == Mark::Guarded {
+                return Err(CheckError::UnpolledBackEdge(at * scale));
             }
         }
     }
-    match insns.last() {
+    match units.last() {
         Some((_, Kind::Ret | Kind::Jmp(_))) => Ok(()),
         _ => Err(CheckError::FallsOffEnd),
     }
@@ -314,7 +402,7 @@ mod tests {
         a.ret_imm(0);
         assert!(matches!(
             check(&a.finish().unwrap(), 4),
-            Err(CheckError::UnpolledBackEdge(_))
+            Err(CheckError::UnguardedSpend(_))
         ));
     }
 
@@ -343,5 +431,32 @@ mod tests {
             }
         }
         assert!(accepted >= code.len() as u32); // the identity mutations
+    }
+
+    /// A decrement that is not the poll of a back-edge could take the
+    /// budget through zero, after which a later poll would not fire for
+    /// 2^64 turns.
+    #[test]
+    fn rejects_a_spend_without_its_exit() {
+        let mut a = Asm::new();
+        let (top, poll) = (a.label(), a.label());
+        a.spend();
+        a.bind(top);
+        a.spend();
+        a.jcc(Cc::E, poll);
+        a.jmp(top);
+        a.bind(poll);
+        a.ret_imm(0);
+        assert!(check(&a.finish().unwrap(), 4).is_err());
+    }
+
+    /// The processor sign-extends the 32-bit displacement, so one with the
+    /// top bit set addresses memory below the window however large the
+    /// window is.
+    #[test]
+    fn rejects_a_negative_displacement() {
+        // movsd xmm0, [rdi - 8] ; ret
+        let code = [0xF2, 0x0F, 0x10, 0x87, 0xF8, 0xFF, 0xFF, 0xFF, 0xC3];
+        assert!(check(&code, usize::MAX).is_err());
     }
 }

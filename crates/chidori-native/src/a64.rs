@@ -16,7 +16,7 @@
 //! Jumps may land only on the first word of a unit.
 
 use crate::asm::{Arith, Cc, Label};
-use crate::check::CheckError;
+use crate::check::{control_flow, CheckError, Kind, Mark};
 
 const LDR_D0: u32 = 0xFD40_0000; // ldr d0, [x0, #imm12*8]
 const LDR_D1: u32 = 0xFD40_0001;
@@ -232,16 +232,6 @@ impl Asm {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Plain,
-    Spend,
-    /// conditional branch (target word index, is `b.eq`)
-    Cond(usize, bool),
-    Jump(usize),
-    Ret,
-}
-
 fn sign_extend(v: u32, bits: u32) -> i64 {
     ((v as i64) << (64 - bits)) >> (64 - bits)
 }
@@ -295,10 +285,10 @@ fn decode(words: &[u32], i: usize, slots: usize) -> Result<(usize, Kind), CheckE
             return Err(unknown);
         }
         let t = target(sign_extend((w >> 5) & 0x7FFFF, 19))?;
-        return Ok((1, Kind::Cond(t, cond == EQ)));
+        return Ok((1, Kind::Jcc(t, cond == EQ)));
     }
     if w & 0xFC00_0000 == B {
-        return Ok((1, Kind::Jump(target(sign_extend(w & 0x03FF_FFFF, 26))?)));
+        return Ok((1, Kind::Jmp(target(sign_extend(w & 0x03FF_FFFF, 26))?)));
     }
     Err(unknown)
 }
@@ -313,18 +303,19 @@ pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
         .chunks_exact(4)
         .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
         .collect();
-    let mut starts = vec![false; words.len()];
+    let mut marks = vec![Mark::Inside; words.len()];
     let mut units = vec![(0, Kind::Plain); words.len()];
-    check_words(&words, slots, &mut starts, &mut units)
+    check_words(&words, slots, &mut marks, &mut units)
 }
 
-/// The checker proper, on whole words. `starts` and `units` are scratch
-/// space as long as `words`; it allocates nothing, which is what lets the
-/// model checker in `proofs` cover it exhaustively.
+/// The checker proper, on whole words. `marks` (all [`Mark::Inside`] on
+/// entry) and `units` are scratch space as long as `words`; it allocates
+/// nothing, which is what lets the model checker in `proofs` cover it
+/// exhaustively.
 fn check_words(
     words: &[u32],
     slots: usize,
-    starts: &mut [bool],
+    marks: &mut [Mark],
     units: &mut [(usize, Kind)],
 ) -> Result<(), CheckError> {
     if words.is_empty() {
@@ -334,54 +325,16 @@ fn check_words(
     let mut i = 0;
     while i < words.len() {
         let (len, kind) = decode(words, i, slots)?;
-        starts[i] = true;
+        marks[i] = if kind == Kind::Ret {
+            Mark::Return
+        } else {
+            Mark::Start
+        };
         units[count] = (i, kind);
         count += 1;
         i += len;
     }
-    let units = &units[..count];
-    for n in 0..count {
-        let (at, kind) = units[n];
-        let target = match kind {
-            Kind::Cond(t, _) | Kind::Jump(t) => t,
-            _ => continue,
-        };
-        if target >= words.len() || !starts[target] {
-            return Err(CheckError::JumpTarget(at * 4));
-        }
-        if target <= at {
-            // A backward jump must be `subs x1,x1,#1; b.eq <forward>;
-            // b <back>`. Nothing may jump onto the `b.eq` or the `b`, and
-            // the `b.eq` must go to a return: if control could reach
-            // another back-edge at zero budget, the count would wrap and
-            // never be zero again.
-            let shape = matches!(kind, Kind::Jump(_)) && n >= 2 && units[n - 2].1 == Kind::Spend;
-            let exit = match (shape, units[n.saturating_sub(1)]) {
-                (true, (eq_at, Kind::Cond(t, true))) if t > eq_at => Some((eq_at, t)),
-                _ => None,
-            };
-            let Some((eq_at, exit)) = exit else {
-                return Err(CheckError::UnpolledBackEdge(at * 4));
-            };
-            let mut exit_returns = false;
-            for &(u_at, u_kind) in units {
-                match u_kind {
-                    Kind::Cond(t, _) | Kind::Jump(t) if t == eq_at || t == at => {
-                        return Err(CheckError::UnpolledBackEdge(at * 4));
-                    }
-                    Kind::Ret if u_at == exit => exit_returns = true,
-                    _ => {}
-                }
-            }
-            if !exit_returns {
-                return Err(CheckError::UnpolledBackEdge(at * 4));
-            }
-        }
-    }
-    match units[count - 1].1 {
-        Kind::Ret | Kind::Jump(_) => Ok(()),
-        _ => Err(CheckError::FallsOffEnd),
-    }
+    control_flow(&units[..count], marks, 4)
 }
 
 /// Machine-checked (bounded) safety of [`check_words`], run with
@@ -400,7 +353,7 @@ fn check_words(
 /// modelled; any conditional branch on float flags may go either way.
 #[cfg(kani)]
 mod proofs {
-    use super::{check_words, Kind};
+    use super::{check_words, Kind, Mark};
 
     const WORDS: usize = 4;
     const SLOTS: usize = 3;
@@ -516,10 +469,10 @@ mod proofs {
         kani::assume(slots <= SLOTS);
         let budget: u64 = kani::any();
         kani::assume(budget >= 1 && budget <= BUDGET);
-        let mut starts = [false; WORDS];
+        let mut marks = [Mark::Inside; WORDS];
         let mut units = [(0, Kind::Plain); WORDS];
         let words = &words[..len];
-        if check_words(words, slots, &mut starts[..len], &mut units[..len]).is_ok() {
+        if check_words(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
             assert!(safe(words, slots, budget));
         }
     }
