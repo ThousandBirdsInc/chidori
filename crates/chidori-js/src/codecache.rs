@@ -425,12 +425,13 @@ pub(crate) mod source_info {
 /// A `typeof` result name: stored as text, read back as the same static
 /// the compiler uses.
 pub(crate) mod typeof_tag {
-    pub fn serialize<S: serde::Serializer>(v: &&'static str, s: S) -> Result<S::Ok, S::Error> {
-        s.serialize_str(v)
+    use crate::reg::TypeofTag;
+    pub fn serialize<S: serde::Serializer>(v: &TypeofTag, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(v.name())
     }
-    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<TypeofTag, D::Error> {
         let s = <String as serde::Deserialize>::deserialize(d)?;
-        crate::names::typeof_tag(&s).ok_or_else(|| serde::de::Error::custom("unknown typeof name"))
+        TypeofTag::of(&s).ok_or_else(|| serde::de::Error::custom("unknown typeof name"))
     }
 }
 

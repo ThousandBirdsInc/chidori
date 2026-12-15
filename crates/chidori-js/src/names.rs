@@ -129,22 +129,3 @@ pub fn typeof_name(s: &str) -> Option<JsString> {
         _ => return None,
     })
 }
-
-/// The `&'static str` type tag matching an arbitrary string, when it is one
-/// of the eight `typeof` names — the compile-time half of the fused
-/// typeof-dispatch test (`ROp::TypeofBr`): `Value::type_of` returns exactly
-/// these statics, so content equality of a typeof result against such a
-/// literal is `type_of(v) == tag`.
-pub fn typeof_tag(s: &str) -> Option<&'static str> {
-    Some(match s {
-        "undefined" => "undefined",
-        "object" => "object",
-        "boolean" => "boolean",
-        "number" => "number",
-        "string" => "string",
-        "symbol" => "symbol",
-        "function" => "function",
-        "bigint" => "bigint",
-        _ => return None,
-    })
-}

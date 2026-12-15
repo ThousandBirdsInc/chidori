@@ -76,9 +76,37 @@ use std::collections::HashMap;
 use crate::bytecode::{CmpOp, IcEntry, Op};
 use crate::exec::ArithKind;
 
-/// One of the eight `typeof` result names (`names::typeof_tag`). An alias so
-/// the serialization derive on [`ROp`] does not take it for borrowed input.
-pub type TypeofTag = &'static str;
+/// One of the eight `typeof` result names, held as its index in
+/// [`TYPEOF_NAMES`]: one byte, where a string reference would be sixteen and
+/// would set the size (and alignment) of every [`ROp`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TypeofTag(u8);
+
+const TYPEOF_NAMES: [&str; 8] = [
+    "undefined",
+    "object",
+    "boolean",
+    "number",
+    "string",
+    "symbol",
+    "function",
+    "bigint",
+];
+
+impl TypeofTag {
+    /// The tag for `s`, when `s` is a `typeof` result name.
+    pub fn of(s: &str) -> Option<TypeofTag> {
+        TYPEOF_NAMES
+            .iter()
+            .position(|n| *n == s)
+            .map(|i| TypeofTag(i as u8))
+    }
+    /// The name, equal by content to what `Value::type_of` returns.
+    #[inline]
+    pub fn name(self) -> &'static str {
+        TYPEOF_NAMES[self.0 as usize & 7]
+    }
+}
 
 /// Compiled register program for one function. Stored on
 /// [`crate::bytecode::FuncProto::reg`]; executed by `Vm::run_reg_frame`.
@@ -2584,7 +2612,7 @@ impl Emitter<'_> {
                         let tag = if eq_kind || ne_kind {
                             match self.consts.get(k as usize) {
                                 Some(crate::bytecode::Const::String(s)) => {
-                                    crate::names::typeof_tag(s.as_str())
+                                    TypeofTag::of(s.as_str())
                                 }
                                 _ => None,
                             }
