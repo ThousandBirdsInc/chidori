@@ -442,6 +442,12 @@ impl IcEntry {
     pub fn ext(&self) -> Option<std::cell::Ref<'_, IcExt>> {
         self.cold().map(|c| c.ext.borrow())
     }
+    /// The site's polymorphic caches, if it has any, for a lookup that may
+    /// reorder them.
+    #[inline]
+    pub fn ext_reorder(&self) -> Option<std::cell::RefMut<'_, IcExt>> {
+        self.cold().map(|c| c.ext.borrow_mut())
+    }
     /// The site's polymorphic caches, for filling.
     #[inline]
     pub fn ext_mut(&self) -> std::cell::RefMut<'_, IcExt> {

@@ -4655,8 +4655,8 @@ impl Vm {
                     // shape, a getter) would otherwise pay a full — and
                     // failing — own-property lookup on every visit before
                     // reaching the entry that answers it.
-                    let poly = match ic.ext() {
-                        Some(ext) => crate::ic::chain_lookup(o, &ext),
+                    let poly = match ic.ext_reorder() {
+                        Some(mut ext) => crate::ic::chain_lookup(o, &mut ext),
                         None => crate::ic::ChainHit::Miss,
                     };
                     match poly {
@@ -4717,8 +4717,8 @@ impl Vm {
                 let hit = if poly_missed {
                     crate::ic::ChainHit::Miss
                 } else {
-                    match ic.ext() {
-                        Some(ext) => crate::ic::chain_lookup(&start, &ext),
+                    match ic.ext_reorder() {
+                        Some(mut ext) => crate::ic::chain_lookup(&start, &mut ext),
                         None => crate::ic::ChainHit::Miss,
                     }
                 };

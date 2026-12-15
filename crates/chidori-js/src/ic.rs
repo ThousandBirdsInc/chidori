@@ -121,8 +121,13 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
 }
 
 /// Consult the read entries for a lookup starting at `start`.
+///
+/// The entries are searched in order, and one that answers moves a place
+/// toward the front: a site that sees many receiver shapes (a field read on
+/// every kind of tree node, say) still sees a few of them most of the time,
+/// and those end up being the first ones compared.
 #[inline]
-pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
+pub(crate) fn chain_lookup(start: &JsObject, ext: &mut IcExt) -> ChainHit {
     let Some(first) = &ext.chain0 else {
         return ChainHit::Miss;
     };
@@ -134,10 +139,20 @@ pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
         ChainHit::Miss => {}
         hit => return hit,
     }
-    for e in &ext.chain {
+    for (i, e) in ext.chain.iter().enumerate() {
         match entry_lookup(e, start, &sb, epoch) {
             ChainHit::Miss => {}
-            hit => return hit,
+            hit => {
+                match i.checked_sub(1) {
+                    Some(prev) => ext.chain.swap(prev, i),
+                    None => {
+                        if let Some(first) = &mut ext.chain0 {
+                            std::mem::swap(first, &mut ext.chain[0]);
+                        }
+                    }
+                }
+                return hit;
+            }
         }
     }
     ChainHit::Miss
@@ -293,13 +308,10 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
             ext.chain0 = Some(entry);
         } else if ext.chain.len() + 1 < IC_WAYS {
             ext.chain.push(entry);
-        } else {
-            let v = ext.victim as usize % IC_WAYS;
-            ext.victim = ext.victim.wrapping_add(1);
-            match v.checked_sub(1) {
-                None => ext.chain0 = Some(entry),
-                Some(i) => ext.chain[i] = entry,
-            }
+        } else if let Some(last) = ext.chain.last_mut() {
+            // Full: hits move entries toward the front, so the last one is
+            // the one that has gone longest without answering.
+            *last = entry;
         }
     });
 }
