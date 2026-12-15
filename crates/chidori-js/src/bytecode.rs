@@ -1888,6 +1888,11 @@ pub struct Kernel {
     #[cfg(feature = "jit")]
     #[serde(skip)]
     pub native: crate::jit::NativeCache,
+    /// Template native code for this kernel (`native` feature; see
+    /// `crate::native`). Same contract as `native` above.
+    #[cfg(feature = "native")]
+    #[serde(skip)]
+    pub tmpl: crate::native::TemplateCache,
     /// Synthetic BATCH kernels built around this FUNCTION kernel by the
     /// array-HOF batch driver (`jit` feature; see `crate::jit::BatchCache`),
     /// one per batch mode, each carrying its own `native` cache compiled

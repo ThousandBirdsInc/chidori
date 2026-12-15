@@ -1,0 +1,15 @@
+[package]
+name = "chidori-native"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository.workspace = true
+description = "Template machine code for chidori-js numeric kernels: safe emitter, safe checker, and the one small unsafe loader."
+publish = false
+
+[lints]
+workspace = true
+
+[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
+libc = "0.2"

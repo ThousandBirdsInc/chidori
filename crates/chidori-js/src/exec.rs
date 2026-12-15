@@ -1265,6 +1265,35 @@ impl Vm {
                 }
             }
         }
+        // Template native tier (`native` feature): run the kernel's checked
+        // machine code from pc 0 over this kernel's window. It returns the
+        // pc of the first op it does not implement (the loop below continues
+        // there), or — every `POLL_BUDGET` taken back-edges — a poll request
+        // naming the back-edge target. On an interrupt, hand over to the
+        // loop with its poll counter primed so its next back-edge performs
+        // the ordinary latch-and-unwind.
+        #[cfg(feature = "native")]
+        if self.native_enabled && pc == 0 {
+            if let Some(unit) = k.tmpl.get(&k.code) {
+                let mut entry = 0u32;
+                loop {
+                    let r = unit.run(&mut regs[..KWIN], entry, crate::native::POLL_BUDGET);
+                    if r & crate::native::POLL == 0 {
+                        pc = r as usize;
+                        break;
+                    }
+                    entry = r & !crate::native::POLL;
+                    if interrupt
+                        .as_ref()
+                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
+                    {
+                        pc = entry as usize;
+                        poll = 0xFF;
+                        break;
+                    }
+                }
+            }
+        }
         // Masked fixed window: `w` is this kernel's window (first KWIN slots);
         // `wtail` holds the pinned-callee windows at KWIN strides (CALLEES
         // only). Every register index is `< n_regs ≤ KWIN` by translation, so
@@ -6580,10 +6609,16 @@ impl Vm {
                                                     let d = *dst as usize & RM;
                                                     let take = crate::reg::TAKE as usize;
                                                     if oi & take != 0 && oi & RM != d {
-                                                        Value::put(&mut regs[oi & RM], Value::Undefined);
+                                                        Value::put(
+                                                            &mut regs[oi & RM],
+                                                            Value::Undefined,
+                                                        );
                                                     }
                                                     if ki & take != 0 && ki & RM != d {
-                                                        Value::put(&mut regs[ki & RM], Value::Undefined);
+                                                        Value::put(
+                                                            &mut regs[ki & RM],
+                                                            Value::Undefined,
+                                                        );
                                                     }
                                                     Value::put(&mut regs[d], v.clone());
                                                     hit = true;
@@ -6628,7 +6663,10 @@ impl Vm {
                                                         }
                                                         for i in [oi, ki, si] {
                                                             if i & take != 0 && i & RM != d {
-                                                                Value::put(&mut regs[i & RM], Value::Undefined);
+                                                                Value::put(
+                                                                    &mut regs[i & RM],
+                                                                    Value::Undefined,
+                                                                );
                                                             }
                                                         }
                                                         hit = true;

@@ -19,6 +19,12 @@ fn main() {
     {
         e.vm.op_budget = Some(n);
     }
+    // CHIDORI_NATIVE=0 turns the template native tier off (`native` feature),
+    // for same-binary A/B runs.
+    #[cfg(feature = "native")]
+    if std::env::var("CHIDORI_NATIVE").is_ok_and(|v| v == "0") {
+        e.vm.native_enabled = false;
+    }
     // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
     let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
         Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),

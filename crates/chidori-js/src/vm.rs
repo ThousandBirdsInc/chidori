@@ -534,6 +534,10 @@ pub struct Vm {
     /// guard and exit materialization; everything else is unchanged.
     #[cfg(feature = "jit")]
     pub jit_enabled: bool,
+    /// Switch for the template native tier (`native` feature; see
+    /// `crate::native`). ON by default when the feature is compiled in.
+    #[cfg(feature = "native")]
+    pub native_enabled: bool,
     pub(crate) kernel_regs: Vec<f64>,
     /// Scratch cache of the array-base objects for the active kernel (see
     /// `kernel_regs`); cleared after every activation so the pool never
@@ -656,6 +660,8 @@ impl Vm {
             stack_frame_pool: Vec::new(),
             #[cfg(feature = "jit")]
             jit_enabled: false,
+            #[cfg(feature = "native")]
+            native_enabled: true,
             kernel_regs: Vec::new(),
             kernel_objs: Vec::new(),
             kernel_prop_slots: Vec::new(),

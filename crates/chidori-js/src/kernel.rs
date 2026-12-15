@@ -1006,6 +1006,8 @@ fn translate_inner(x: &mut Xlate) -> Option<Kernel> {
         uses_char_code: x.uses_char_code,
         shapes: shapes.into_boxed_slice(),
         futile: std::cell::Cell::new(0),
+        #[cfg(feature = "native")]
+        tmpl: crate::native::TemplateCache::default(),
         #[cfg(feature = "jit")]
         native: crate::jit::NativeCache::new(),
         #[cfg(feature = "jit")]

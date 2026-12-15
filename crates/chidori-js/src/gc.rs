@@ -758,7 +758,8 @@ impl Vm {
         self.gc_allocs_since_collect.set(0);
         if self.gc_stress == 0 {
             let live = self.gc_lists.borrow().objects.len();
-            self.gc_auto_threshold.set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
+            self.gc_auto_threshold
+                .set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
         }
         swept
     }
@@ -853,6 +854,8 @@ impl Vm {
             dummy_bf,
             #[cfg(feature = "jit")]
                 jit_enabled: _,
+            #[cfg(feature = "native")]
+                native_enabled: _,
             kernel_regs: _,
             // Kernel scratch is only meaningful inside a kernel activation,
             // which contains no safepoint.
