@@ -134,3 +134,60 @@ fn op_budget_is_unaffected() {
     };
     assert_eq!(left(true), left(false));
 }
+
+#[test]
+fn negation_truthiness_and_comparison_values() {
+    same("let s = 0, z = 0; for (let i = 0; i < 2000; i++) { z = -z; s = s + 1 / z - -i; } return s + ':' + 1 / z;");
+    same("let n = 0, x = 5; for (let i = 0; i < 3000; i++) { x = x - 1; if (x) n = n + 1; if (!x) n = n + 100; } return n;");
+    same("let n = 0, q = 0 / 0; for (let i = 0; i < 3000; i++) { if (q) n = n + 1; else n = n + 2; if (i - 1500) n = n + 4; } return n;");
+    same("let n = 0; for (let i = 0; i < 3000; i++) { const b = i < 1000; const c = i === 7; if (b) n = n + 1; if (c) n = n + 50; } return n;");
+}
+
+/// Randomized numeric loops, tier on versus off. A fixed seed keeps the run
+/// reproducible; the generator only emits number-typed locals, so every
+/// loop is a kernel candidate.
+#[test]
+fn random_numeric_loops() {
+    let mut seed = 0x2545_F491_4F6C_DD1Du64;
+    let mut next = move |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let vars = ["a", "b", "c", "d"];
+    let consts = [
+        "0", "1", "-1", "0.5", "3", "-2.25", "1e300", "(0/0)", "(1/0)", "-0",
+    ];
+    for _ in 0..400 {
+        let mut body = String::new();
+        for _ in 0..2 + next(6) {
+            let dst = vars[next(4) as usize];
+            let lhs = vars[next(4) as usize];
+            let rhs = if next(2) == 0 {
+                vars[next(4) as usize]
+            } else {
+                consts[next(consts.len() as u64) as usize]
+            };
+            let op = ["+", "-", "*", "/"][next(4) as usize];
+            let cmp = ["<", "<=", ">", ">=", "===", "!=="][next(6) as usize];
+            match next(5) {
+                0 => body += &format!("{dst} = {lhs} {op} {rhs};"),
+                1 => body += &format!("if ({lhs} {cmp} {rhs}) {dst} = {dst} {op} i;"),
+                2 => body += &format!("if ({lhs} {cmp} {rhs}) {dst} = -{lhs}; else {dst} = {rhs};"),
+                3 => body += &format!("if ({lhs}) {dst} = {dst} + 1; else {dst} = {rhs} {op} 2;"),
+                _ => body += &format!("if ({lhs} {cmp} {rhs}) break;"),
+            }
+        }
+        let n = 300 + next(900);
+        let init: Vec<String> = vars
+            .iter()
+            .map(|v| format!("{v} = {}", consts[next(consts.len() as u64) as usize]))
+            .collect();
+        same(&format!(
+            "let {}; let i = 0; for (i = 0; i < {n}; i++) {{ {body} }} \
+             return [a, b, c, d, i].map(x => Object.is(x, -0) ? '-0' : String(x)).join(',');",
+            init.join(", ")
+        ));
+    }
+}

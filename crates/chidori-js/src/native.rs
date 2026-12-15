@@ -109,6 +109,11 @@ impl Emit {
     /// comparison with NaN is false except `!=`).
     fn cond(&mut self, pc: usize, cmp: CmpOp, if_true: bool, t: u16) {
         let d = self.dest(pc, t);
+        self.cond_to(cmp, if_true, d);
+    }
+
+    /// As [`Emit::cond`], to an explicit label.
+    fn cond_to(&mut self, cmp: CmpOp, if_true: bool, d: Label) {
         let a = &mut self.a;
         match cmp {
             CmpOp::Lt | CmpOp::Le => a.cmp10(),
@@ -156,7 +161,9 @@ pub fn compile(code: &[KOp]) -> Option<Unit> {
             KOp::Br { target }
             | KOp::AddKBr { target, .. }
             | KOp::BrCmp { target, .. }
-            | KOp::BrCmpK { target, .. } => target,
+            | KOp::BrCmpK { target, .. }
+            | KOp::BrFalsy { target, .. }
+            | KOp::BrTruthy { target, .. } => target,
             _ => continue,
         };
         if !in_range(t) {
@@ -259,6 +266,44 @@ pub fn compile(code: &[KOp]) -> Option<Unit> {
                 e.a.arith(Arith::Add);
                 e.a.store0(slot(d2));
                 e.a.jmp(e.labels[(pc + 2).min(n)]);
+            }
+            // `-x` as `x * -1`: exact for every input, signed zeros and
+            // infinities included.
+            KOp::Neg { dst, src } => {
+                e.a.load0(slot(src));
+                e.a.const1(-1.0);
+                e.a.arith(Arith::Mul);
+                e.a.store0(slot(dst));
+            }
+            // Truthiness is `x != 0 && !NaN`: after comparing with zero,
+            // "equal or unordered" is exactly ZF.
+            KOp::BrFalsy { src, target } => {
+                e.a.load0(slot(src));
+                e.a.const1(0.0);
+                e.a.cmp01();
+                let d = e.dest(pc, target);
+                e.a.jcc(Cc::E, d);
+            }
+            KOp::BrTruthy { src, target } => {
+                e.a.load0(slot(src));
+                e.a.const1(0.0);
+                e.a.cmp01();
+                let d = e.dest(pc, target);
+                e.a.jcc(Cc::Ne, d);
+            }
+            // A comparison materialized as 1.0 / 0.0.
+            KOp::CmpSet { cmp, dst, a, b } => {
+                let (yes, end) = (e.a.label(), e.a.label());
+                e.a.load0(slot(a));
+                e.a.load1(slot(b));
+                e.cond_to(cmp, true, yes);
+                e.a.const0(0.0);
+                e.a.store0(slot(dst));
+                e.a.jmp(end);
+                e.a.bind(yes);
+                e.a.const0(1.0);
+                e.a.store0(slot(dst));
+                e.a.bind(end);
             }
             KOp::Br { target } => e.jump(pc, target),
             KOp::BrCmp {
