@@ -1396,7 +1396,7 @@ pub(crate) enum PropStorage {
         shape: Rc<crate::shape::Shape>,
         slots: Vec<Property>,
     },
-    Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
+    Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
 }
 
 thread_local! {
@@ -1549,8 +1549,10 @@ impl Iterator for PropsIntoValues {
     }
 }
 
+// Field order is fixed: see `gc::GcBox` for why the property storage and
+// the kind come first.
+#[repr(C)]
 pub struct ObjectData {
-    pub proto: Option<JsObject>,
     /// The ordinary own-property storage. Private to this module: every other
     /// part of the engine goes through the `own_*` accessor API below, so the
     /// backing representation can vary (shaped vs dictionary) without the
@@ -1572,6 +1574,7 @@ pub struct ObjectData {
     /// identity already pins the key set.
     ic_watched: bool,
     pub internal: Internal,
+    pub proto: Option<JsObject>,
     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
     /// Boxed so the common no-privates object pays one pointer. Attached
     /// directly to the receiver — even a Proxy — with no traps and no
@@ -1585,7 +1588,7 @@ impl ObjectData {
     pub(crate) fn dead() -> Self {
         ObjectData {
             proto: None,
-            props: PropStorage::Dict(Default::default()),
+            props: PropStorage::default(),
             extensible: false,
             has_idx_keys: false,
             ic_watched: false,
@@ -1670,7 +1673,7 @@ impl ObjectData {
                 for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
                     map.insert(k.clone(), p);
                 }
-                self.props = PropStorage::Dict(map);
+                self.props = PropStorage::Dict(Box::new(map));
             }
         }
         match &mut self.props {
@@ -2063,7 +2066,7 @@ impl ObjectData {
         if self.ic_watched {
             bump_dict_epoch();
         }
-        self.props = PropStorage::Dict(map);
+        self.props = PropStorage::Dict(Box::new(map));
     }
 
     /// Take every own property VALUE, leaving the storage empty (teardown /

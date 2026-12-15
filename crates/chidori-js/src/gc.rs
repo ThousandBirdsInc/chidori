@@ -87,10 +87,15 @@ const HEAP_UNOWNED: u32 = u32::MAX;
 
 /// One heap slot: an object's data, the epoch of the collection that last
 /// marked it, and the id of the heap that owns it.
+///
+/// The slot is two cache lines and starts on one. A property read needs the
+/// borrow flag, the shape and slot pointers and the object's kind; the field
+/// order here and in [`ObjectData`] puts all of them in the first line.
+#[repr(C, align(64))]
 pub struct GcBox {
-    pub(crate) cell: RefCell<ObjectData>,
     mark: Cell<u32>,
     heap: Cell<u32>,
+    pub(crate) cell: RefCell<ObjectData>,
 }
 
 impl GcBox {
