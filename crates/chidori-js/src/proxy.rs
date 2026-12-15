@@ -122,15 +122,15 @@ impl Vm {
                 if let Some(p) = own_property_descriptor(&target, key) {
                     if !p.configurable {
                         match &p.kind {
-                            PropertyKind::Data { value, writable } if !writable => {
+                            PropertyKind::Data { value } if !p.writable => {
                                 if !same_value(&result, value) {
                                     return Err(self.throw_type(
                                         "proxy get trap violated invariant for a non-configurable, non-writable data property",
                                     ));
                                 }
                             }
-                            PropertyKind::Accessor { get, .. }
-                                if get.is_none() && !result.is_undefined() =>
+                            PropertyKind::Accessor(acc)
+                                if acc.get.is_none() && !result.is_undefined() =>
                             {
                                 return Err(self.throw_type(
                                         "proxy get trap must report undefined for a non-configurable accessor with no getter",
@@ -178,17 +178,14 @@ impl Vm {
                 if let Some(p) = own_property_descriptor(&target, key) {
                     if !p.configurable {
                         match &p.kind {
-                            PropertyKind::Data {
-                                value: tv,
-                                writable,
-                            } if !writable => {
+                            PropertyKind::Data { value: tv } if !p.writable => {
                                 if !same_value(&value, tv) {
                                     return Err(self.throw_type(
                                         "proxy set: cannot change a non-configurable, non-writable property to a different value",
                                     ));
                                 }
                             }
-                            PropertyKind::Accessor { set, .. } if set.is_none() => {
+                            PropertyKind::Accessor(acc) if acc.set.is_none() => {
                                 return Err(self.throw_type(
                                     "proxy set: cannot set a non-configurable accessor property that has no setter",
                                 ));
@@ -615,7 +612,7 @@ impl Vm {
                         // A non-configurable, non-writable result cannot be reported
                         // for a non-configurable, writable target data property.
                         Some(p) => {
-                            if let PropertyKind::Data { writable: true, .. } = &p.kind {
+                            if let (true, PropertyKind::Data { .. }) = (p.writable, &p.kind) {
                                 let rw = self.get_prop(&r, &PropertyKey::str("writable"))?;
                                 if !self.to_boolean(&rw) {
                                     return Err(self.throw_type(
@@ -669,10 +666,8 @@ impl Vm {
             return Ok(true);
         }
         match &current.kind {
-            PropertyKind::Data {
-                value: cur_val,
-                writable: cur_writable,
-            } => {
+            PropertyKind::Data { value: cur_val } => {
+                let cur_writable = &current.writable;
                 // Cannot change a data property into an accessor.
                 if desc_is_accessor {
                     return Ok(false);
@@ -694,10 +689,8 @@ impl Vm {
                 }
                 Ok(true)
             }
-            PropertyKind::Accessor {
-                get: cur_get,
-                set: cur_set,
-            } => {
+            PropertyKind::Accessor(acc) => {
+                let (cur_get, cur_set) = (acc.get, acc.set);
                 // Cannot change an accessor into a data property.
                 if desc_is_data {
                     return Ok(false);
@@ -769,8 +762,8 @@ impl Vm {
             let own = own_property_descriptor(&cur, key);
             match own {
                 Some(p) => match p.kind {
-                    PropertyKind::Accessor { set, .. } => {
-                        return match set {
+                    PropertyKind::Accessor(acc) => {
+                        return match acc.set {
                             Some(setter) => {
                                 self.call(Value::Object(setter), receiver, &[value])?;
                                 Ok(true)
@@ -778,8 +771,8 @@ impl Vm {
                             None => Ok(false),
                         };
                     }
-                    PropertyKind::Data { writable, .. } => {
-                        if !writable {
+                    PropertyKind::Data { .. } => {
+                        if !p.writable {
                             return Ok(false);
                         }
                         // A writable data property exists on the chain: the write
@@ -903,9 +896,9 @@ impl Vm {
                         }
                         // Step 16.c: a non-configurable, writable target data
                         // property cannot be redefined as non-writable.
-                        if let PropertyKind::Data { writable, .. } = &p.kind {
+                        if let PropertyKind::Data { .. } = &p.kind {
                             if !p.configurable
-                                && *writable
+                                && p.writable
                                 && self.has_prop(&desc, &PropertyKey::str("writable"))?
                             {
                                 let w = self.get_prop(&desc, &PropertyKey::str("writable"))?;

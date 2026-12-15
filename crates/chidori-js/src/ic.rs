@@ -112,8 +112,10 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
     }
     match b.own_prop_at(slot as usize).map(|p| &p.kind) {
         Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
-        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(Value::Object(*g)),
-        Some(PropertyKind::Accessor { get: None, .. }) => ChainHit::Value(Value::Undefined),
+        Some(PropertyKind::Accessor(acc)) => match acc.get {
+            Some(g) => ChainHit::Getter(Value::Object(g)),
+            None => ChainHit::Value(Value::Undefined),
+        },
         None => ChainHit::Miss,
     }
 }
@@ -227,10 +229,7 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
     match &e.kind {
         SetIcKind::Own(slot) => {
             if let Some(prop) = b.own_prop_at_mut(*slot as usize) {
-                if let PropertyKind::Data {
-                    value: cell,
-                    writable: true,
-                } = &mut prop.kind
+                if let (true, PropertyKind::Data { value: cell }) = (prop.writable, &mut prop.kind)
                 {
                     *cell = value.clone();
                     return true;
@@ -386,12 +385,10 @@ impl Vm {
                 if let Some((idx, _, prop)) = b.own_get_full(&key) {
                     let hit = match &prop.kind {
                         PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
-                        PropertyKind::Accessor { get: Some(g), .. } => {
-                            ChainHit::Getter(Value::Object(*g))
-                        }
-                        PropertyKind::Accessor { get: None, .. } => {
-                            ChainHit::Value(Value::Undefined)
-                        }
+                        PropertyKind::Accessor(acc) => match acc.get {
+                            Some(g) => ChainHit::Getter(Value::Object(g)),
+                            None => ChainHit::Value(Value::Undefined),
+                        },
                     };
                     break (idx as u32, hit);
                 }

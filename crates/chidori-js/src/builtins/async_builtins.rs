@@ -45,7 +45,7 @@ fn install_promise(vm: &mut Vm) {
     vm.realm.promise_species_getter = {
         let key = PropertyKey::Sym(vm.realm.symbol_species.clone());
         let g = ctor.borrow().own_get(&key).and_then(|p| match &p.kind {
-            PropertyKind::Accessor { get: Some(g), .. } => Some(*g),
+            PropertyKind::Accessor(acc) => acc.get,
             _ => None,
         });
         g
@@ -94,8 +94,8 @@ fn install_promise(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Promise"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

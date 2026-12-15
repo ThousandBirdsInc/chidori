@@ -70,8 +70,8 @@ pub fn install(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("BigInt"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

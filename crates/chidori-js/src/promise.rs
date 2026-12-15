@@ -92,7 +92,7 @@ impl Vm {
         let key = PropertyKey::Sym(self.realm.symbol_species.clone());
         matches!(
             ctor.borrow().own_get(&key),
-            Some(p) if matches!(&p.kind, PropertyKind::Accessor { get: Some(g), .. } if g.same(getter))
+            Some(p) if matches!(&p.kind, PropertyKind::Accessor(acc) if acc.get.is_some_and(|g| g.same(getter)))
         )
     }
 

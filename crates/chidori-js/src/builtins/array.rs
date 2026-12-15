@@ -1631,8 +1631,8 @@ fn install_unscopables(vm: &mut Vm, proto: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(unsc),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -2171,8 +2171,8 @@ fn install_iterator_protos(vm: &mut Vm) {
             Property {
                 kind: PropertyKind::Data {
                     value: Value::str(tag),
-                    writable: false,
                 },
+                writable: false,
                 enumerable: false,
                 configurable: true,
             },

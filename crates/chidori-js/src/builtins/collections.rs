@@ -827,8 +827,8 @@ fn define_to_string_tag(vm: &mut Vm, proto: &JsObject, tag: &str) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str(tag),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

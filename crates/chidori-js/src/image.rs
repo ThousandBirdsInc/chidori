@@ -429,12 +429,12 @@ fn intern_symbol(b: &mut Baseline, s: &JsSymbol) -> bool {
 fn for_each_prop_value(p: &Property, mut f: impl FnMut(&Value)) {
     match &p.kind {
         PropertyKind::Data { value, .. } => f(value),
-        PropertyKind::Accessor { get, set } => {
-            if let Some(g) = get {
-                f(&Value::Object(*g));
+        PropertyKind::Accessor(acc) => {
+            if let Some(g) = acc.get {
+                f(&Value::Object(g));
             }
-            if let Some(s) = set {
-                f(&Value::Object(*s));
+            if let Some(s) = acc.set {
+                f(&Value::Object(s));
             }
         }
     }
@@ -691,18 +691,18 @@ fn fingerprint(b: &Baseline, o: &JsObject) -> u64 {
         h.u8(prop.enumerable as u8);
         h.u8(prop.configurable as u8);
         match &prop.kind {
-            PropertyKind::Data { value, writable } => {
+            PropertyKind::Data { value } => {
                 h.u8(0);
-                h.u8(*writable as u8);
+                h.u8(prop.writable as u8);
                 hash_value(b, value, &mut h);
             }
-            PropertyKind::Accessor { get, set } => {
+            PropertyKind::Accessor(acc) => {
                 h.u8(1);
-                for v in [get, set] {
+                for v in [acc.get, acc.set] {
                     match v {
                         Some(v) => {
                             h.u8(1);
-                            hash_value(b, &Value::Object(*v), &mut h);
+                            hash_value(b, &Value::Object(v), &mut h);
                         }
                         None => h.u8(0),
                     }
@@ -1282,19 +1282,19 @@ impl<'a> Encoder<'a> {
 
     fn prop(&mut self, p: &Property) -> R<PropImg> {
         Ok(match &p.kind {
-            PropertyKind::Data { value, writable } => PropImg::Data {
+            PropertyKind::Data { value } => PropImg::Data {
                 value: self.value(value)?,
-                writable: *writable,
+                writable: p.writable,
                 enumerable: p.enumerable,
                 configurable: p.configurable,
             },
-            PropertyKind::Accessor { get, set } => PropImg::Accessor {
-                get: match get {
-                    Some(g) => Some(self.value(&Value::Object(*g))?),
+            PropertyKind::Accessor(acc) => PropImg::Accessor {
+                get: match acc.get {
+                    Some(g) => Some(self.value(&Value::Object(g))?),
                     None => None,
                 },
-                set: match set {
-                    Some(s) => Some(self.value(&Value::Object(*s))?),
+                set: match acc.set {
+                    Some(s) => Some(self.value(&Value::Object(s))?),
                     None => None,
                 },
                 enumerable: p.enumerable,
@@ -2095,8 +2095,8 @@ impl<'a> Decoder<'a> {
             } => Property {
                 kind: PropertyKind::Data {
                     value: self.value(value)?,
-                    writable: *writable,
                 },
+                writable: *writable,
                 enumerable: *enumerable,
                 configurable: *configurable,
             },
@@ -2106,16 +2106,17 @@ impl<'a> Decoder<'a> {
                 enumerable,
                 configurable,
             } => Property {
-                kind: PropertyKind::Accessor {
-                    get: match get {
+                kind: PropertyKind::accessor(
+                    match get {
                         Some(g) => crate::value::accessor_fn(&self.value(g)?),
                         None => None,
                     },
-                    set: match set {
+                    match set {
                         Some(s) => crate::value::accessor_fn(&self.value(s)?),
                         None => None,
                     },
-                },
+                ),
+                writable: false,
                 enumerable: *enumerable,
                 configurable: *configurable,
             },

@@ -1091,8 +1091,8 @@ impl Vm {
                 Property {
                     kind: crate::value::PropertyKind::Data {
                         value: Value::str("Module"),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: false,
                 },

@@ -1093,9 +1093,9 @@ impl Trace for Property {
     fn trace(&self, t: &mut Tracer) {
         match &self.kind {
             PropertyKind::Data { value, .. } => t.value(value),
-            PropertyKind::Accessor { get, set } => {
-                get.trace(t);
-                set.trace(t);
+            PropertyKind::Accessor(acc) => {
+                acc.get.trace(t);
+                acc.set.trace(t);
             }
         }
     }

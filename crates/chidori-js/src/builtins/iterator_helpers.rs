@@ -63,8 +63,8 @@ pub fn install(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(iter_proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -124,8 +124,8 @@ pub fn install(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Iterator Helper"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -793,10 +793,8 @@ fn install_ignoring_accessor(
     home.borrow_mut().own_insert(
         key,
         Property {
-            kind: PropertyKind::Accessor {
-                get: Some(getter),
-                set: Some(setter),
-            },
+            kind: PropertyKind::accessor(Some(getter), Some(setter)),
+            writable: false,
             enumerable: false,
             configurable: true,
         },

@@ -2534,7 +2534,8 @@ impl Vm {
             }
         };
         let hidden = |value: Value, writable: bool| Property {
-            kind: PropertyKind::Data { value, writable },
+            kind: PropertyKind::Data { value },
+            writable,
             enumerable: false,
             configurable: false,
         };

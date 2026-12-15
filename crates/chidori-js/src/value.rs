@@ -1318,6 +1318,8 @@ pub fn protos_allow_any_index_create(start: &JsObject) -> bool {
 #[derive(Clone)]
 pub struct Property {
     pub kind: PropertyKind,
+    /// Meaningful for data properties only; `false` on accessors.
+    pub writable: bool,
     pub enumerable: bool,
     pub configurable: bool,
 }
@@ -1326,15 +1328,25 @@ pub struct Property {
 pub enum PropertyKind {
     Data {
         value: Value,
-        writable: bool,
     },
-    /// Getter and setter are callable objects or absent, so each is held
-    /// as an object reference (8 bytes) and not as a general value (16):
-    /// that keeps a property record at 32 bytes.
-    Accessor {
-        get: Option<JsObject>,
-        set: Option<JsObject>,
-    },
+    /// Boxed so a property record stays small: accessors are rare next to
+    /// data properties, and every record pays for the larger variant.
+    Accessor(Box<AccessorPair>),
+}
+
+/// An accessor property's functions. Each is a callable object or absent,
+/// so it is held as an object reference and not as a general value.
+#[derive(Clone, Copy, Default)]
+pub struct AccessorPair {
+    pub get: Option<JsObject>,
+    pub set: Option<JsObject>,
+}
+
+impl PropertyKind {
+    #[inline]
+    pub fn accessor(get: Option<JsObject>, set: Option<JsObject>) -> PropertyKind {
+        PropertyKind::Accessor(Box::new(AccessorPair { get, set }))
+    }
 }
 
 /// The function object in an accessor position: `None` for `undefined` (or
@@ -1352,10 +1364,8 @@ impl Property {
     /// ordinary assignment.
     pub fn data(value: Value) -> Property {
         Property {
-            kind: PropertyKind::Data {
-                value,
-                writable: true,
-            },
+            kind: PropertyKind::Data { value },
+            writable: true,
             enumerable: true,
             configurable: true,
         }
@@ -1363,10 +1373,8 @@ impl Property {
     /// Non-enumerable method/builtin property (writable, configurable).
     pub fn builtin(value: Value) -> Property {
         Property {
-            kind: PropertyKind::Data {
-                value,
-                writable: true,
-            },
+            kind: PropertyKind::Data { value },
+            writable: true,
             enumerable: false,
             configurable: true,
         }
@@ -1375,10 +1383,8 @@ impl Property {
     /// (e.g. `Math.PI`, `Number.MAX_VALUE`).
     pub fn frozen(value: Value) -> Property {
         Property {
-            kind: PropertyKind::Data {
-                value,
-                writable: false,
-            },
+            kind: PropertyKind::Data { value },
+            writable: false,
             enumerable: false,
             configurable: false,
         }
@@ -1386,7 +1392,7 @@ impl Property {
     pub fn value(&self) -> Option<&Value> {
         match &self.kind {
             PropertyKind::Data { value, .. } => Some(value),
-            PropertyKind::Accessor { .. } => None,
+            PropertyKind::Accessor(_) => None,
         }
     }
 }
@@ -2206,8 +2212,8 @@ impl ObjectData {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(len as f64),
-                        writable,
                     },
+                    writable,
                     enumerable: false,
                     configurable: false,
                 },
@@ -2253,7 +2259,7 @@ impl ObjectData {
         }
         let writable = self
             .own_get(&PropertyKey::str("length"))
-            .map(|p| matches!(&p.kind, PropertyKind::Data { writable, .. } if *writable))
+            .map(|p| p.writable)
             .unwrap_or(true);
         self.array_reify_length(needed, writable);
     }

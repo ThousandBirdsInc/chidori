@@ -136,8 +136,8 @@ fn ab_transfer(
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(m as f64),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: false,
                 },
@@ -192,8 +192,8 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(max as f64),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: false,
                 },
@@ -383,8 +383,8 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("ArrayBuffer"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -575,8 +575,8 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("SharedArrayBuffer"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -809,8 +809,8 @@ fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -2025,8 +2025,8 @@ fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(bytes_per),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: false,
                 },
@@ -2354,8 +2354,8 @@ fn install_data_view(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("DataView"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -3153,8 +3153,8 @@ fn install_atomics(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Atomics"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

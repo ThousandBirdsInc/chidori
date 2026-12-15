@@ -223,8 +223,8 @@ fn install_one(vm: &mut Vm, is_async: bool) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str(name),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

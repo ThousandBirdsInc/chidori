@@ -200,8 +200,8 @@ pub fn install(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Reflect"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -290,8 +290,8 @@ fn reflect_get(
         match found {
             Some(prop) => match prop.kind {
                 PropertyKind::Data { value, .. } => return Ok(value),
-                PropertyKind::Accessor { get, .. } => {
-                    return match get {
+                PropertyKind::Accessor(acc) => {
+                    return match acc.get {
                         Some(getter) => vm.call(Value::Object(getter), receiver, &[]),
                         None => Ok(Value::Undefined),
                     }
@@ -371,8 +371,8 @@ pub(crate) fn reflect_set(
         let kind = {
             let b = cur.borrow();
             b.own_get(key).map(|p| match &p.kind {
-                PropertyKind::Accessor { set, .. } => DescKind::Accessor(set.map(Value::Object)),
-                PropertyKind::Data { writable, .. } => DescKind::Data(*writable),
+                PropertyKind::Accessor(acc) => DescKind::Accessor(acc.set.map(Value::Object)),
+                PropertyKind::Data { .. } => DescKind::Data(p.writable),
             })
         };
         match kind {
@@ -446,9 +446,9 @@ pub(crate) fn reflect_set(
     crate::builtins::fundamental::ns_tdz_check(vm, &robj, key)?;
     match own_property_descriptor(&robj, key) {
         Some(p) => match &p.kind {
-            PropertyKind::Accessor { .. } => Ok(false),
-            PropertyKind::Data { writable, .. } => {
-                if !*writable {
+            PropertyKind::Accessor(_) => Ok(false),
+            PropertyKind::Data { .. } => {
+                if !p.writable {
                     return Ok(false);
                 }
                 let dv = new_desc(vm, value, false)?;
@@ -497,14 +497,15 @@ fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
     {
         let mut b = o.borrow_mut();
         match &p.kind {
-            PropertyKind::Data { value, writable } => {
+            PropertyKind::Data { value } => {
                 b.own_insert(PropertyKey::str("value"), Property::data(value.clone()));
                 b.own_insert(
                     PropertyKey::str("writable"),
-                    Property::data(Value::Bool(*writable)),
+                    Property::data(Value::Bool(p.writable)),
                 );
             }
-            PropertyKind::Accessor { get, set } => {
+            PropertyKind::Accessor(acc) => {
+                let (get, set) = (acc.get, acc.set);
                 b.own_insert(
                     PropertyKey::str("get"),
                     Property::data(get.map_or(Value::Undefined, Value::Object)),

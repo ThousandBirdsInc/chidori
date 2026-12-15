@@ -169,10 +169,8 @@ fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn
         global.borrow_mut().own_insert(
             PropertyKey::str(name),
             Property {
-                kind: PropertyKind::Accessor {
-                    get: Some(getter),
-                    set: Some(setter),
-                },
+                kind: PropertyKind::accessor(Some(getter), Some(setter)),
+                writable: false,
                 enumerable: false,
                 configurable: true,
             },
@@ -231,10 +229,8 @@ fn install_restricted_properties(vm: &mut Vm) {
     use std::rc::Rc;
     fn frozen(value: Value) -> Property {
         Property {
-            kind: PropertyKind::Data {
-                value,
-                writable: false,
-            },
+            kind: PropertyKind::Data { value },
+            writable: false,
             enumerable: false,
             configurable: false,
         }
@@ -263,10 +259,8 @@ fn install_restricted_properties(vm: &mut Vm) {
     vm.realm.throw_type_error = tte;
 
     let poison = Property {
-        kind: PropertyKind::Accessor {
-            get: Some(tte),
-            set: Some(tte),
-        },
+        kind: PropertyKind::accessor(Some(tte), Some(tte)),
+        writable: false,
         enumerable: false,
         configurable: true,
     };
@@ -320,10 +314,8 @@ fn install_kind_function(
     // Non-writable, non-enumerable, configurable data property.
     fn ro_c(value: Value) -> Property {
         Property {
-            kind: PropertyKind::Data {
-                value,
-                writable: false,
-            },
+            kind: PropertyKind::Data { value },
+            writable: false,
             enumerable: false,
             configurable: true,
         }
@@ -344,8 +336,8 @@ fn install_kind_function(
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(func_proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },

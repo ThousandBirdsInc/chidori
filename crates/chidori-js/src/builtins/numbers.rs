@@ -759,8 +759,8 @@ fn install_math(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Math"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -1064,8 +1064,8 @@ fn install_json(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("JSON"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

@@ -369,7 +369,7 @@ impl Vm {
                                             && matches!(
                                                 &shadow_prop,
                                                 Some(Property {
-                                                    kind: PropertyKind::Accessor { .. },
+                                                    kind: PropertyKind::Accessor(_),
                                                     ..
                                                 })
                                             )

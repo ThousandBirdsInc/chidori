@@ -216,7 +216,7 @@ fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
             value: Value::Object(f),
             ..
         } if !accessor => Some(*f),
-        PropertyKind::Accessor { get: Some(f), .. } if accessor => Some(*f),
+        PropertyKind::Accessor(acc) if accessor => acc.get,
         _ => None,
     }
 }
@@ -236,10 +236,14 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
         if !b.own_contains_key(&PropertyKey::str(REGEXP_MARK)) {
             return None;
         }
-        match &b.own_get(&PropertyKey::str("lastIndex"))?.kind {
-            PropertyKind::Data {
-                value: Value::Number(n),
+        match b.own_get(&PropertyKey::str("lastIndex"))? {
+            Property {
+                kind:
+                    PropertyKind::Data {
+                        value: Value::Number(n),
+                    },
                 writable: true,
+                ..
             } => *n,
             _ => return None,
         }
@@ -1058,8 +1062,8 @@ fn install_regexp_string_iterator_proto(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("RegExp String Iterator"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -1480,10 +1484,8 @@ fn install_accessor(proto: &JsObject, name: &str, getter: JsObject) {
     proto.borrow_mut().own_insert(
         PropertyKey::str(name),
         Property {
-            kind: PropertyKind::Accessor {
-                get: Some(getter),
-                set: None,
-            },
+            kind: PropertyKind::accessor(Some(getter), None),
+            writable: false,
             enumerable: false,
             configurable: true,
         },

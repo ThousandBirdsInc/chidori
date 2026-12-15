@@ -218,10 +218,8 @@ impl Vm {
         {
             let mut b = o.borrow_mut();
             let slot = |value: Value| Property {
-                kind: PropertyKind::Data {
-                    value,
-                    writable: false,
-                },
+                kind: PropertyKind::Data { value },
+                writable: false,
                 enumerable: false,
                 configurable: false,
             };

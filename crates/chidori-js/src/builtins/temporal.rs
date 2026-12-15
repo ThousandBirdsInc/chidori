@@ -161,8 +161,8 @@ pub fn install(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Temporal"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -332,8 +332,8 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -528,8 +528,8 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Temporal.Duration"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -777,8 +777,8 @@ fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -903,8 +903,8 @@ fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Temporal.PlainTime"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -1070,8 +1070,8 @@ fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -1235,8 +1235,8 @@ fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Temporal.PlainDate"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -1324,8 +1324,8 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -1461,8 +1461,8 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Temporal.Instant"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -1588,8 +1588,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -1794,8 +1794,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Temporal.PlainDateTime"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -2250,8 +2250,8 @@ fn install_ctor_proto(vm: &Vm, ctor: &JsObject, proto: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(*proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -2270,8 +2270,8 @@ fn set_tag(vm: &Vm, proto: &JsObject, tag: &str) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str(tag),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

@@ -536,8 +536,8 @@ impl Vm {
             if let Some(prop) = b.own_get(&key) {
                 return matches!(
                     &prop.kind,
-                    PropertyKind::Accessor { get: Some(g), .. }
-                        if g.ptr_eq(canon)
+                    PropertyKind::Accessor(acc)
+                        if acc.get.is_some_and(|g| g.ptr_eq(canon))
                 );
             }
             cur = b.proto;
@@ -902,7 +902,8 @@ impl Vm {
                         idx,
                         _,
                         Property {
-                            kind: PropertyKind::Data { value, writable },
+                            kind: PropertyKind::Data { value },
+                            writable,
                             ..
                         },
                     )) = b.own_get_full(&PropertyKey::str(&p.key))
@@ -3380,10 +3381,8 @@ impl Vm {
                 b.own_insert(
                     PropertyKey::from_index(i as u32),
                     Property {
-                        kind: PropertyKind::Data {
-                            value: v.clone(),
-                            writable: true,
-                        },
+                        kind: PropertyKind::Data { value: v.clone() },
+                        writable: true,
                         enumerable: true,
                         configurable: true,
                     },
@@ -3394,8 +3393,8 @@ impl Vm {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(frame.args.len() as f64),
-                        writable: true,
                     },
+                    writable: true,
                     enumerable: false,
                     configurable: true,
                 },
@@ -3413,10 +3412,8 @@ impl Vm {
         o.borrow_mut().own_insert(
             iter_key,
             Property {
-                kind: PropertyKind::Data {
-                    value: values,
-                    writable: true,
-                },
+                kind: PropertyKind::Data { value: values },
+                writable: true,
                 enumerable: false,
                 configurable: true,
             },
@@ -3435,18 +3432,19 @@ impl Vm {
                         .as_ref()
                         .map(|f| Value::Object(*f))
                         .unwrap_or(Value::Undefined),
-                    writable: true,
                 },
+                writable: true,
                 enumerable: false,
                 configurable: true,
             }
         } else {
             let tte = Value::Object(self.realm.throw_type_error);
             Property {
-                kind: PropertyKind::Accessor {
-                    get: crate::value::accessor_fn(&tte),
-                    set: crate::value::accessor_fn(&tte),
-                },
+                kind: PropertyKind::accessor(
+                    crate::value::accessor_fn(&tte),
+                    crate::value::accessor_fn(&tte),
+                ),
+                writable: false,
                 enumerable: false,
                 configurable: false,
             }
@@ -4764,10 +4762,8 @@ impl Vm {
                     let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
                     if shape_ok {
                         if let Some(prop) = b.own_prop_at_mut(ic.own_slot.get() as usize) {
-                            if let PropertyKind::Data {
-                                value: slot,
-                                writable: true,
-                            } = &mut prop.kind
+                            if let (true, PropertyKind::Data { value: slot }) =
+                                (prop.writable, &mut prop.kind)
                             {
                                 Value::put(slot, value.clone());
                                 return Ok(value);
@@ -4778,10 +4774,8 @@ impl Vm {
                             b.own_get_index_mut(ic.own_slot.get() as usize)
                         {
                             if k == name {
-                                if let PropertyKind::Data {
-                                    value: slot,
-                                    writable: true,
-                                } = &mut prop.kind
+                                if let (true, PropertyKind::Data { value: slot }) =
+                                    (prop.writable, &mut prop.kind)
                                 {
                                     Value::put(slot, value.clone());
                                     return Ok(value);
@@ -4803,10 +4797,8 @@ impl Vm {
                     let mut absent = true;
                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
                         absent = false;
-                        if let PropertyKind::Data {
-                            value: slot,
-                            writable: true,
-                        } = &mut prop.kind
+                        if let (true, PropertyKind::Data { value: slot }) =
+                            (prop.writable, &mut prop.kind)
                         {
                             Value::put(slot, value.clone());
                             match new_shape {
@@ -5001,10 +4993,8 @@ impl Vm {
             let mut b = o.borrow_mut();
             if matches!(b.internal, Internal::Ordinary) {
                 if let Some((_, _, prop)) = b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
-                    if let PropertyKind::Data {
-                        value: slot,
-                        writable: true,
-                    } = &mut prop.kind
+                    if let (true, PropertyKind::Data { value: slot }) =
+                        (prop.writable, &mut prop.kind)
                     {
                         *slot = value.clone();
                         return Ok(value);
@@ -5285,8 +5275,8 @@ impl Vm {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Undefined,
-                        writable: true,
                     },
+                    writable: true,
                     enumerable: true,
                     configurable: deletable,
                 },
@@ -5311,8 +5301,8 @@ impl Vm {
                     p.configurable
                         || matches!(
                             &p.kind,
-                            PropertyKind::Data { writable, .. }
-                                if *writable && p.enumerable
+                            PropertyKind::Data { .. }
+                                if p.writable && p.enumerable
                         )
                 }
             }
@@ -5346,10 +5336,8 @@ impl Vm {
             b.own_insert(
                 key,
                 Property {
-                    kind: PropertyKind::Data {
-                        value,
-                        writable: true,
-                    },
+                    kind: PropertyKind::Data { value },
+                    writable: true,
                     enumerable: true,
                     configurable: deletable,
                 },
@@ -5395,8 +5383,8 @@ impl Vm {
             Property {
                 kind: PropertyKind::Data {
                     value: Value::Object(raw_arr),
-                    writable: false,
                 },
+                writable: false,
                 enumerable: false,
                 configurable: false,
             },
@@ -5560,8 +5548,8 @@ impl Vm {
                     Property {
                         kind: PropertyKind::Data {
                             value: Value::str(name),
-                            writable: false,
                         },
+                        writable: false,
                         enumerable: false,
                         configurable: true,
                     },
@@ -9406,21 +9394,22 @@ impl Vm {
             let mut b = o.borrow_mut();
             match b.own_get_mut(&key) {
                 Some(Property {
-                    kind: PropertyKind::Accessor { get: g, set: s },
+                    kind: PropertyKind::Accessor(acc),
                     ..
                 }) => {
                     if get.is_some() {
-                        *g = get;
+                        acc.get = get;
                     }
                     if set.is_some() {
-                        *s = set;
+                        acc.set = set;
                     }
                 }
                 _ => {
                     b.own_insert(
                         key,
                         Property {
-                            kind: PropertyKind::Accessor { get, set },
+                            kind: PropertyKind::accessor(get, set),
+                            writable: false,
                             enumerable,
                             configurable: true,
                         },
@@ -9472,7 +9461,8 @@ impl Vm {
             .fn_shapes
             .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
         let hidden = |value: Value, writable: bool, configurable: bool| Property {
-            kind: PropertyKind::Data { value, writable },
+            kind: PropertyKind::Data { value },
+            writable,
             enumerable: false,
             configurable,
         };
@@ -11066,11 +11056,8 @@ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bo
     }
     match b.own_prop_at_mut(ic.own_slot.get() as usize) {
         Some(Property {
-            kind:
-                PropertyKind::Data {
-                    value: slot,
-                    writable: true,
-                },
+            kind: PropertyKind::Data { value: slot },
+            writable: true,
             ..
         }) => {
             Value::put(slot, value.clone());

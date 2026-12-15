@@ -524,9 +524,9 @@ fn for_in_plan_cache_respects_per_object_attributes() {
     );
 }
 
-/// A property record is 32 bytes: growing it costs cache misses on every
+/// A property record is 24 bytes: growing it costs cache misses on every
 /// object (8 bytes more measured about 9% more second-level misses).
 #[test]
-fn property_record_is_32_bytes() {
-    assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 32);
+fn property_record_is_24_bytes() {
+    assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 24);
 }

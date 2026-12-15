@@ -880,8 +880,8 @@ impl Vm {
             Property {
                 kind: PropertyKind::Data {
                     value: Value::Number(len as f64),
-                    writable: false,
                 },
+                writable: false,
                 enumerable: false,
                 configurable: false,
             },
@@ -915,8 +915,8 @@ impl Vm {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(length as f64),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: true,
                 },
@@ -926,8 +926,8 @@ impl Vm {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::str(name),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: true,
                 },
@@ -965,8 +965,8 @@ impl Vm {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(length as f64),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: true,
                 },
@@ -976,8 +976,8 @@ impl Vm {
                 Property {
                     kind: PropertyKind::Data {
                         value: Value::str(name),
-                        writable: false,
                     },
+                    writable: false,
                     enumerable: false,
                     configurable: true,
                 },
@@ -994,8 +994,8 @@ impl Vm {
             Property {
                 kind: PropertyKind::Data {
                     value: Value::Object(*proto),
-                    writable: false,
                 },
+                writable: false,
                 enumerable: false,
                 configurable: false,
             },
@@ -1549,8 +1549,8 @@ impl Vm {
             match b.own_get(key) {
                 Some(prop) => match &prop.kind {
                     PropertyKind::Data { value, .. } => Step::Value(value.clone()),
-                    PropertyKind::Accessor { get, .. } => match get {
-                        Some(g) => Step::Getter(Value::Object(*g)),
+                    PropertyKind::Accessor(acc) => match acc.get {
+                        Some(g) => Step::Getter(Value::Object(g)),
                         None => Step::Value(Value::Undefined),
                     },
                 },
@@ -1797,11 +1797,12 @@ impl Vm {
                 let b = cur.borrow();
                 match b.own_get(key) {
                     Some(Property {
-                        kind: PropertyKind::Accessor { set, .. },
+                        kind: PropertyKind::Accessor(acc),
                         ..
-                    }) => Some(set.map(Value::Object)),
+                    }) => Some(acc.set.map(Value::Object)),
                     Some(Property {
-                        kind: PropertyKind::Data { writable, .. },
+                        kind: PropertyKind::Data { .. },
+                        writable,
                         ..
                     }) => {
                         if cur.same(&obj) {
@@ -1962,10 +1963,8 @@ impl Vm {
         let len_not_writable = matches!(
             b.own_get(&PropertyKey::str("length")),
             Some(Property {
-                kind: PropertyKind::Data {
-                    writable: false,
-                    ..
-                },
+                kind: PropertyKind::Data { .. },
+                writable: false,
                 ..
             })
         );
@@ -2030,17 +2029,14 @@ impl Vm {
         let mut ok = true;
         match b.own_get_mut(key) {
             Some(p) => match &mut p.kind {
-                PropertyKind::Data {
-                    value: slot,
-                    writable,
-                } => {
-                    if *writable {
+                PropertyKind::Data { value: slot } => {
+                    if p.writable {
                         *slot = value;
                     } else {
                         ok = false;
                     }
                 }
-                PropertyKind::Accessor { .. } => {
+                PropertyKind::Accessor(_) => {
                     // shouldn't get here (handled above), ignore
                     ok = false;
                 }

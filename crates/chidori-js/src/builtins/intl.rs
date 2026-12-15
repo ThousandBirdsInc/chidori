@@ -41,8 +41,8 @@ pub fn install(vm: &mut Vm) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Intl"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -167,8 +167,8 @@ fn new_locale_object(vm: &Vm, tag: String, proto: &JsObject) -> Value {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str(tag),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -337,8 +337,8 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -429,8 +429,8 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Intl.Locale"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -487,10 +487,8 @@ fn data_prop(target: &JsObject, key: &str, value: Value) {
     target.borrow_mut().own_insert(
         PropertyKey::str(key),
         Property {
-            kind: PropertyKind::Data {
-                value,
-                writable: true,
-            },
+            kind: PropertyKind::Data { value },
+            writable: true,
             enumerable: true,
             configurable: true,
         },
@@ -800,8 +798,8 @@ fn construct_plural_rules(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Resu
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(rec),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -823,8 +821,8 @@ fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -953,8 +951,8 @@ fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Intl.PluralRules"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },
@@ -1461,8 +1459,8 @@ fn construct_number_format(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Res
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(rec),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -1513,8 +1511,8 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::Object(proto),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: false,
         },
@@ -1651,8 +1649,8 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
         Property {
             kind: PropertyKind::Data {
                 value: Value::str("Intl.NumberFormat"),
-                writable: false,
             },
+            writable: false,
             enumerable: false,
             configurable: true,
         },

@@ -1490,10 +1490,11 @@ fn define_accessor(target: &JsObject, name: &str, get: Value, set: Option<Value>
     target.borrow_mut().own_insert(
         PropertyKey::str(name),
         Property {
-            kind: PropertyKind::Accessor {
-                get: crate::value::accessor_fn(&get),
-                set: set.as_ref().and_then(crate::value::accessor_fn),
-            },
+            kind: PropertyKind::accessor(
+                crate::value::accessor_fn(&get),
+                set.as_ref().and_then(crate::value::accessor_fn),
+            ),
+            writable: false,
             enumerable: false,
             configurable: true,
         },

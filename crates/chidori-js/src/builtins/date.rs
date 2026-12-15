@@ -1166,8 +1166,8 @@ pub fn install(vm: &mut Vm) {
             Property {
                 kind: PropertyKind::Data {
                     value: Value::Object(to_prim_fn),
-                    writable: false,
                 },
+                writable: false,
                 enumerable: false,
                 configurable: true,
             },
