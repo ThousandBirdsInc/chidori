@@ -2117,13 +2117,26 @@ impl Emitter<'_> {
                             Entry::Local(l) => l,
                             Entry::Reg(r) => r,
                             Entry::Temp => {
-                                // Move the receiver up to the post-swap slot.
+                                // The receiver belongs in the post-swap slot.
+                                // When the op just emitted produced it,
+                                // that op writes there directly (the
+                                // `StoreLocal` rewrite, applied to a
+                                // receiver); otherwise it is moved up.
                                 let up = self.canon(pos + 1);
                                 self.touch(up);
-                                self.push_op(ROp::Mov {
-                                    dst: up,
-                                    src: self.canon(pos),
-                                });
+                                let retargeted = match self.last_def {
+                                    Some(def) if def + 1 == self.code.len() => {
+                                        rop_set_dst(&mut self.code[def], up)
+                                    }
+                                    _ => false,
+                                };
+                                if !retargeted {
+                                    self.push_op(ROp::Mov {
+                                        dst: up,
+                                        src: self.canon(pos),
+                                    });
+                                }
+                                self.last_def = None;
                                 self.entries[pos] = Entry::Temp; // method lands here
                                 up
                             }

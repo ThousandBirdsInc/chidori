@@ -1002,3 +1002,30 @@ fn constant_compares_and_undefined_returns_are_fused() {
     assert!(ret >= 1, "a bare `return` is a single op");
     assert_eq!(loads, 0, "no operand constant is loaded into a register");
 }
+
+/// A method call's receiver is produced directly in the slot the call reads
+/// it from: `o.m()` on a freshly loaded `o` costs a load and a property
+/// read, with no register move between them.
+#[test]
+fn method_call_receivers_are_not_moved() {
+    use chidori_js::reg::ROp;
+    let proto = compile_script_regs(
+        "function outer() { var o = { m: function () { return 1; } }; return function () { return o.m() + o.m(); }; }",
+        true,
+    )
+    .expect("compiles");
+    let (mut calls, mut movs) = (0, 0);
+    walk_protos(&proto, &mut |p| {
+        if let Some(reg) = &p.reg {
+            for op in &reg.code {
+                match op {
+                    ROp::Call { has_this: true, .. } => calls += 1,
+                    ROp::Mov { .. } => movs += 1,
+                    _ => {}
+                }
+            }
+        }
+    });
+    assert_eq!(calls, 2, "both method calls translate");
+    assert_eq!(movs, 0, "no receiver is moved");
+}
