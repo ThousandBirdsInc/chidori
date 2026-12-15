@@ -33,7 +33,8 @@
 use std::rc::Rc;
 
 use crate::bytecode::{
-    ChainIc, ChainLevel, IcEntry, IcExt, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS, IC_WAYS,
+    ChainIc, ChainLevel, IcEntry, IcExt, ProtoLevels, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS,
+    IC_WAYS, NO_DICT_EPOCH,
 };
 use crate::value::{
     dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
@@ -196,7 +197,10 @@ fn entry_lookup(e: &ChainIc, start: &JsObject, sb: &ObjectData, epoch: u64) -> C
 /// Whether the live chain starting at `first` is exactly `levels` and then
 /// ends — the "key is absent from every prototype" half of an add entry.
 #[inline]
-fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
+fn protos_match<'a>(
+    first: Option<&JsObject>,
+    levels: impl Iterator<Item = &'a ChainLevel>,
+) -> bool {
     let mut cur = first.cloned();
     for level in levels {
         let Some(c) = cur else { return false };
@@ -212,41 +216,49 @@ fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
     cur.is_none()
 }
 
+/// Whether write entry `e` applies to a receiver at `shape` whose prototype
+/// is `proto`.
+#[inline(always)]
+fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<&JsObject>) -> bool {
+    if !Rc::ptr_eq(&e.from, shape) {
+        return false;
+    }
+    match &e.kind {
+        SetIcKind::Own(_) => true,
+        SetIcKind::Add { epoch, protos, .. } => {
+            (*epoch == NO_DICT_EPOCH || *epoch == dict_epoch())
+                && match protos {
+                    ProtoLevels::Few(l) => protos_match(proto, l.iter().flatten()),
+                    ProtoLevels::Many(l) => protos_match(proto, l.iter()),
+                }
+        }
+    }
+}
+
 /// Consult the write entries for a plain-object receiver (already mutably
-/// borrowed as `b`). `Ok(())` means the write was performed.
+/// borrowed as `b`). `true` means the write was performed.
 #[inline]
 pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool {
+    let Some(first) = &ext.set0 else {
+        return false;
+    };
     let Some(shape) = b.own_shape() else {
         return false;
     };
     // Entries that share `from` differ in the prototype chain they were
     // recorded against (one constructor body run for several classes).
-    let mut found: Option<&SetIc> = None;
-    for e in &ext.sets {
-        if !Rc::ptr_eq(&e.from, shape) {
-            continue;
+    let proto = b.proto;
+    let e = if set_entry_ok(first, shape, proto.as_ref()) {
+        first
+    } else {
+        match ext
+            .sets
+            .iter()
+            .find(|e| set_entry_ok(e, shape, proto.as_ref()))
+        {
+            Some(e) => e,
+            None => return false,
         }
-        match &e.kind {
-            SetIcKind::Own(_) => {
-                found = Some(e);
-                break;
-            }
-            SetIcKind::Add {
-                protos,
-                epoch,
-                has_dict,
-                ..
-            } => {
-                if (!*has_dict || *epoch == dict_epoch()) && protos_match(b.proto.as_ref(), protos)
-                {
-                    found = Some(e);
-                    break;
-                }
-            }
-        }
-    }
-    let Some(e) = found else {
-        return false;
     };
     match &e.kind {
         SetIcKind::Own(slot) => {
@@ -319,6 +331,7 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
         // Megamorphic: stop paying for entries that keep missing.
         ext.chain0 = None;
         ext.chain = Vec::new();
+        ext.set0 = None;
         ext.sets = Vec::new();
         return;
     }
@@ -356,22 +369,35 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
 
 fn push_set(ic: &IcEntry, entry: SetIc) {
     with_fillable(ic, |ext| {
-        if let Some(old) = ext.sets.iter_mut().find(|o| {
+        let same = |o: &SetIc| {
             Rc::ptr_eq(&o.from, &entry.from)
                 && match (&o.kind, &entry.kind) {
                     (SetIcKind::Add { protos: a, .. }, SetIcKind::Add { protos: b, .. }) => {
-                        same_levels(a, b)
+                        let (a, b) = (a.to_vec(), b.to_vec());
+                        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| same_level(x, y))
                     }
                     _ => true,
                 }
-        }) {
+        };
+        if let Some(old) = ext
+            .set0
+            .iter_mut()
+            .chain(ext.sets.iter_mut())
+            .find(|o| same(o))
+        {
             *old = entry;
-        } else if ext.sets.len() < IC_WAYS {
+        } else if ext.set0.is_none() {
+            ext.set0 = Some(entry);
+        } else if ext.sets.len() + 1 < IC_WAYS {
             ext.sets.push(entry);
         } else {
+            // Full: replace the entries in turn, the inline one included.
             let v = ext.victim as usize % IC_WAYS;
             ext.victim = ext.victim.wrapping_add(1);
-            ext.sets[v] = entry;
+            match v.checked_sub(1) {
+                Some(i) => ext.sets[i] = entry,
+                None => ext.set0 = Some(entry),
+            }
         }
     });
 }
@@ -524,9 +550,12 @@ impl Vm {
                     from,
                     kind: SetIcKind::Add {
                         to,
-                        protos: protos.into_boxed_slice(),
-                        epoch: dict_epoch(),
-                        has_dict,
+                        epoch: if has_dict {
+                            dict_epoch()
+                        } else {
+                            NO_DICT_EPOCH
+                        },
+                        protos: ProtoLevels::new(protos),
                     },
                 },
             );
@@ -551,7 +580,7 @@ impl Vm {
         Rc::ptr_eq(&e.from, shape)
             && e.key == *name
             && (!e.has_dict || e.epoch == dict_epoch())
-            && protos_match(b.proto.as_ref(), &e.protos)
+            && protos_match(b.proto.as_ref(), e.protos.iter())
             && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
     }
 

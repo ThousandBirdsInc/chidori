@@ -351,9 +351,11 @@ pub struct IcEntry {
 
 /// The part of an inline-cache site that a cached own-property hit does not
 /// read (see [`IcEntry`]). `repr(C)`: the polymorphic caches come first, so
-/// that their inline first entry starts the allocation.
+/// that their inline first entries start the allocation, and the record is
+/// aligned to a cache line so that each of the two sits within one line of
+/// it as far as its size allows (see [`IcExt`]).
 #[derive(Default)]
-#[repr(C)]
+#[repr(C, align(64))]
 pub struct IcCold {
     /// Polymorphic caches for everything the monomorphic fields do not
     /// cover. See [`IcExt`].
@@ -460,7 +462,11 @@ impl IcEntry {
 /// Layout (`repr(C)`): the first read-side entry is stored inline and comes
 /// first, so a site that settled on one outcome — a method found on the
 /// prototype of same-shaped receivers is the usual one — answers from this
-/// record alone, without following a pointer to an entry list.
+/// record alone, without following a pointer to an entry list. The first
+/// write-side entry follows it, inline as well: a site is a read or a write,
+/// so a write site finds its entry in the second cache line of the record
+/// (the sizes are asserted below) where it used to follow a pointer to the
+/// entry list and another to the entry's prototype levels.
 #[derive(Default)]
 #[repr(C)]
 pub struct IcExt {
@@ -470,9 +476,11 @@ pub struct IcExt {
     /// (functions, arrays, primitives). `chain0` is the first entry; it is
     /// `None` exactly when there are no entries at all.
     pub chain0: Option<ChainIc>,
-    pub chain: Vec<ChainIc>,
     /// Write-side entries: further receiver shapes for in-place writes, and
-    /// shape transitions for writes that ADD a property.
+    /// shape transitions for writes that ADD a property. `set0` is the
+    /// first entry; it is `None` exactly when there are no entries at all.
+    pub set0: Option<SetIc>,
+    pub chain: Vec<ChainIc>,
     pub sets: Vec<SetIc>,
     /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
     /// site is megamorphic and stops caching.
@@ -487,7 +495,7 @@ impl std::fmt::Debug for IcExt {
             f,
             "IcExt({} reads, {} writes)",
             self.chain.len() + usize::from(self.chain0.is_some()),
-            self.sets.len()
+            self.sets.len() + usize::from(self.set0.is_some())
         )
     }
 }
@@ -579,14 +587,56 @@ pub enum SetIcKind {
     Own(u32),
     /// The receiver lacks the key and so does its whole prototype chain
     /// (`protos`, starting at the receiver's prototype): the write appends
-    /// the property, moving the receiver to shape `to`.
+    /// the property, moving the receiver to shape `to`. `epoch` is
+    /// `value::dict_epoch()` at fill when some level is a dictionary-mode
+    /// object, and [`NO_DICT_EPOCH`] when none is (nothing to check).
     Add {
         to: Rc<crate::shape::Shape>,
-        protos: Box<[ChainLevel]>,
         epoch: u64,
-        has_dict: bool,
+        protos: ProtoLevels,
     },
 }
+
+/// [`SetIcKind::Add::epoch`] of an entry with no dictionary-mode level. The
+/// live epoch counts key-set changes up from zero and never gets here.
+pub const NO_DICT_EPOCH: u64 = u64::MAX;
+
+/// The prototype levels of a [`SetIcKind::Add`] entry. Up to two are stored
+/// in the entry itself — an object made by a constructor has its
+/// constructor's prototype and `Object.prototype` above it, an object
+/// literal just the latter — so checking them reads no other allocation.
+pub enum ProtoLevels {
+    /// `None` only after every `Some`.
+    Few([Option<ChainLevel>; 2]),
+    Many(Box<[ChainLevel]>),
+}
+
+impl ProtoLevels {
+    pub fn new(levels: Vec<ChainLevel>) -> ProtoLevels {
+        if levels.len() > 2 {
+            return ProtoLevels::Many(levels.into_boxed_slice());
+        }
+        let mut it = levels.into_iter();
+        ProtoLevels::Few([it.next(), it.next()])
+    }
+
+    /// The levels in order (fill-time comparisons; a lookup matches on the
+    /// two forms itself).
+    pub fn to_vec(&self) -> Vec<&ChainLevel> {
+        match self {
+            ProtoLevels::Few(l) => l.iter().flatten().collect(),
+            ProtoLevels::Many(l) => l.iter().collect(),
+        }
+    }
+}
+
+// An inline write entry must end where the second cache line of its site's
+// `IcCold` does: the borrow flag, the inline read entry, then this.
+const _: () = assert!(
+    std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() + std::mem::size_of::<SetIc>()
+        <= 128
+);
+const _: () = assert!(std::mem::offset_of!(IcExt, set0) == std::mem::size_of::<Option<ChainIc>>());
 
 impl FuncProto {
     /// Source position (byte offset) recorded for the op at `ip`, or `None`
