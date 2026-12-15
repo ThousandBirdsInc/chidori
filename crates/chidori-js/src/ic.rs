@@ -266,6 +266,44 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
     }
 }
 
+/// A cached property-ADDING write through a computed string key
+/// (`props[name] = value`, the copy loop of an object spread or of an
+/// element factory): assigning `key` to a plain object at shape `from`
+/// appends it, moving the object to `to`, as long as the prototype chain is
+/// still `protos` (none of which holds the key). The per-site caches cannot
+/// hold this — one site sees many keys — so these live in one table per VM,
+/// indexed by shape and key ([`Vm::keyed_add`]).
+pub(crate) struct KeyedAdd {
+    from: Rc<crate::shape::Shape>,
+    key: JsString,
+    to: Rc<crate::shape::Shape>,
+    protos: Box<[ChainLevel]>,
+    epoch: u64,
+    has_dict: bool,
+}
+
+/// Entries in the keyed-add table (a power of two).
+const KEYED_ADDS: usize = 256;
+
+/// The table index for a write of `key` to an object at `shape`: the shape's
+/// address mixed with the key's length and its first and last bytes — cheap,
+/// and equal for equal keys however they are stored.
+#[inline]
+fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
+    let bytes = key.wtf8_bytes();
+    let n = bytes.len();
+    let mut h = n as u64;
+    if let (Some(head), Some(tail)) = (bytes.first_chunk::<8>(), bytes.last_chunk::<8>()) {
+        h ^= u64::from_le_bytes(*head).rotate_left(7) ^ u64::from_le_bytes(*tail);
+    } else {
+        for &c in bytes {
+            h = (h << 8) | c as u64;
+        }
+    }
+    h ^= (Rc::as_ptr(shape) as usize as u64) >> 4;
+    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (KEYED_ADDS - 1)
+}
+
 fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
 }
@@ -465,7 +503,7 @@ impl Vm {
     ) -> Result<(), Value> {
         let key = PropertyKey::Str(name.clone());
         let base = Value::Object(*o);
-        let plan = self.set_add_plan(o, &key, ic);
+        let plan = self.set_add_plan(o, &key, Some(ic));
         if strict {
             self.set_prop_strict(&base, &key, value)?;
         } else {
@@ -496,6 +534,72 @@ impl Vm {
         Ok(())
     }
 
+    /// `o[name] = value` for a plain object `o`, already mutably borrowed as
+    /// `b`, when a cached entry says the write appends the property.
+    /// `false` (nothing done) sends the write to [`Vm::keyed_add_fill`].
+    #[inline]
+    pub(crate) fn keyed_add(&self, b: &mut ObjectData, name: &JsString, value: &Value) -> bool {
+        if self.keyed_adds.is_empty() || !b.extensible {
+            return false;
+        }
+        let Some(shape) = b.own_shape() else {
+            return false;
+        };
+        let Some(e) = &self.keyed_adds[keyed_add_index(shape, name)] else {
+            return false;
+        };
+        Rc::ptr_eq(&e.from, shape)
+            && e.key == *name
+            && (!e.has_dict || e.epoch == dict_epoch())
+            && protos_match(b.proto.as_ref(), &e.protos)
+            && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
+    }
+
+    /// The miss path of [`Vm::keyed_add`]: perform the ordinary `[[Set]]`,
+    /// and when it turned out to be a plain append with nothing on the
+    /// prototype chain to consult, remember the transition.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn keyed_add_fill(
+        &mut self,
+        o: &JsObject,
+        name: &JsString,
+        value: Value,
+        strict: bool,
+    ) -> Result<(), Value> {
+        let key = PropertyKey::Str(name.clone());
+        let base = Value::Object(*o);
+        let plan = self.set_add_plan(o, &key, None);
+        if strict {
+            self.set_prop_strict(&base, &key, value)?;
+        } else {
+            self.set_prop(&base, &key, value)?;
+        }
+        if let Some((from, protos, dicts)) = plan {
+            let to = match o.borrow().own_shape() {
+                Some(s) if s.appends(&from, &key) => s.clone(),
+                _ => return Ok(()),
+            };
+            let has_dict = !dicts.is_empty();
+            for d in &dicts {
+                d.borrow_mut().watch_for_ic();
+            }
+            if self.keyed_adds.is_empty() {
+                self.keyed_adds.resize_with(KEYED_ADDS, || None);
+            }
+            let at = keyed_add_index(&from, name);
+            self.keyed_adds[at] = Some(KeyedAdd {
+                from,
+                key: name.clone(),
+                to,
+                protos: protos.into_boxed_slice(),
+                epoch: dict_epoch(),
+                has_dict,
+            });
+        }
+        Ok(())
+    }
+
     /// The cacheable description of "assigning `key` to `o` appends an own
     /// property": the receiver's current shape and its prototype chain, none
     /// of whose levels holds the key. `None` when the write is anything else.
@@ -503,9 +607,9 @@ impl Vm {
         &self,
         o: &JsObject,
         key: &PropertyKey,
-        ic: &IcEntry,
+        ic: Option<&IcEntry>,
     ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
-        if !key.as_str().is_some_and(plain_name) || !fillable(ic) {
+        if !key.as_str().is_some_and(plain_name) || !ic.is_none_or(fillable) {
             return None;
         }
         let (from, mut cur) = {

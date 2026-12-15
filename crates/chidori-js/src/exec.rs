@@ -4989,12 +4989,29 @@ impl Vm {
         // the chain can intervene, attributes and order are preserved) —
         // the same condition `ic_set_prop`'s fast path relies on, resolved
         // here with one own-map probe. `buckets[kind]++`'s write half.
+        //
+        // And when the key is ABSENT: a cached "this write appends the
+        // property" for the receiver's shape and this key (src/ic.rs) —
+        // the `props[name] = config[name]` copy loop. It is consulted
+        // first: an entry for (shape, key) says the shape lacks the key.
         if let (Value::Object(o), Value::String(s)) = (obj, key_v) {
             let mut b = o.borrow_mut();
             if matches!(b.internal, Internal::Ordinary) {
-                if let Some((_, _, prop)) = b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
-                    if let (true, PropertyKind::Data { value: slot }) = (prop.writable, prop.kind) {
-                        *slot = value.clone();
+                if self.keyed_add(&mut b, s, &value) {
+                    return Ok(value);
+                }
+                match b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
+                    Some((_, _, prop)) => {
+                        if let (true, PropertyKind::Data { value: slot }) =
+                            (prop.writable, prop.kind)
+                        {
+                            *slot = value.clone();
+                            return Ok(value);
+                        }
+                    }
+                    None => {
+                        drop(b);
+                        self.keyed_add_fill(o, s, value.clone(), strict)?;
                         return Ok(value);
                     }
                 }

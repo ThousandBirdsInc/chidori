@@ -629,3 +629,64 @@ fn single_property_objects_behave_like_any_other() {
         r#"780,80,2,B,C,abc,2,,0,again,got,got,2,2,true,{"a":2},{"a":2,"z":1},a,2,a,012345678910111213141516171819,5,{"v":2,"w":5},true,constructor,m,m,2,0,1,{"x":1},t,0,4,1,37"#
     );
 }
+
+/// `o[name] = value` that ADDS a property is answered from a cache keyed
+/// by shape and key. The cache must notice everything `[[Set]]` consults:
+/// setters and read-only properties appearing on the prototype chain,
+/// non-extensible receivers, differing prototypes, index-like keys, proxies.
+#[test]
+fn cached_keyed_adds_follow_ordinary_set() {
+    assert_eq!(
+        run(r#"
+            const out = [];
+            function copy(src) { const dst = {}; for (const k in src) dst[k] = src[k]; return dst; }
+            const srcs = [];
+            for (let i = 0; i < 30; i++) srcs.push({ alpha: i, beta: i + 1, gamma_long_property_name: i + 2, d: 'x' });
+            let acc = 0;
+            for (const s of srcs) { const c = copy(s); acc += c.alpha + c.beta + c.gamma_long_property_name; out.length || out.push(Object.keys(c).join('|')); }
+            out.push(acc);
+            // a setter appears on Object.prototype mid-way: cached adds must notice
+            function put(o, k, v) { o[k] = v; return o; }
+            for (let i = 0; i < 20; i++) put({}, 'zeta', i);
+            let seen = 0;
+            Object.defineProperty(Object.prototype, 'zeta', { set(v) { seen += v; }, configurable: true });
+            const z = put({}, 'zeta', 5);
+            out.push(seen, Object.keys(z).length);
+            delete Object.prototype.zeta;
+            out.push(Object.keys(put({}, 'zeta', 6)).join(''));
+            // read-only on the prototype
+            Object.defineProperty(Object.prototype, 'eta', { value: 1, writable: false, configurable: true });
+            for (let i = 0; i < 5; i++) out.push(Object.keys(put({}, 'eta', 2)).length);
+            delete Object.prototype.eta;
+            out.push(put({}, 'eta', 3).eta);
+            // non-extensible and frozen receivers
+            for (let i = 0; i < 20; i++) put({ a: 1 }, 'theta', i);
+            const ne = Object.preventExtensions({ a: 1 }); put(ne, 'theta', 1); out.push(Object.keys(ne).join(''));
+            const fr = Object.freeze({ a: 1 }); put(fr, 'theta', 1); out.push(Object.keys(fr).join(''));
+            out.push((function () { 'use strict'; try { put(Object.freeze({ a: 1 }), 'theta', 1); return 'no'; } catch (e) { return e.constructor.name; } })());
+            // class instances with a prototype setter for the key
+            class P { set iota(v) { this._i = v * 2; } }
+            for (let i = 0; i < 20; i++) put({}, 'iota', i);
+            const p = put(new P(), 'iota', 21); out.push(p._i, Object.keys(p).join(''));
+            // same key, objects whose prototype differs
+            const protoA = { kappa: 'inherited' }; const oa = Object.create(protoA);
+            for (let i = 0; i < 20; i++) put({}, 'kappa', i);
+            put(oa, 'kappa', 'own'); out.push(oa.kappa, protoA.kappa, Object.keys(oa).join(''));
+            // index-like and special keys go the long way
+            const ix = {}; put(ix, '3', 'three'); put(ix, 'length', 9); put(ix, '-0', 1); put(ix, 'b', 2); put(ix, '1', 'one');
+            out.push(Object.keys(ix).join(','));
+            const arr = []; put(arr, 'name', 'n'); put(arr, '0', 'zero'); out.push(arr.length, arr.name, arr[0]);
+            // proxy receiver / proxy prototype
+            let traps = 0; const px = new Proxy({}, { set(t, k, v) { traps++; t[k] = v; return true; } });
+            put(px, 'lambda', 1); const ch = Object.create(px); put(ch, 'lambda', 2); out.push(traps, Object.keys(ch).length);
+            // many distinct keys on one shape lineage, twice (second pass hits the cache)
+            function build(n) { const o = {}; for (let i = 0; i < n; i++) o['k' + i] = i; return o; }
+            const b1 = build(40), b2 = build(40); out.push(Object.keys(b1).length, b2.k39, JSON.stringify(build(3)));
+            // values survive GC-ish churn
+            const keep = []; for (let i = 0; i < 2000; i++) { const o = {}; o['name'] = 'n' + i; o['val'] = { i }; keep.push(o); }
+            out.push(keep[1999].name, keep[1234].val.i);
+            out.join(';')
+        "#),
+        r#"alpha|beta|gamma_long_property_name|d;1395;5;0;zeta;0;0;0;0;0;3;a;a;no;42;_i;own;inherited;kappa;1,3,length,-0,b;1;n;zero;2;0;40;39;{"k0":0,"k1":1,"k2":2};n1999;1234"#
+    );
+}

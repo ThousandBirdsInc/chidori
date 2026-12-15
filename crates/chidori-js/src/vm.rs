@@ -577,6 +577,9 @@ pub struct Vm {
     /// `&self`; fully re-verified at every use, cleared at `ForInPop` and
     /// before cycle collection.
     pub(crate) forin_hint: std::cell::Cell<Option<ForInHint>>,
+    /// Cached property-adding writes through a computed string key (see
+    /// [`crate::ic::KeyedAdd`]). Empty until the first such write.
+    pub(crate) keyed_adds: Vec<Option<crate::ic::KeyedAdd>>,
     /// Pinned STRING bases for the active loop-kernel activation (mirrors
     /// `kernel_objs`); cleared after every activation so the pool never
     /// extends a string's lifetime.
@@ -670,6 +673,7 @@ impl Vm {
             rec_calls: Vec::new(),
             forin_pool: Vec::new(),
             forin_hint: std::cell::Cell::new(None),
+            keyed_adds: Vec::new(),
             kernel_strs: Vec::new(),
             json_keys: std::collections::HashMap::default(),
             dummy_bf: Rc::new(BytecodeFunction {
