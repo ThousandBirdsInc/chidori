@@ -77,6 +77,15 @@ fn decode(code: &[u8], at: usize, slots: usize) -> Result<(usize, Kind), CheckEr
     }
 }
 
+/// Whether the instruction at offset `t` is `ret`, or `mov eax, imm32`
+/// directly followed by `ret`.
+fn returns_at(code: &[u8], insns: &[(usize, Kind)], t: usize) -> bool {
+    let Ok(i) = insns.binary_search_by_key(&t, |&(at, _)| at) else {
+        return false;
+    };
+    insns[i].1 == Kind::Ret || (code[t] == 0xB8 && matches!(insns.get(i + 1), Some((_, Kind::Ret))))
+}
+
 /// Accept `code` for a window of `slots` f64 registers, or say why not.
 pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
     if code.is_empty() {
@@ -105,7 +114,11 @@ pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
             let polled = matches!(kind, Kind::Jmp(_))
                 && i >= 2
                 && insns[i - 2].1 == Kind::Spend
-                && matches!(insns[i - 1], (jz_at, Kind::Jcc(t, true)) if t > jz_at)
+                // ... and at zero budget control must return at once (`ret`,
+                // or `mov eax, imm32; ret`): if it could reach another
+                // back-edge the count would wrap and never be zero again.
+                && matches!(insns[i - 1], (jz_at, Kind::Jcc(t, true))
+                    if t > jz_at && returns_at(code, &insns, t))
                 // nothing may jump between the spend and the back jump
                 && !insns.iter().any(|&(_, k)| {
                     matches!(k, Kind::Jcc(t, _) | Kind::Jmp(t) if t == insns[i - 1].0 || t == at)
@@ -219,6 +232,28 @@ mod tests {
         a.jcc(Cc::E, poll);
         a.bind(back);
         a.jmp(top);
+        a.bind(poll);
+        a.ret_imm(0);
+        assert!(matches!(
+            check(&a.finish().unwrap(), 4),
+            Err(CheckError::UnpolledBackEdge(_))
+        ));
+    }
+
+    /// At zero budget the exit must return. If it led on to another polled
+    /// back-edge the count would wrap past zero and the loop would run on.
+    #[test]
+    fn rejects_a_poll_exit_that_keeps_running() {
+        let mut a = Asm::new();
+        let (top, on, poll) = (a.label(), a.label(), a.label());
+        a.bind(top);
+        a.spend();
+        a.jcc(Cc::E, on);
+        a.jmp(top);
+        a.bind(on);
+        a.spend();
+        a.jcc(Cc::E, poll);
+        a.jmp(on);
         a.bind(poll);
         a.ret_imm(0);
         assert!(matches!(
