@@ -492,6 +492,31 @@ pub enum ROp {
         if_true: bool,
         target: u32,
     },
+    /// `dst = a <cmp> consts[konst]`: a compare whose right operand is a
+    /// constant, read from the const table instead of a register.
+    CmpK {
+        cmp: CmpOp,
+        dst: u16,
+        a: u16,
+        konst: u32,
+    },
+    /// `dst = a <cmp> null` (or `undefined` when `undef`).
+    CmpNil {
+        cmp: CmpOp,
+        dst: u16,
+        a: u16,
+        undef: bool,
+    },
+    /// Branch on `a <cmp> null` (or `undefined` when `undef`).
+    CmpBrNil {
+        cmp: CmpOp,
+        a: u16,
+        undef: bool,
+        if_true: bool,
+        target: u32,
+    },
+    /// `return undefined`.
+    RetUndef,
     CmpBrK {
         cmp: CmpOp,
         a: u16,
@@ -1492,6 +1517,7 @@ fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
         | ROp::BrNullishUndef { target, .. }
         | ROp::CmpBr { target, .. }
         | ROp::CmpBrK { target, .. }
+        | ROp::CmpBrNil { target, .. }
         | ROp::CmpBrCellK { target, .. }
         | ROp::TypeofBr { target, .. }
         | ROp::CompletionJump { target, .. } => Some(target),
@@ -1528,6 +1554,8 @@ fn rop_set_dst(op: &mut ROp, new_dst: u16) -> bool {
         | ROp::ArithK { dst, .. }
         | ROp::Unary { dst, .. }
         | ROp::Cmp { dst, .. }
+        | ROp::CmpK { dst, .. }
+        | ROp::CmpNil { dst, .. }
         | ROp::InstanceOf { dst, .. }
         | ROp::GetProp { dst, .. }
         | ROp::SetProp { dst, .. }
@@ -2433,6 +2461,11 @@ impl Emitter<'_> {
                 self.push_def(ROp::NewSpread { dst, ctor, args });
                 self.push_temp();
             }
+            Return if matches!(self.entries.last(), Some(Entry::Undef)) => {
+                self.entries.pop();
+                self.push_op(ROp::RetUndef);
+                return Some((false, 1));
+            }
             Return => {
                 let src = self.pop_reg_take();
                 self.push_op(ROp::Ret { src });
@@ -2669,6 +2702,18 @@ impl Emitter<'_> {
                             });
                         }
                     }
+                    None if matches!(self.entries.last(), Some(Entry::Null | Entry::Undef)) => {
+                        let undef = self.entries.pop() == Some(Entry::Undef);
+                        let a = self.pop_reg();
+                        self.flush_all();
+                        self.push_op(ROp::CmpBrNil {
+                            cmp: *cmp,
+                            a,
+                            undef,
+                            if_true,
+                            target: *target,
+                        });
+                    }
                     None => {
                         let b = self.pop_reg();
                         let a = self.pop_reg();
@@ -2827,6 +2872,32 @@ impl Emitter<'_> {
     }
 
     fn cmp(&mut self, cmp: CmpOp) {
+        // A lazy constant, `null` or `undefined` on the right is compared
+        // in place instead of being loaded into a register first.
+        match self.entries.last().copied() {
+            Some(Entry::K(konst)) => {
+                self.entries.pop();
+                let a = self.pop_reg();
+                let dst = self.dst();
+                self.push_def(ROp::CmpK { cmp, dst, a, konst });
+                self.push_temp();
+                return;
+            }
+            Some(e @ (Entry::Null | Entry::Undef)) => {
+                self.entries.pop();
+                let a = self.pop_reg();
+                let dst = self.dst();
+                self.push_def(ROp::CmpNil {
+                    cmp,
+                    dst,
+                    a,
+                    undef: e == Entry::Undef,
+                });
+                self.push_temp();
+                return;
+            }
+            _ => {}
+        }
         let b = self.pop_reg();
         let a = self.pop_reg();
         let dst = self.dst();

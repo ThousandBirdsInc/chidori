@@ -6342,6 +6342,33 @@ impl Vm {
                             jump!(*target);
                         }
                     }
+                    ROp::CmpK { cmp, dst, a, konst } => {
+                        let r =
+                            tryv!(self.cmp_const(*cmp, &regs[*a as usize & RM], consts, *konst));
+                        wr!(*dst, Value::Bool(r));
+                    }
+                    ROp::CmpNil { cmp, dst, a, undef } => {
+                        let r = tryv!(self.cmp_nil(*cmp, &regs[*a as usize & RM], *undef));
+                        wr!(*dst, Value::Bool(r));
+                    }
+                    ROp::CmpBrNil {
+                        cmp,
+                        a,
+                        undef,
+                        if_true,
+                        target,
+                    } => {
+                        let r = tryv!(self.cmp_nil(*cmp, &regs[*a as usize & RM], *undef));
+                        if r == *if_true {
+                            jump!(*target);
+                        }
+                    }
+                    ROp::RetUndef => {
+                        if frame.handlers.is_empty() {
+                            ret!(Value::Undefined);
+                        }
+                        complete!(Completion::Return(Value::Undefined));
+                    }
                     ROp::CmpBrK {
                         cmp,
                         a,
@@ -9601,6 +9628,57 @@ impl Vm {
     /// truth shared by the standalone comparison ops and every fused
     /// compare-and-branch superinstruction, so coercion order and thrown
     /// errors cannot diverge between fused and unfused code.
+    /// `a <cmp> consts[konst]`, identical in result and side effects to
+    /// [`Vm::cmp_values`] on the materialized constant. Strict (in)equality
+    /// against a string or number constant is decided against the const
+    /// table directly.
+    #[inline]
+    fn cmp_const(
+        &mut self,
+        cmp: CmpOp,
+        a: &Value,
+        consts: &[Const],
+        konst: u32,
+    ) -> Result<bool, Value> {
+        Ok(match (cmp, a, &consts[konst as usize]) {
+            (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
+            (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
+            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
+            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
+            (CmpOp::Lt, Value::Number(x), Const::Number(k)) => x < k,
+            (CmpOp::Gt, Value::Number(x), Const::Number(k)) => x > k,
+            (CmpOp::Le, Value::Number(x), Const::Number(k)) => x <= k,
+            (CmpOp::Ge, Value::Number(x), Const::Number(k)) => x >= k,
+            _ => {
+                let b = const_of(consts, konst);
+                self.cmp_values(cmp, a, &b)?
+            }
+        })
+    }
+
+    /// `a <cmp> null` (or `undefined`), identical to [`Vm::cmp_values`]
+    /// against that value. The strict forms only look at the tag.
+    #[inline]
+    fn cmp_nil(&mut self, cmp: CmpOp, a: &Value, undef: bool) -> Result<bool, Value> {
+        let same = match a {
+            Value::Undefined => undef,
+            Value::Null => !undef,
+            Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Object(_) => false,
+            _ => {
+                let b = if undef { Value::Undefined } else { Value::Null };
+                return self.cmp_values(cmp, a, &b);
+            }
+        };
+        match cmp {
+            CmpOp::StrictEq => Ok(same),
+            CmpOp::StrictNe => Ok(!same),
+            _ => {
+                let b = if undef { Value::Undefined } else { Value::Null };
+                self.cmp_values(cmp, a, &b)
+            }
+        }
+    }
+
     pub fn cmp_values(&mut self, cmp: CmpOp, a: &Value, b: &Value) -> Result<bool, Value> {
         Ok(match cmp {
             CmpOp::Eq => self.loose_equals(a, b)?,

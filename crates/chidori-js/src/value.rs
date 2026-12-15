@@ -415,10 +415,7 @@ impl JsString {
     pub fn as_str(&self) -> &str {
         match &self.0 {
             Repr::Inline { meta, buf } => inline_str(buf, *meta),
-            Repr::Utf8(h) => {
-                let s = &h.s;
-                s
-            }
+            Repr::Utf8(h) => &h.s,
             Repr::Wtf8(w) => &w.lossy,
             Repr::Rope(r) => r.flat.get_or_init(|| {
                 let mut out = String::with_capacity(r.bytes);

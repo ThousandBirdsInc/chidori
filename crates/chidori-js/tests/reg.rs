@@ -37,6 +37,15 @@ fn run(src: &str, regs: bool) -> (bool, Vec<String>, String) {
 }
 
 const CORPUS: &[&str] = &[
+    // ---- compares against a constant, `null` and `undefined` in place ----
+    // (ROp::CmpK / CmpNil / CmpBrNil) and `return undefined` (ROp::RetUndef).
+    // Every operand kind on the left, strict and loose, value and branch
+    // position; an object's `valueOf` must still run for the ordering forms.
+    "function f(x) { return [x === null, x !== null, x == null, x != null, x === undefined, x !== undefined, x == undefined, x != undefined, x < null, x >= undefined]; } var vs = [null, undefined, 0, NaN, '', 'a', false, {}, [], 1n, Symbol.iterator]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i])));",
+    "function f(x) { var r = []; if (x == null) r.push('a'); if (x != null) r.push('b'); if (x === null) r.push('c'); if (x !== undefined) r.push('d'); if (x === undefined) r.push('e'); return r.join(''); } console.log(f(null), f(undefined), f(0), f({}), f(''));",
+    "function f(x) { return [x < 3, x > 3, x <= 3, x >= 3, x === 3, x !== 3, x == 3, x != 3, x === 'k', x !== 'k', x == 'k', x < 'k', x == true, x === false]; } var log = []; var o = { valueOf: function () { log.push('v'); return 3; } }; var vs = [3, 2.5, NaN, -0, '3', 'k', 'j', true, null, undefined, o, 3n]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i]))); console.log(log.join(''));",
+    "function f(a) { var t = a < 10 && a !== null; var u = a == null || a > 2; return t + ':' + u; } console.log(f(1), f(5), f(20), f(null), f(undefined));",
+    "function f(a) { if (a) return undefined; try { return undefined; } finally { console.log('fin'); } } console.log(f(1), f(0)); function g(a) { if (a) { return void 0; } return undefined; } console.log(g(1), g(0));",
     // ---- `await` suspends and resumes a REGISTER frame (ROp::Await) ----
     // Result lands in the await's destination; live temps and locals
     // survive the suspension in the frame's registers.
@@ -961,4 +970,35 @@ fn awaits_translate_to_register_suspensions() {
         }
     });
     assert_eq!(awaits, 2, "each await is one register suspension point");
+}
+
+/// Compares against a constant, `null` or `undefined` read their right
+/// operand in place, and `return undefined` is one op: none of them loads
+/// the constant into a register first.
+#[test]
+fn constant_compares_and_undefined_returns_are_fused() {
+    use chidori_js::reg::ROp;
+    let proto = compile_script_regs(
+        "function f(x) { var a = x < 3; var b = x === null; if (x != null) return; return a + b; }",
+        true,
+    )
+    .expect("compiles");
+    let (mut k, mut nil, mut brnil, mut ret, mut loads) = (0, 0, 0, 0, 0);
+    walk_protos(&proto, &mut |p| {
+        if let Some(reg) = &p.reg {
+            for op in &reg.code {
+                match op {
+                    ROp::CmpK { .. } => k += 1,
+                    ROp::CmpNil { .. } => nil += 1,
+                    ROp::CmpBrNil { .. } => brnil += 1,
+                    ROp::RetUndef => ret += 1,
+                    ROp::Null { .. } | ROp::Undef { .. } | ROp::Const { .. } => loads += 1,
+                    _ => {}
+                }
+            }
+        }
+    });
+    assert_eq!((k, nil, brnil), (1, 1, 1), "one fused compare of each kind");
+    assert!(ret >= 1, "a bare `return` is a single op");
+    assert_eq!(loads, 0, "no operand constant is loaded into a register");
 }
