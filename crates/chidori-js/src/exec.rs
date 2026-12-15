@@ -5974,21 +5974,35 @@ impl Vm {
             // `frame.func.proto.consts` was three dependent loads plus a call.
             let consts = &proto.consts[..];
             let num_locals = proto.num_locals as usize;
+            // The program counter is a cursor over the code slice rather than
+            // an index: fetching the next op is then one bounds test and one
+            // pointer step, with no index to scale and no slice base to
+            // reload. `pc!()` recovers the index of the next op for the few
+            // places that want one (a call's resume point, a throw's
+            // position, the budget charge).
+            let mut ops = code[pc..].iter();
+            macro_rules! pc {
+                () => {
+                    code.len() - ops.len()
+                };
+            }
             // Branch to `target`; a backward branch (a loop back-edge) is a
             // safepoint. Everything live is in the frame at a branch op.
             macro_rules! jump {
                 ($t:expr) => {{
                     let t = $t as usize;
-                    if t < pc && self.gc_due.get() && self.gc_block == 0 {
+                    let dest = &code[t..];
+                    if dest.len() > ops.len() && self.gc_due.get() && self.gc_block == 0 {
                         self.gc_safepoint(&frame);
                         regs = win!();
                     }
-                    pc = t;
+                    ops = dest.iter();
                 }};
             }
             loop {
                 if COUNTING {
                     if let Some(budget) = self.op_budget.as_mut() {
+                        let pc = pc!();
                         let cost = u64::from(costs[pc]);
                         if *budget < cost {
                             *budget = 0;
@@ -6004,15 +6018,16 @@ impl Vm {
                             if let Some(flag) = &self.interrupt {
                                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
                                     self.op_budget = Some(0);
-                                    self.throw_pos = reg.pos.get(pc).copied();
+                                    self.throw_pos = reg.pos.get(pc!()).copied();
                                     done!(Flow::Throw(self.throw_range("execution interrupted")));
                                 }
                             }
                         }
                     }
                 }
-                let op = &code[pc];
-                pc += 1;
+                let Some(op) = ops.next() else {
+                    unreachable!("a register program ends in a return")
+                };
                 // Take-aware operand read: the translator tags a source index
                 // with `reg::TAKE` when the op consumes a dying stack temp —
                 // the value MOVES out (no `Rc` round-trip) and the dead slot
@@ -6112,10 +6127,10 @@ impl Vm {
                             &mut frame,
                             num_locals,
                             $comp,
-                            reg.pos.get(pc - 1).copied(),
+                            reg.pos.get(pc!() - 1).copied(),
                         ) {
                             Ok(RegCtl::Jump(t)) => {
-                                pc = t;
+                                ops = code[t..].iter();
                                 regs = win!();
                                 continue;
                             }
@@ -6126,7 +6141,7 @@ impl Vm {
                                 self.throw_pos = frame
                                     .unwind_pos
                                     .take()
-                                    .or_else(|| reg.pos.get(pc - 1).copied());
+                                    .or_else(|| reg.pos.get(pc!() - 1).copied());
                                 done!(Flow::Throw(e))
                             }
                         }
@@ -6229,7 +6244,7 @@ impl Vm {
                                 callee.lean = creg.lean;
                                 set_value_slot(&mut callee.this, this_v);
                                 callee.func = bf;
-                                frame.ip = pc;
+                                frame.ip = pc!();
                                 let caller = std::mem::replace(&mut frame, callee);
                                 self.gc_parked.push(caller);
                                 self.gc_running_frames += 1;
@@ -6248,7 +6263,7 @@ impl Vm {
                                     r
                                 }
                                 DirectCall::Enter(callee) => {
-                                    frame.ip = pc;
+                                    frame.ip = pc!();
                                     let caller = std::mem::replace(&mut frame, callee);
                                     self.gc_parked.push(caller);
                                     self.gc_running_frames += 1;
@@ -6293,7 +6308,7 @@ impl Vm {
                         // The frame leaves whole, at its exact size (the pooled
                         // window's unused tail is not part of a suspended frame,
                         // so an image of it does not depend on the pool).
-                        frame.ip = pc;
+                        frame.ip = pc!();
                         frame.locals.truncate(reg.num_regs as usize);
                         return Flow::Suspend(Suspension {
                             frame,
@@ -6539,7 +6554,7 @@ impl Vm {
                                         .kernel_resume
                                         .binary_search_by_key(&sip, |e| e.0)
                                         .expect("kernel exits resume only at mapped labels");
-                                    pc = reg.kernel_resume[at].1 as usize;
+                                    ops = code[reg.kernel_resume[at].1 as usize..].iter();
                                 }
                             }
                         }
