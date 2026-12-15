@@ -734,6 +734,8 @@ pub(crate) fn batch_kernel(mode: BatchMode) -> Kernel {
         shapes: Box::new([Box::new([]) as Box<[crate::bytecode::KShapeSlot]>]),
         futile: std::cell::Cell::new(0),
         native: NativeCache::new(),
+        #[cfg(feature = "native")]
+        tmpl: crate::native::TemplateCache::default(),
         batch: BatchCache::default(),
         math_used: Box::new([]),
         props_used: Box::new([]),
