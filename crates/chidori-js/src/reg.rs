@@ -205,6 +205,10 @@ pub const TAKE: u16 = 0x8000;
 /// more registers stays on the stack tier.
 pub const REG_WINDOW: usize = 256;
 
+// `ROp::CallRegs` fills the op's 16 bytes exactly; a field more would grow
+// every op of every function.
+const _: () = assert!(std::mem::size_of::<ROp>() == 16);
+
 /// Unary value ops sharing one register shape (`dst = op(src)`).
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RUnary {
@@ -611,6 +615,20 @@ pub enum ROp {
         at: u16,
         argc: u16,
         has_this: bool,
+    },
+    /// A [`ROp::Call`] of one to three arguments that reads them from the
+    /// registers in `args` (a dying temp tagged [`TAKE`] moves, a local is
+    /// copied) instead of from `at..at+argc`: the moves that would have
+    /// gathered them there are not emitted. `at` is still where they would
+    /// have gone, for the paths that want them contiguous. `argc_this` is
+    /// the argument count, with bit 7 set when `this` is supplied.
+    CallRegs {
+        dst: u16,
+        func: u16,
+        this: u16,
+        at: u16,
+        args: [u16; 3],
+        argc_this: u8,
     },
     New {
         dst: u16,
@@ -1642,6 +1660,7 @@ fn rop_set_dst(op: &mut ROp, new_dst: u16) -> bool {
         | ROp::DelElem { dst, .. }
         | ROp::HasProp { dst, .. }
         | ROp::Call { dst, .. }
+        | ROp::CallRegs { dst, .. }
         | ROp::New { dst, .. }
         | ROp::CallSpread { dst, .. }
         | ROp::NewSpread { dst, .. }
@@ -2503,8 +2522,31 @@ impl Emitter<'_> {
                 let mut has_this = matches!(op, Call(_));
                 let argc = *argc as usize;
                 let base = self.entries.len() - argc;
+                // A short argument list with a local in it is read where
+                // it lies (`ROp::CallRegs`) instead of being gathered by
+                // moves. An alias of a lower slot keeps the moves: its
+                // read has to precede that slot's own (moving) one.
+                let args = &self.entries[base..];
+                let listed = (1..=3).contains(&argc)
+                    && args.iter().any(|e| matches!(e, Entry::Local(_)))
+                    && !args.iter().any(|e| matches!(e, Entry::Reg(_)));
+                let mut arg_regs = [0u16; 3];
                 for pos in base..self.entries.len() {
-                    self.canonicalize(pos);
+                    let c = self.canon(pos);
+                    match self.entries[pos] {
+                        // The paths that want the arguments contiguous
+                        // still write its canonical register.
+                        Entry::Local(l) if listed => {
+                            arg_regs[pos - base] = l;
+                            self.touch(c);
+                        }
+                        _ => {
+                            self.canonicalize(pos);
+                            if listed {
+                                arg_regs[pos - base] = c | TAKE;
+                            }
+                        }
+                    }
                 }
                 let at = self.canon(base);
                 self.entries.truncate(base);
@@ -2522,13 +2564,24 @@ impl Emitter<'_> {
                 };
                 let func = self.pop_reg_take();
                 let dst = self.dst();
-                self.push_def(ROp::Call {
-                    dst,
-                    func,
-                    this,
-                    at,
-                    argc: argc as u16,
-                    has_this,
+                self.push_def(if listed {
+                    ROp::CallRegs {
+                        dst,
+                        func,
+                        this,
+                        at,
+                        args: arg_regs,
+                        argc_this: argc as u8 | if has_this { 0x80 } else { 0 },
+                    }
+                } else {
+                    ROp::Call {
+                        dst,
+                        func,
+                        this,
+                        at,
+                        argc: argc as u16,
+                        has_this,
+                    }
                 });
                 self.push_temp();
             }
