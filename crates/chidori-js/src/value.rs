@@ -53,7 +53,7 @@ enum Repr {
     /// and — because `units == byte len` iff the string is pure ASCII —
     /// `code_unit_at` can index bytes directly on the overwhelmingly common
     /// ASCII case instead of walking the prefix per access.
-    Utf8(Rc<str>, std::cell::Cell<u32>),
+    Utf8(Rc<Utf8Heap>),
     /// Contains ≥1 unpaired surrogate. `bytes` is well-formed WTF-8; `lossy`
     /// is the U+FFFD-replaced UTF-8 view that backs `as_str()` (and the host
     /// boundary); `units` is the exact UTF-16 code-unit count.
@@ -66,6 +66,14 @@ enum Repr {
     /// one-shot `flat` cache. `bytes`/`units` are stored so `.length` and the
     /// engine's string-size guard stay O(1) without flattening.
     Rope(Rc<Rope>),
+}
+
+/// A heap string's bytes and its cached UTF-16 length, behind one thin
+/// pointer so the string representation (and with it every value) stays
+/// two words.
+struct Utf8Heap {
+    s: Rc<str>,
+    units: std::cell::Cell<u32>,
 }
 
 struct Wtf8Buf {
@@ -98,7 +106,7 @@ const UNITS_UNKNOWN: u32 = u32::MAX;
 /// Byte capacity of [`Repr::Inline`]: the largest inline buffer that keeps
 /// the `Repr` enum at the 24 bytes the `Utf8` arm (16-byte fat `Rc<str>` +
 /// 4-byte cell + tag) already forces.
-const INLINE_CAP: usize = 22;
+const INLINE_CAP: usize = 14;
 
 /// Bit in `Repr::Inline::meta` marking a pure-ASCII buffer (unit count ==
 /// byte count, and byte index == unit index). The low bits hold the length.
@@ -112,7 +120,10 @@ fn inline_len(meta: u8) -> usize {
 /// A fresh `Utf8` arm with its unit count not yet computed. O(1) — callers on
 /// hot paths (bytecode constant loads) must not pay a scan here.
 fn utf8_repr(s: Rc<str>) -> Repr {
-    Repr::Utf8(s, std::cell::Cell::new(UNITS_UNKNOWN))
+    Repr::Utf8(Rc::new(Utf8Heap {
+        s,
+        units: std::cell::Cell::new(UNITS_UNKNOWN),
+    }))
 }
 
 /// The representation for freshly-built well-formed text: inline when it
@@ -282,7 +293,10 @@ impl Rope {
         while let Some(part) = stack.pop() {
             match &part.0 {
                 Repr::Inline { meta, buf } => out.push_str(inline_str(buf, *meta)),
-                Repr::Utf8(s, _) => out.push_str(s),
+                Repr::Utf8(h) => {
+                    let s = &h.s;
+                    out.push_str(s)
+                }
                 Repr::Rope(r) => match r.flat.get() {
                     Some(f) => out.push_str(f),
                     None => {
@@ -374,15 +388,15 @@ impl JsString {
         if crate::wtf8::is_well_formed(units) {
             // Well-formed ⇒ `from_utf16` cannot fail. The unit count is the
             // input length — record it rather than rediscovering it later
-            // (inline strings recount on demand: ≤22 bytes).
+            // (inline strings recount on demand: ≤14 bytes).
             let s = String::from_utf16_lossy(units);
             if let Some(r) = inline_repr(&s) {
                 return JsString(r);
             }
-            JsString(Repr::Utf8(
-                Rc::from(s.as_str()),
-                std::cell::Cell::new(units.len() as u32),
-            ))
+            JsString(Repr::Utf8(Rc::new(Utf8Heap {
+                s: Rc::from(s.as_str()),
+                units: std::cell::Cell::new(units.len() as u32),
+            })))
         } else {
             let bytes = crate::wtf8::encode_wtf8(units);
             let lossy = crate::wtf8::to_string_lossy(&bytes);
@@ -401,7 +415,10 @@ impl JsString {
     pub fn as_str(&self) -> &str {
         match &self.0 {
             Repr::Inline { meta, buf } => inline_str(buf, *meta),
-            Repr::Utf8(s, _) => s,
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                s
+            }
             Repr::Wtf8(w) => &w.lossy,
             Repr::Rope(r) => r.flat.get_or_init(|| {
                 let mut out = String::with_capacity(r.bytes);
@@ -415,7 +432,10 @@ impl JsString {
     pub fn byte_len(&self) -> usize {
         match &self.0 {
             Repr::Inline { meta, .. } => inline_len(*meta),
-            Repr::Utf8(s, _) => s.len(),
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                s.len()
+            }
             Repr::Wtf8(w) => w.bytes.len(),
             Repr::Rope(r) => r.bytes,
         }
@@ -427,14 +447,17 @@ impl JsString {
     pub fn is_str(&self, s: &str) -> bool {
         match &self.0 {
             Repr::Inline { meta, buf } => &buf[..inline_len(*meta)] == s.as_bytes(),
-            Repr::Utf8(u, _) => u.as_bytes() == s.as_bytes(),
+            Repr::Utf8(u) => u.s.as_bytes() == s.as_bytes(),
             _ => self.as_str() == s,
         }
     }
     pub fn wtf8_bytes(&self) -> &[u8] {
         match &self.0 {
             Repr::Inline { meta, buf } => &buf[..inline_len(*meta)],
-            Repr::Utf8(s, _) => s.as_bytes(),
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                s.as_bytes()
+            }
             Repr::Wtf8(w) => &w.bytes,
             // A rope is well-formed UTF-8; observing its bytes flattens once.
             Repr::Rope(_) => self.as_str().as_bytes(),
@@ -445,7 +468,7 @@ impl JsString {
     /// read in a loop condition must not rescan the string per iteration.
     pub fn len_utf16(&self) -> usize {
         match &self.0 {
-            // ≤22 bytes: recounting beats carrying a cache. Pure-ASCII (the
+            // ≤14 bytes: recounting beats carrying a cache. Pure-ASCII (the
             // common case) short-circuits to the byte length.
             Repr::Inline { meta, buf } => {
                 if *meta & INLINE_ASCII != 0 {
@@ -454,7 +477,8 @@ impl JsString {
                     inline_str(buf, *meta).chars().map(|c| c.len_utf16()).sum()
                 }
             }
-            Repr::Utf8(s, units) => {
+            Repr::Utf8(h) => {
+                let (s, units) = (&h.s, &h.units);
                 let cached = units.get();
                 if cached != UNITS_UNKNOWN {
                     return cached as usize;
@@ -476,7 +500,8 @@ impl JsString {
             Repr::Inline { meta, buf } if *meta & INLINE_ASCII != 0 => {
                 buf[..inline_len(*meta)].get(i).map(|&b| b as u16)
             }
-            Repr::Utf8(s, units) if units.get() as usize == s.len() => {
+            Repr::Utf8(h) if h.units.get() as usize == h.s.len() => {
+                let s = &h.s;
                 s.as_bytes().get(i).map(|&b| b as u16)
             }
             Repr::Rope(r) if r.units == r.bytes => {
@@ -489,7 +514,10 @@ impl JsString {
     pub fn code_units(&self) -> CodeUnits<'_> {
         match &self.0 {
             Repr::Inline { meta, buf } => CodeUnits::Utf8(inline_str(buf, *meta).encode_utf16()),
-            Repr::Utf8(s, _) => CodeUnits::Utf8(s.encode_utf16()),
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                CodeUnits::Utf8(s.encode_utf16())
+            }
             Repr::Wtf8(w) => CodeUnits::Wtf8(crate::wtf8::decode_units(&w.bytes)),
             Repr::Rope(_) => CodeUnits::Utf8(self.as_str().encode_utf16()),
         }
@@ -529,7 +557,10 @@ impl JsString {
     pub fn as_flat_utf8(&self) -> Option<&str> {
         match &self.0 {
             Repr::Inline { meta, buf } => Some(inline_str(buf, *meta)),
-            Repr::Utf8(s, _) => Some(s),
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                Some(s)
+            }
             _ => None,
         }
     }
@@ -542,7 +573,10 @@ impl JsString {
     pub(crate) fn flat_wf_bytes(&self) -> Option<&[u8]> {
         match &self.0 {
             Repr::Inline { meta, buf } => Some(&buf[..inline_len(*meta)]),
-            Repr::Utf8(s, _) => Some(s.as_bytes()),
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                Some(s.as_bytes())
+            }
             _ => None,
         }
     }
@@ -553,7 +587,10 @@ impl JsString {
     pub fn flatten_utf8(&self) -> Option<&str> {
         match &self.0 {
             Repr::Inline { meta, buf } => Some(inline_str(buf, *meta)),
-            Repr::Utf8(s, _) => Some(s),
+            Repr::Utf8(h) => {
+                let s = &h.s;
+                Some(s)
+            }
             Repr::Rope(_) => Some(self.as_str()),
             Repr::Wtf8(_) => None,
         }
@@ -643,7 +680,7 @@ impl JsString {
             (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
                 a == b && ab == bb
             }
-            (Repr::Utf8(a, _), Repr::Utf8(b, _)) if Rc::ptr_eq(a, b) => true,
+            (Repr::Utf8(a), Repr::Utf8(b)) if Rc::ptr_eq(&a.s, &b.s) => true,
             (Repr::Wtf8(a), Repr::Wtf8(b)) if Rc::ptr_eq(a, b) => true,
             (Repr::Rope(a), Repr::Rope(b)) if Rc::ptr_eq(a, b) => true,
             // Length mismatch decides without touching bytes — and without
