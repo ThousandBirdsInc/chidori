@@ -12,6 +12,7 @@
 //!   backward jump first spends one unit of the poll budget, and control
 //!   cannot run off the end. This is the trusted part, and it is small
 //!   enough to read in one sitting.
+//! - [`a64`] — the same emitter and checker for arm64.
 //! - [`load`] — the ONLY `unsafe` code: map pages, copy checked bytes, flip
 //!   them to read+execute, call them. It refuses anything [`check`] has not
 //!   accepted, so the safe API cannot run unchecked bytes.
@@ -23,10 +24,19 @@
 //! `budget × code length` instructions.
 #![deny(unsafe_code)]
 
+pub mod a64;
 pub mod asm;
 pub mod check;
 pub mod load;
 
-pub use asm::{Arith, Asm, Cc, Label};
-pub use check::{check, CheckError};
+// `Asm` and `check` are the pair for the processor this crate is built for;
+// the other architecture's pair stays reachable by module path.
+#[cfg(target_arch = "aarch64")]
+pub use a64::{check, Asm};
+#[cfg(not(target_arch = "aarch64"))]
+pub use asm::Asm;
+pub use asm::{Arith, Cc, Label};
+#[cfg(not(target_arch = "aarch64"))]
+pub use check::check;
+pub use check::CheckError;
 pub use load::Unit;

@@ -1,10 +1,21 @@
 //! The loader: the only `unsafe` in the tier.
 //!
 //! [`Unit::new`] runs [`crate::check`] itself, so there is no safe way to
-//! execute bytes the checker has not accepted. On targets other than
-//! x86-64 Linux it always declines.
+//! execute bytes the checker has not accepted. It supports x86-64 and
+//! arm64 Linux and declines everywhere else.
+//!
+//! arm64 note: a processor may keep stale instructions cached for an
+//! address. This loader never rewrites a mapping: each unit is written
+//! once into fresh pages that have never been executable, and Linux
+//! synchronises the instruction cache for a page when it first becomes
+//! executable. The arm64 path compiles for its target and its emitter and
+//! checker are tested against an emulator, but it has not been run on
+//! arm64 hardware.
 
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+#[cfg(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_os = "linux"
+))]
 #[allow(unsafe_code)]
 mod imp {
     /// Checked machine code mapped read+execute.
@@ -54,7 +65,7 @@ mod imp {
         }
 
         /// Run from entry selector `entry` with `budget` backward jumps
-        /// allowed. Returns whatever the code left in `eax`; the caller
+        /// allowed. Returns whatever the code left in the result register; the caller
         /// must treat that as an untrusted number.
         pub fn run(&self, window: &mut [f64], entry: u32, budget: u64) -> u32 {
             assert!(window.len() >= self.slots, "window smaller than checked");
@@ -65,7 +76,7 @@ mod imp {
             // only caller-saved registers, use no stack beyond the return
             // address, and return within `budget` backward jumps.
             unsafe {
-                let f: unsafe extern "sysv64" fn(*mut f64, u64, u32) -> u32 =
+                let f: unsafe extern "C" fn(*mut f64, u64, u32) -> u32 =
                     std::mem::transmute(self.ptr);
                 f(window.as_mut_ptr(), budget, entry)
             }
@@ -81,7 +92,10 @@ mod imp {
     }
 }
 
-#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
+#[cfg(not(all(
+    any(target_arch = "x86_64", target_arch = "aarch64"),
+    target_os = "linux"
+)))]
 mod imp {
     /// Unsupported target: never constructed.
     #[derive(Debug)]

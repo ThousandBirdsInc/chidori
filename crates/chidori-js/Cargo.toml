@@ -54,7 +54,7 @@ jit = [
 # design phase 3a). OFF by default. Unlike `jit`, enabling it does NOT relax
 # this crate's `forbid(unsafe_code)`: the emitter here is safe code, and the
 # only `unsafe` (map, copy, protect, call) lives in `chidori-native` behind
-# that crate's checker. x86-64 Linux only; elsewhere the tier declines.
+# that crate's checker. x86-64 and arm64 Linux; elsewhere the tier declines.
 native = ["dep:chidori-native"]
 
 [dependencies]

@@ -6,7 +6,7 @@
 
 /// A jump target inside one [`Asm`] buffer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Label(u32);
+pub struct Label(pub(crate) u32);
 
 /// The four arithmetic templates (`xmm0 = xmm0 <op> xmm1`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
