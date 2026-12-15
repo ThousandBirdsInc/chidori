@@ -6473,6 +6473,42 @@ impl Vm {
                         }
                     }
                     // ---- property access ----
+                    // The cached own-property read, done in the guard: the
+                    // receiver is an ordinary object still at the shape this
+                    // site resolved, so the value at the cached slot is
+                    // cloned straight into the destination register. Any
+                    // other case leaves the registers untouched and takes
+                    // the arm below.
+                    ROp::GetProp { dst, obj, ic, .. }
+                        if {
+                            let oi = *obj as usize;
+                            let mut hit = false;
+                            if let (Value::Object(o), Some(site)) =
+                                (&regs[oi & RM], reg.ic.get(*ic as usize))
+                            {
+                                let o = *o;
+                                let b = o.borrow();
+                                if matches!(b.internal, Internal::Ordinary)
+                                    && b.own_shape().is_some_and(|s| site.own_is(s))
+                                {
+                                    if let Some(Property {
+                                        kind: PropertyKind::Data { value, .. },
+                                        ..
+                                    }) = b.own_prop_at(site.own_slot.get() as usize)
+                                    {
+                                        let d = *dst as usize & RM;
+                                        // A consumed temp is left `undefined`,
+                                        // as `rref!` leaves it.
+                                        if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
+                                            regs[oi & RM] = Value::Undefined;
+                                        }
+                                        Value::put(&mut regs[d], value.clone());
+                                        hit = true;
+                                    }
+                                }
+                            }
+                            hit
+                        } => {}
                     ROp::GetProp { dst, obj, name, ic } => {
                         // Receiver and name by REFERENCE: a live register is
                         // read in place and the name straight off the const
