@@ -1,0 +1,228 @@
+From cbe048d2fe7fd43e4a3c7e4364cbb96c71fb5fc8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 13:48:24 +0000
+Subject: [PATCH] runtime: the isolated worker cannot make memory executable
+ (design phase 3b)
+
+The seccomp filter now also kills on mprotect/pkey_mprotect with
+PROT_EXEC and on anonymous mmap with PROT_EXEC. File-backed executable
+mappings stay allowed for the dynamic loader. Two self-test probes and
+an integration test prove the rule is enforced.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori/src/runtime/isolate/sandbox.rs | 74 +++++++++++++++----
+ crates/chidori/src/runtime/isolate/worker.rs  | 34 +++++++++
+ crates/chidori/tests/isolate_limits.rs        | 36 +++++++++
+ 3 files changed, 129 insertions(+), 15 deletions(-)
+
+diff --git a/crates/chidori/src/runtime/isolate/sandbox.rs b/crates/chidori/src/runtime/isolate/sandbox.rs
+index 0ad8db8..933a0ce 100644
+--- a/crates/chidori/src/runtime/isolate/sandbox.rs
++++ b/crates/chidori/src/runtime/isolate/sandbox.rs
+@@ -167,9 +167,7 @@ fn apply_landlock_readonly() -> Result<bool, String> {
+ /// and failing closed.
+ #[cfg(target_os = "linux")]
+ pub fn install_seccomp() -> Result<(), String> {
+-    use std::collections::BTreeMap;
+-
+-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
++    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+ 
+     let arch = match std::env::consts::ARCH {
+         "x86_64" => TargetArch::x86_64,
+@@ -178,14 +176,8 @@ pub fn install_seccomp() -> Result<(), String> {
+         other => return Err(format!("seccomp: unsupported architecture `{other}`")),
+     };
+ 
+-    // An empty rule vec means "match this syscall unconditionally" → `match_action`.
+-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+-    for sysno in denied_syscalls() {
+-        rules.insert(sysno, vec![]);
+-    }
+-
+     let filter = SeccompFilter::new(
+-        rules,
++        seccomp_rules()?,
+         SeccompAction::Allow,       // mismatch (everything not listed): allow
+         SeccompAction::KillProcess, // match (a denied syscall): SIGSYS, kill process
+         arch,
+@@ -200,6 +192,57 @@ pub fn install_seccomp() -> Result<(), String> {
+     Ok(())
+ }
+ 
++/// The filter's rule table: every syscall in [`denied_syscalls`]
++/// unconditionally, plus the argument-conditional rules that keep the worker
++/// from making memory executable.
++///
++/// The worker runs an interpreter and never needs to turn data into code, so
++/// a hypothetical memory-corruption bug must not be able to either. Two ways
++/// of getting runnable bytes are closed: changing existing pages to
++/// executable (`mprotect` / `pkey_mprotect` with `PROT_EXEC`), and mapping
++/// fresh anonymous executable pages (`mmap` with `PROT_EXEC` and
++/// `MAP_ANONYMOUS`). A file-backed executable mapping stays allowed, because
++/// that is how the dynamic loader maps a shared library, and the files it can
++/// map are the ones Landlock already makes read-only. This also means a
++/// native code tier cannot run inside the worker: its loader would need
++/// exactly the `mprotect` this denies.
++#[cfg(target_os = "linux")]
++#[allow(clippy::unnecessary_cast)]
++fn seccomp_rules() -> Result<std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>>, String>
++{
++    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
++
++    let has = |arg: u8, bit: libc::c_int| {
++        SeccompCondition::new(
++            arg,
++            SeccompCmpArgLen::Dword,
++            SeccompCmpOp::MaskedEq(bit as u64),
++            bit as u64,
++        )
++        .map_err(|e| format!("seccomp: building condition: {e}"))
++    };
++    let rule = |conds| SeccompRule::new(conds).map_err(|e| format!("seccomp: building rule: {e}"));
++
++    // An empty rule vec means "match this syscall unconditionally" → `match_action`.
++    let mut rules = std::collections::BTreeMap::new();
++    for sysno in denied_syscalls() {
++        rules.insert(sysno, vec![]);
++    }
++    // `mprotect(addr, len, prot)` and `pkey_mprotect(addr, len, prot, pkey)`.
++    for sysno in [libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
++        rules.insert(sysno as i64, vec![rule(vec![has(2, libc::PROT_EXEC)?])?]);
++    }
++    // `mmap(addr, len, prot, flags, fd, off)`.
++    rules.insert(
++        libc::SYS_mmap as i64,
++        vec![rule(vec![
++            has(2, libc::PROT_EXEC)?,
++            has(3, libc::MAP_ANONYMOUS)?,
++        ])?],
++    );
++    Ok(rules)
++}
++
+ /// The denied syscalls. Restricted to numbers that exist on every Linux release
+ /// target (x86_64 and aarch64) so the table compiles on either.
+ #[cfg(target_os = "linux")]
+@@ -377,8 +420,7 @@ mod tests {
+     fn filter_compiles_for_this_arch() {
+         // Building + compiling the filter must succeed on the host arch; we do not
+         // *apply* it (that would confine the test process for the rest of its run).
+-        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
+-        use std::collections::BTreeMap;
++        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
+ 
+         let arch = match std::env::consts::ARCH {
+             "x86_64" => TargetArch::x86_64,
+@@ -386,9 +428,11 @@ mod tests {
+             "riscv64" => TargetArch::riscv64,
+             other => panic!("unexpected test arch {other}"),
+         };
+-        let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
+-        for sysno in denied_syscalls() {
+-            rules.insert(sysno, vec![]);
++        let rules = seccomp_rules().expect("rules build");
++        // The executable-memory rules are conditional, never blanket denials:
++        // the worker still needs plain `mmap` and `mprotect`.
++        for sysno in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
++            assert_eq!(rules[&i64::from(sysno)].len(), 1, "syscall {sysno}");
+         }
+         assert!(!rules.is_empty());
+         let filter = SeccompFilter::new(
+diff --git a/crates/chidori/src/runtime/isolate/worker.rs b/crates/chidori/src/runtime/isolate/worker.rs
+index 22a2dc8..9817021 100644
+--- a/crates/chidori/src/runtime/isolate/worker.rs
++++ b/crates/chidori/src/runtime/isolate/worker.rs
+@@ -384,6 +384,40 @@ fn run_selftest(mode: &str, sandbox: &crate::runtime::isolate::sandbox::SandboxO
+             eprintln!("isolate-selftest: fs-write-blocked ({err})");
+             std::process::exit(0);
+         }
++        // seccomp: making memory executable must raise SIGSYS. `exec-mprotect`
++        // flips a writable anonymous page to executable; `exec-mmap` asks for a
++        // fresh anonymous executable page. Either would let corrupted memory
++        // become code.
++        #[cfg(target_os = "linux")]
++        "exec-mprotect" | "exec-mmap" => {
++            if !sandbox.seccomp_applied {
++                eprintln!("isolate-selftest: seccomp-unavailable");
++                std::process::exit(0);
++            }
++            let prot = if mode == "exec-mmap" {
++                libc::PROT_READ | libc::PROT_EXEC
++            } else {
++                libc::PROT_READ | libc::PROT_WRITE
++            };
++            // SAFETY: an anonymous private mapping with no address hint; the
++            // result is only compared and passed back to `mprotect`.
++            let p = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    4096,
++                    prot,
++                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                    -1,
++                    0,
++                )
++            };
++            if mode == "exec-mprotect" && p != libc::MAP_FAILED {
++                // SAFETY: `p` is the 4096-byte mapping created above.
++                unsafe { libc::mprotect(p, 4096, libc::PROT_READ | libc::PROT_EXEC) };
++            }
++            eprintln!("isolate-selftest: exec-memory-not-blocked");
++            std::process::exit(94);
++        }
+         other => {
+             eprintln!("isolate-selftest: unknown mode `{other}`");
+             std::process::exit(95);
+diff --git a/crates/chidori/tests/isolate_limits.rs b/crates/chidori/tests/isolate_limits.rs
+index 3675e97..481b4cb 100644
+--- a/crates/chidori/tests/isolate_limits.rs
++++ b/crates/chidori/tests/isolate_limits.rs
+@@ -128,6 +128,42 @@ fn seccomp_blocks_a_denied_syscall() {
+     let _ = fs::remove_dir_all(agent.parent().unwrap());
+ }
+ 
++/// The worker cannot make memory executable: neither by re-protecting a page
++/// it wrote nor by mapping a fresh anonymous executable one. An interpreter
++/// needs neither, and without them corrupted memory cannot become code.
++#[cfg(target_os = "linux")]
++#[test]
++fn seccomp_blocks_executable_memory() {
++    for probe in ["exec-mprotect", "exec-mmap"] {
++        let agent = write_agent(
++            probe,
++            r#"
++            import { chidori, run } from "chidori:agent";
++            run(async () => { await chidori.log("unreachable: killed before running"); return {}; });
++            "#,
++        );
++        let out = run_isolated(&agent, &[("CHIDORI_ISOLATE_SELFTEST", probe)]);
++        let stderr = String::from_utf8_lossy(&out.stderr);
++        let _ = fs::remove_dir_all(agent.parent().unwrap());
++        if stderr.contains("seccomp-unavailable") {
++            eprintln!("skipping {probe}: seccomp could not be applied in this environment");
++            return;
++        }
++        assert!(
++            !stderr.contains("exec-memory-not-blocked"),
++            "{probe}: executable memory was NOT blocked; stderr={stderr}"
++        );
++        assert!(
++            !out.status.success(),
++            "{probe}: the run should fail; stderr={stderr}"
++        );
++        assert!(
++            stderr.contains("seccomp"),
++            "{probe}: error should name the seccomp violation; stderr={stderr}"
++        );
++    }
++}
++
+ #[test]
+ fn filesystem_writes_are_blocked_when_confined() {
+     // Probe a file create once the sandbox is in place. The OS filesystem-write
+-- 
+2.43.0
+
