@@ -350,9 +350,14 @@ pub struct IcEntry {
 }
 
 /// The part of an inline-cache site that a cached own-property hit does not
-/// read (see [`IcEntry`]).
+/// read (see [`IcEntry`]). `repr(C)`: the polymorphic caches come first, so
+/// that their inline first entry starts the allocation.
 #[derive(Default)]
+#[repr(C)]
 pub struct IcCold {
+    /// Polymorphic caches for everything the monomorphic fields do not
+    /// cover. See [`IcExt`].
+    ext: std::cell::RefCell<IcExt>,
     /// As [`IcEntry::own_id`], for `proto_shape`.
     proto_id: std::cell::Cell<usize>,
     holder: std::cell::Cell<Option<crate::value::JsObject>>,
@@ -362,9 +367,6 @@ pub struct IcCold {
     own_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
     /// As `own_shape`, for the prototype holder's `proto_slot`.
     proto_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
-    /// Polymorphic caches for everything the monomorphic fields do not
-    /// cover. See [`IcExt`].
-    ext: std::cell::RefCell<IcExt>,
 }
 
 impl std::fmt::Debug for IcCold {
@@ -448,12 +450,20 @@ impl IcEntry {
 }
 
 /// The polymorphic part of an inline-cache site.
+///
+/// Layout (`repr(C)`): the first read-side entry is stored inline and comes
+/// first, so a site that settled on one outcome — a method found on the
+/// prototype of same-shaped receivers is the usual one — answers from this
+/// record alone, without following a pointer to an entry list.
 #[derive(Default)]
+#[repr(C)]
 pub struct IcExt {
     /// Read-side entries: further receiver shapes, properties found any
     /// number of levels up the prototype chain, getters, keys absent from
     /// the whole chain, and receivers that are not plain objects
-    /// (functions, arrays, primitives).
+    /// (functions, arrays, primitives). `chain0` is the first entry; it is
+    /// `None` exactly when there are no entries at all.
+    pub chain0: Option<ChainIc>,
     pub chain: Vec<ChainIc>,
     /// Write-side entries: further receiver shapes for in-place writes, and
     /// shape transitions for writes that ADD a property.
@@ -470,7 +480,7 @@ impl std::fmt::Debug for IcExt {
         write!(
             f,
             "IcExt({} reads, {} writes)",
-            self.chain.len(),
+            self.chain.len() + usize::from(self.chain0.is_some()),
             self.sets.len()
         )
     }
@@ -499,16 +509,57 @@ pub enum ChainLevel {
 /// receiver, its wrapper prototype), `levels` are the objects walked, none
 /// but the last holding the key. `slot` is the key's slot on the last level,
 /// or [`ChainIc::ABSENT`] when the chain ends without it.
+///
+/// The first level is stored inline, and so is a lone second one: a lookup
+/// that ends on the receiver or on its direct prototype — nearly all of
+/// them — is checked without leaving the entry.
 pub struct ChainIc {
-    pub levels: Box<[ChainLevel]>,
+    pub first: ChainLevel,
+    pub rest: ChainRest,
     pub slot: u32,
     /// `value::dict_epoch()` at fill; checked only when `has_dict`.
     pub epoch: u64,
     pub has_dict: bool,
 }
 
+/// The levels of a [`ChainIc`] after the first.
+pub enum ChainRest {
+    None,
+    One(ChainLevel),
+    Many(Box<[ChainLevel]>),
+}
+
+impl ChainRest {
+    #[inline]
+    pub fn as_slice(&self) -> &[ChainLevel] {
+        match self {
+            ChainRest::None => &[],
+            ChainRest::One(l) => std::slice::from_ref(l),
+            ChainRest::Many(ls) => ls,
+        }
+    }
+}
+
 impl ChainIc {
     pub const ABSENT: u32 = u32::MAX;
+
+    /// An entry for the walked `levels` (at least one).
+    pub fn new(levels: Vec<ChainLevel>, slot: u32, epoch: u64, has_dict: bool) -> ChainIc {
+        let mut it = levels.into_iter();
+        let first = it.next().expect("a lookup walks at least the start object");
+        let rest = match it.len() {
+            0 => ChainRest::None,
+            1 => ChainRest::One(it.next().expect("one left")),
+            _ => ChainRest::Many(it.collect()),
+        };
+        ChainIc {
+            first,
+            rest,
+            slot,
+            epoch,
+            has_dict,
+        }
+    }
 }
 
 /// A cached `[[Set]]` outcome for a plain-object receiver at shape `from`.

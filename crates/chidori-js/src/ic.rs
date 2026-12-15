@@ -123,50 +123,57 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
 /// Consult the read entries for a lookup starting at `start`.
 #[inline]
 pub(crate) fn chain_lookup(start: &JsObject, ext: &IcExt) -> ChainHit {
-    if ext.chain.is_empty() {
+    let Some(first) = &ext.chain0 else {
         return ChainHit::Miss;
-    }
+    };
     // The receiver is borrowed once; most entries are rejected by the
     // pointer compare on their first level.
     let sb = start.borrow();
     let epoch = dict_epoch();
-    'entries: for e in &ext.chain {
-        if !level_ok(&e.levels[0], start, &sb) {
-            continue;
+    match entry_lookup(first, start, &sb, epoch) {
+        ChainHit::Miss => {}
+        hit => return hit,
+    }
+    for e in &ext.chain {
+        match entry_lookup(e, start, &sb, epoch) {
+            ChainHit::Miss => {}
+            hit => return hit,
         }
-        if e.has_dict && e.epoch != epoch {
-            continue;
+    }
+    ChainHit::Miss
+}
+
+/// Whether entry `e` answers a lookup starting at `start` (borrowed as
+/// `sb`), and with what.
+#[inline(always)]
+fn entry_lookup(e: &ChainIc, start: &JsObject, sb: &ObjectData, epoch: u64) -> ChainHit {
+    if !level_ok(&e.first, start, sb) {
+        return ChainHit::Miss;
+    }
+    if e.has_dict && e.epoch != epoch {
+        return ChainHit::Miss;
+    }
+    let rest = e.rest.as_slice();
+    if rest.is_empty() {
+        return read_slot(sb, e.slot);
+    }
+    let Some(mut cur) = sb.proto else {
+        return ChainHit::Miss;
+    };
+    let last = rest.len() - 1;
+    for (i, level) in rest.iter().enumerate() {
+        let b = cur.borrow();
+        if !level_ok(level, &cur, &b) {
+            return ChainHit::Miss;
         }
-        let last = e.levels.len() - 1;
-        if last == 0 {
-            match read_slot(&sb, e.slot) {
-                ChainHit::Miss => continue,
-                hit => return hit,
-            }
+        if i == last {
+            return read_slot(&b, e.slot);
         }
-        let mut cur = match &sb.proto {
-            Some(p) => *p,
-            None => continue,
+        let Some(next) = b.proto else {
+            return ChainHit::Miss;
         };
-        for (i, level) in e.levels.iter().enumerate().skip(1) {
-            let next = {
-                let b = cur.borrow();
-                if !level_ok(level, &cur, &b) {
-                    continue 'entries;
-                }
-                if i == last {
-                    match read_slot(&b, e.slot) {
-                        ChainHit::Miss => continue 'entries,
-                        hit => return hit,
-                    }
-                }
-                match &b.proto {
-                    Some(p) => *p,
-                    None => continue 'entries,
-                }
-            };
-            cur = next;
-        }
+        drop(b);
+        cur = next;
     }
     ChainHit::Miss
 }
@@ -257,6 +264,7 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
     ext.fills += 1;
     if ext.fills == IC_MAX_FILLS {
         // Megamorphic: stop paying for entries that keep missing.
+        ext.chain0 = None;
         ext.chain = Vec::new();
         ext.sets = Vec::new();
         return;
@@ -270,18 +278,28 @@ fn fillable(ic: &IcEntry) -> bool {
 
 fn push_chain(ic: &IcEntry, entry: ChainIc) {
     with_fillable(ic, |ext| {
+        let same = |o: &ChainIc| {
+            same_level(&o.first, &entry.first)
+                && same_levels(o.rest.as_slice(), entry.rest.as_slice())
+        };
         if let Some(old) = ext
-            .chain
+            .chain0
             .iter_mut()
-            .find(|o| same_levels(&o.levels, &entry.levels))
+            .chain(ext.chain.iter_mut())
+            .find(|o| same(o))
         {
             *old = entry;
-        } else if ext.chain.len() < IC_WAYS {
+        } else if ext.chain0.is_none() {
+            ext.chain0 = Some(entry);
+        } else if ext.chain.len() + 1 < IC_WAYS {
             ext.chain.push(entry);
         } else {
             let v = ext.victim as usize % IC_WAYS;
             ext.victim = ext.victim.wrapping_add(1);
-            ext.chain[v] = entry;
+            match v.checked_sub(1) {
+                None => ext.chain0 = Some(entry),
+                Some(i) => ext.chain[i] = entry,
+            }
         }
     });
 }
@@ -400,15 +418,7 @@ impl Vm {
         for d in &dicts {
             d.borrow_mut().watch_for_ic();
         }
-        push_chain(
-            ic,
-            ChainIc {
-                levels: levels.into_boxed_slice(),
-                slot,
-                epoch: dict_epoch(),
-                has_dict,
-            },
-        );
+        push_chain(ic, ChainIc::new(levels, slot, dict_epoch(), has_dict));
         match hit {
             ChainHit::Value(v) => Ok(v),
             ChainHit::Getter(g) => self.call(g, receiver.clone(), &[]),
