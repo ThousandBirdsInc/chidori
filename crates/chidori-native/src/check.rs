@@ -6,6 +6,62 @@
 //! including a correct program written with different encodings — is
 //! rejected.
 
+//!
+//! # Why accepted code is safe
+//!
+//! This is a written argument, not a machine-checked proof. It is short
+//! because the template set is closed: the claims below can each be
+//! checked against the dozen arms of `decode`. The arm64 checker in
+//! [`crate::a64`] follows the same argument with units in place of
+//! instructions.
+//!
+//! Setting: the loader calls offset 0 with `rdi` = a pointer to at least
+//! `slots` writable `f64`s, `rsi` >= 1, and a return address on the stack.
+//!
+//! **Invariant.** At every step of execution: (I1) the program counter is
+//! the start offset of an instruction that `decode` accepted; (I2) `rdi`
+//! and `rsp` hold their entry values.
+//!
+//! *Initially.* Offset 0 is a decoded start, since `check` decodes from 0
+//! and rejects an empty buffer.
+//!
+//! *Step.* Take the accepted instruction at the program counter.
+//!
+//! - No template writes `rdi` or `rsp`: the destinations are `xmm0`,
+//!   `xmm1`, `rax`/`eax`, `rsi`, flags, and a window slot. So (I2) holds
+//!   after every instruction except `ret`, which ends execution.
+//! - A load or store addresses `[rdi + d]` with `d` a multiple of 8 and
+//!   `d / 8 < slots`. With (I2) this is one whole element of the window.
+//!   No other template touches memory. Hence every access is in bounds.
+//! - A template that does not jump continues at the next offset. That
+//!   offset is a decoded start: decoding is linear and covers the buffer
+//!   exactly, and it is inside the buffer because the last instruction is
+//!   `ret` or `jmp`, neither of which continues to the next offset.
+//! - A jump continues at its target or (if conditional) the next offset.
+//!   `check` requires the target to be a decoded start. So (I1) holds.
+//! - `ret` pops the return address. With (I2) `rsp` is the entry value, so
+//!   it returns to the loader. No template pushes or pops otherwise.
+//!
+//! **Termination.** Call an execution of a backward jump a *back step*.
+//! Offsets strictly increase between back steps, so at most one pass over
+//! the buffer happens between two of them. A backward jump is accepted
+//! only as the last of `sub rsi,1; jz F; jmp back`, with no jump into the
+//! `jz` or the `jmp`. So every back step is preceded, with nothing in
+//! between, by a decrement of `rsi` that did not reach zero. `rsi` is
+//! written by nothing else. Starting from `rsi` = `budget` >= 1, the
+//! decrement reaches zero at the `budget`-th time at the latest, and then
+//! the `jz` is taken. Its target `F` is a return (`ret`, or `mov eax` then
+//! `ret`), so execution ends there. Total: fewer than `budget` back steps,
+//! and at most `budget` passes over the buffer.
+//!
+//! **Registers.** The templates write only `rax`, `rsi`, `xmm0`, `xmm1`
+//! and flags, all of which the calling convention lets a callee destroy.
+//!
+//! What the argument does not cover: that the bytes mean what the comments
+//! in `decode` say (checked against the processor by `tests/fuzz.rs`, and
+//! for arm64 against LLVM's assembler in `tests/a64.rs`), and the loader's
+//! own `unsafe` blocks.
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckError {
     Empty,
