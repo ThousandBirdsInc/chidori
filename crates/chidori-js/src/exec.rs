@@ -7038,7 +7038,52 @@ impl Vm {
                     // Everything rarer runs through the cold arm, keeping this
                     // loop's native stack frame small (same split — and same
                     // reason — as `step`/`step_cold`).
-                    cold => {
+                    // Named one by one, not `_`: with every variant accounted for
+                    // the dispatch needs no range check on the opcode ahead of
+                    // its jump table.
+                    cold @ (ROp::RestArgs { .. }
+                    | ROp::Arguments { .. }
+                    | ROp::ArgsLength { .. }
+                    | ROp::ArgsGet { .. }
+                    | ROp::BindThisSloppy { .. }
+                    | ROp::StoreCellChecked { .. }
+                    | ROp::InitCell { .. }
+                    | ROp::InitCellTdz { .. }
+                    | ROp::IncCell { .. }
+                    | ROp::LoadCellInit { .. }
+                    | ROp::StoreUpvalue { .. }
+                    | ROp::StoreUpvalueChecked { .. }
+                    | ROp::StoreGlobal { .. }
+                    | ROp::LoadGlobalTypeof { .. }
+                    | ROp::DeclareGlobal { .. }
+                    | ROp::CanDeclareGlobalFunc { .. }
+                    | ROp::DefineGlobalFunc { .. }
+                    | ROp::InstanceOf { .. }
+                    | ROp::DelProp { .. }
+                    | ROp::DelElem { .. }
+                    | ROp::HasProp { .. }
+                    | ROp::CallSpread { .. }
+                    | ROp::NewSpread { .. }
+                    | ROp::ThrowConstAssign
+                    | ROp::NewObject { .. }
+                    | ROp::NewArray { .. }
+                    | ROp::ArraySpread { .. }
+                    | ROp::DefineProp { .. }
+                    | ROp::SetHomeObject { .. }
+                    | ROp::ObjectSpread { .. }
+                    | ROp::CopyDataPropsExcept { .. }
+                    | ROp::GetTemplateObject { .. }
+                    | ROp::NewRegExp { .. }
+                    | ROp::ConcatStrings { .. }
+                    | ROp::RequireObjectCoercible { .. }
+                    | ROp::RequireCoercible { .. }
+                    | ROp::RequireIterResult { .. }
+                    | ROp::SetFunctionNameFromKey { .. }
+                    | ROp::SetProtoFromLiteral { .. }
+                    | ROp::GetIterator { .. }
+                    | ROp::IterNext { .. }
+                    | ROp::IterStepValue { .. }
+                    | ROp::IteratorClose { .. }) => {
                         tryv!(self.rstep_cold(&mut frame, reg, proto, cold));
                         regs = win!();
                     }
