@@ -1,0 +1,2058 @@
+From d6ce4ec86ea92af7e6438cc89d52b784c8537d2b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 11:14:55 +0000
+Subject: [PATCH] engine: property records are 24 bytes (were 32)
+
+Two changes to the record layout:
+
+- The writable flag moves from the data variant up to the record, next
+  to enumerable and configurable. It is false on accessors.
+- An accessor's getter/setter pair is boxed. Accessors are rare next to
+  data properties, and every record was paying for the larger variant.
+
+With both, the kind is 16 bytes (the accessor box sits beside the value's
+tag niche) and the record is 24. A test pins the size.
+
+Console benchmark against the 40-byte layout two commits back:
+simulated second-level cache misses 26.36M -> 21.36M (-19%), first-level
+182.3M -> 174.5M (-4.3%), instructions -0.6%, peak RSS 138 -> 114 MB.
+CPU time over 14 interleaved runs: median 4657 -> 4446 ms, minimum
+3938 -> 3829 ms (the 32-byte build sits between on every statistic).
+Test262 gate: no regressions.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/array.rs       |   4 +-
+ .../chidori-js/src/builtins/async_builtins.rs |   4 +-
+ crates/chidori-js/src/builtins/bigint.rs      |   2 +-
+ crates/chidori-js/src/builtins/collections.rs |   2 +-
+ crates/chidori-js/src/builtins/date.rs        |   2 +-
+ crates/chidori-js/src/builtins/disposable.rs  |   2 +-
+ crates/chidori-js/src/builtins/fundamental.rs | 147 ++++++++----------
+ crates/chidori-js/src/builtins/intl.rs        |  26 ++--
+ .../src/builtins/iterator_helpers.rs          |  10 +-
+ crates/chidori-js/src/builtins/mod.rs         |  26 ++--
+ crates/chidori-js/src/builtins/numbers.rs     |   4 +-
+ crates/chidori-js/src/builtins/reflect.rs     |  23 +--
+ .../chidori-js/src/builtins/regexp_builtin.rs |  20 +--
+ crates/chidori-js/src/builtins/temporal.rs    |  26 ++--
+ crates/chidori-js/src/builtins/typedarray.rs  |  16 +-
+ crates/chidori-js/src/dom.rs                  |   9 +-
+ crates/chidori-js/src/exec.rs                 |  91 +++++------
+ crates/chidori-js/src/gc.rs                   |   6 +-
+ crates/chidori-js/src/ic.rs                   |  21 ++-
+ crates/chidori-js/src/image.rs                |  45 +++---
+ crates/chidori-js/src/iter.rs                 |   2 +-
+ crates/chidori-js/src/module.rs               |   2 +-
+ crates/chidori-js/src/promise.rs              |   2 +-
+ crates/chidori-js/src/proxy.rs                |  39 ++---
+ crates/chidori-js/src/regexp.rs               |   3 +-
+ crates/chidori-js/src/typed_array.rs          |   6 +-
+ crates/chidori-js/src/value.rs                |  52 ++++---
+ crates/chidori-js/src/vm.rs                   |  38 ++---
+ crates/chidori-js/tests/shapes.rs             |   6 +-
+ 29 files changed, 296 insertions(+), 340 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/array.rs b/crates/chidori-js/src/builtins/array.rs
+index ba29ed0..1eaecc3 100644
+--- a/crates/chidori-js/src/builtins/array.rs
++++ b/crates/chidori-js/src/builtins/array.rs
+@@ -1631,8 +1631,8 @@ fn install_unscopables(vm: &mut Vm, proto: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(unsc),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -2171,8 +2171,8 @@ fn install_iterator_protos(vm: &mut Vm) {
+             Property {
+                 kind: PropertyKind::Data {
+                     value: Value::str(tag),
+-                    writable: false,
+                 },
++                writable: false,
+                 enumerable: false,
+                 configurable: true,
+             },
+diff --git a/crates/chidori-js/src/builtins/async_builtins.rs b/crates/chidori-js/src/builtins/async_builtins.rs
+index c04e099..be05201 100644
+--- a/crates/chidori-js/src/builtins/async_builtins.rs
++++ b/crates/chidori-js/src/builtins/async_builtins.rs
+@@ -45,7 +45,7 @@ fn install_promise(vm: &mut Vm) {
+     vm.realm.promise_species_getter = {
+         let key = PropertyKey::Sym(vm.realm.symbol_species.clone());
+         let g = ctor.borrow().own_get(&key).and_then(|p| match &p.kind {
+-            PropertyKind::Accessor { get: Some(g), .. } => Some(*g),
++            PropertyKind::Accessor(acc) => acc.get,
+             _ => None,
+         });
+         g
+@@ -94,8 +94,8 @@ fn install_promise(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Promise"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/bigint.rs b/crates/chidori-js/src/builtins/bigint.rs
+index 505d32e..c63393a 100644
+--- a/crates/chidori-js/src/builtins/bigint.rs
++++ b/crates/chidori-js/src/builtins/bigint.rs
+@@ -70,8 +70,8 @@ pub fn install(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("BigInt"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/collections.rs b/crates/chidori-js/src/builtins/collections.rs
+index f4f4c20..2b3525e 100644
+--- a/crates/chidori-js/src/builtins/collections.rs
++++ b/crates/chidori-js/src/builtins/collections.rs
+@@ -827,8 +827,8 @@ fn define_to_string_tag(vm: &mut Vm, proto: &JsObject, tag: &str) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str(tag),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/date.rs b/crates/chidori-js/src/builtins/date.rs
+index cb6246f..d9870df 100644
+--- a/crates/chidori-js/src/builtins/date.rs
++++ b/crates/chidori-js/src/builtins/date.rs
+@@ -1166,8 +1166,8 @@ pub fn install(vm: &mut Vm) {
+             Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Object(to_prim_fn),
+-                    writable: false,
+                 },
++                writable: false,
+                 enumerable: false,
+                 configurable: true,
+             },
+diff --git a/crates/chidori-js/src/builtins/disposable.rs b/crates/chidori-js/src/builtins/disposable.rs
+index ba72160..83c37de 100644
+--- a/crates/chidori-js/src/builtins/disposable.rs
++++ b/crates/chidori-js/src/builtins/disposable.rs
+@@ -223,8 +223,8 @@ fn install_one(vm: &mut Vm, is_async: bool) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str(name),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index f6daf14..739d923 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -159,10 +159,11 @@ pub(crate) fn to_property_descriptor(vm: &mut Vm, desc: &Value) -> Result<PropDe
+ fn complete_to_property(d: &PropDesc) -> Property {
+     if d.is_accessor() {
+         Property {
+-            kind: PropertyKind::Accessor {
+-                get: d.get.as_ref().and_then(crate::value::accessor_fn),
+-                set: d.set.as_ref().and_then(crate::value::accessor_fn),
+-            },
++            kind: PropertyKind::accessor(
++                d.get.as_ref().and_then(crate::value::accessor_fn),
++                d.set.as_ref().and_then(crate::value::accessor_fn),
++            ),
++            writable: false,
+             enumerable: d.enumerable.unwrap_or(false),
+             configurable: d.configurable.unwrap_or(false),
+         }
+@@ -170,8 +171,8 @@ fn complete_to_property(d: &PropDesc) -> Property {
+         Property {
+             kind: PropertyKind::Data {
+                 value: d.value.clone().unwrap_or(Value::Undefined),
+-                writable: d.writable.unwrap_or(false),
+             },
++            writable: d.writable.unwrap_or(false),
+             enumerable: d.enumerable.unwrap_or(false),
+             configurable: d.configurable.unwrap_or(false),
+         }
+@@ -193,8 +194,8 @@ fn string_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property>
+         return Some(Property {
+             kind: PropertyKind::Data {
+                 value: Value::Number(s.len_utf16() as f64),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         });
+@@ -207,8 +208,8 @@ fn string_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property>
+             value: Value::String(crate::value::JsString::from_code_units(
+                 std::slice::from_ref(unit),
+             )),
+-            writable: false,
+         },
++        writable: false,
+         enumerable: true,
+         configurable: false,
+     })
+@@ -220,14 +221,9 @@ fn array_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property> {
+             return Some(Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Number(b.array_length() as f64),
+-                    // length is writable unless the props map records otherwise.
+-                    writable: b
+-                        .own_get(key)
+-                        .map(
+-                            |p| matches!(&p.kind, PropertyKind::Data { writable, .. } if *writable),
+-                        )
+-                        .unwrap_or(true),
+                 },
++                // length is writable unless the props map records otherwise.
++                writable: b.own_get(key).map(|p| p.writable).unwrap_or(true),
+                 enumerable: false,
+                 configurable: false,
+             });
+@@ -235,10 +231,8 @@ fn array_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property> {
+         if let Some(idx) = key.array_index() {
+             if let Some(v) = arr.get(idx as usize) {
+                 return Some(Property {
+-                    kind: PropertyKind::Data {
+-                        value: v.clone(),
+-                        writable: true,
+-                    },
++                    kind: PropertyKind::Data { value: v.clone() },
++                    writable: true,
+                     enumerable: true,
+                     configurable: true,
+                 });
+@@ -410,10 +404,8 @@ fn define_own_property_inner(
+                     && matches!(
+                         b.own_get(&PropertyKey::str("length")),
+                         Some(Property {
+-                            kind: PropertyKind::Data {
+-                                writable: false,
+-                                ..
+-                            },
++                            kind: PropertyKind::Data { .. },
++                            writable: false,
+                             ..
+                         })
+                     )
+@@ -450,7 +442,7 @@ fn define_own_property_inner(
+ 
+     let cur_configurable = current.configurable;
+     let cur_enumerable = current.enumerable;
+-    let cur_is_accessor = matches!(current.kind, PropertyKind::Accessor { .. });
++    let cur_is_accessor = matches!(current.kind, PropertyKind::Accessor(_));
+ 
+     // Non-configurable invariants.
+     if !cur_configurable {
+@@ -474,8 +466,7 @@ fn define_own_property_inner(
+     } else if !cur_is_accessor {
+         // Both data descriptors.
+         if !cur_configurable {
+-            let cur_writable =
+-                matches!(&current.kind, PropertyKind::Data { writable, .. } if *writable);
++            let cur_writable = current.writable;
+             if !cur_writable {
+                 if d.writable == Some(true) {
+                     return fail(vm);
+@@ -495,7 +486,7 @@ fn define_own_property_inner(
+         // Both accessor descriptors.
+         if !cur_configurable {
+             let (cur_get, cur_set) = match &current.kind {
+-                PropertyKind::Accessor { get, set } => (*get, *set),
++                PropertyKind::Accessor(acc) => (acc.get, acc.set),
+                 _ => (None, None),
+             };
+             if d.has_set {
+@@ -687,11 +678,11 @@ fn merge_descriptor(current: &Property, d: &PropDesc) -> Property {
+     let enumerable = d.enumerable.unwrap_or(current.enumerable);
+     let configurable = d.configurable.unwrap_or(current.configurable);
+ 
+-    let kind = if d.is_accessor() {
++    let (kind, writable) = if d.is_accessor() {
+         // Result is an accessor; keep current accessor fields when absent, but
+         // if current was a data property those default to undefined.
+         let (cur_get, cur_set) = match &current.kind {
+-            PropertyKind::Accessor { get, set } => (*get, *set),
++            PropertyKind::Accessor(acc) => (acc.get, acc.set),
+             _ => (None, None),
+         };
+         let get = if d.has_get {
+@@ -704,26 +695,29 @@ fn merge_descriptor(current: &Property, d: &PropDesc) -> Property {
+         } else {
+             cur_set
+         };
+-        PropertyKind::Accessor { get, set }
++        (PropertyKind::accessor(get, set), false)
+     } else if d.is_data() {
+         // Result is a data property.
+         let (cur_val, cur_writable) = match &current.kind {
+-            PropertyKind::Data { value, writable } => (value.clone(), *writable),
++            PropertyKind::Data { value } => (value.clone(), current.writable),
+             // Converting accessor -> data: absent value/writable default to
+             // undefined/false.
+             _ => (Value::Undefined, false),
+         };
+-        PropertyKind::Data {
+-            value: d.value.clone().unwrap_or(cur_val),
+-            writable: d.writable.unwrap_or(cur_writable),
+-        }
++        (
++            PropertyKind::Data {
++                value: d.value.clone().unwrap_or(cur_val),
++            },
++            d.writable.unwrap_or(cur_writable),
++        )
+     } else {
+         // Generic: keep current kind unchanged.
+-        current.kind.clone()
++        (current.kind.clone(), current.writable)
+     };
+ 
+     Property {
+         kind,
++        writable,
+         enumerable,
+         configurable,
+     }
+@@ -742,7 +736,7 @@ fn store_property(
+         // Array length: a plain writable data length just resizes the backing
+         // store; a non-default attribute set is recorded in props as a marker.
+         if let Some("length") = key.as_str() {
+-            if let PropertyKind::Data { value, writable } = &prop.kind {
++            if let PropertyKind::Data { value } = &prop.kind {
+                 let n = vm.to_number(value)?;
+                 let len = n as u32;
+                 if (len as f64) != n || n < 0.0 {
+@@ -751,7 +745,7 @@ fn store_property(
+                 // Resize the dense store, drop the index properties at or past
+                 // the new length, and record the length/writable state (a
+                 // length past the dense ceiling keeps a sparse tail).
+-                obj.borrow_mut().array_set_length(len, *writable);
++                obj.borrow_mut().array_set_length(len, prop.writable);
+                 return Ok(());
+             }
+         }
+@@ -759,8 +753,8 @@ fn store_property(
+         // non-default attribute set falls through to be reified into `props`
+         // below; vm.rs get/set/delete consult that entry, shadowing the dense slot.
+         if let Some(index) = key.array_index() {
+-            if let PropertyKind::Data { value, writable } = &prop.kind {
+-                if *writable
++            if let PropertyKind::Data { value } = &prop.kind {
++                if prop.writable
+                     && prop.enumerable
+                     && prop.configurable
+                     && (index as usize) < crate::value::MAX_DENSE_ARRAY
+@@ -969,10 +963,8 @@ fn install_object(vm: &mut Vm) {
+     proto.borrow_mut().own_insert(
+         PropertyKey::str("__proto__"),
+         Property {
+-            kind: PropertyKind::Accessor {
+-                get: Some(proto_get),
+-                set: Some(proto_set),
+-            },
++            kind: PropertyKind::accessor(Some(proto_get), Some(proto_set)),
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1422,13 +1414,13 @@ pub(crate) fn set_integrity_level(vm: &mut Vm, o: &JsObject, frozen: bool) -> Re
+                     // ordinary define path cannot see.
+                     let already = !p.configurable
+                         && match &p.kind {
+-                            PropertyKind::Accessor { .. } => true,
+-                            PropertyKind::Data { writable, .. } => !frozen || !*writable,
++                            PropertyKind::Accessor(_) => true,
++                            PropertyKind::Data { .. } => !frozen || !p.writable,
+                         };
+                     if already {
+                         continue;
+                     }
+-                    matches!(p.kind, PropertyKind::Accessor { .. })
++                    matches!(p.kind, PropertyKind::Accessor(_))
+                 }
+             }
+         };
+@@ -1470,15 +1462,15 @@ pub(crate) fn set_integrity_level(vm: &mut Vm, o: &JsObject, frozen: bool) -> Re
+             let len = b.array_length() as f64;
+             let cur_writable = b
+                 .own_get(&PropertyKey::str("length"))
+-                .map(|p| matches!(&p.kind, PropertyKind::Data { writable, .. } if *writable))
++                .map(|p| p.writable)
+                 .unwrap_or(true);
+             b.own_insert(
+                 PropertyKey::str("length"),
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(len),
+-                        writable: cur_writable && !frozen,
+                     },
++                    writable: cur_writable && !frozen,
+                     enumerable: false,
+                     configurable: false,
+                 },
+@@ -1527,8 +1519,8 @@ fn test_integrity_level(vm: &mut Vm, o: &JsObject, frozen: bool) -> Result<bool,
+                 return Ok(false);
+             }
+             if frozen {
+-                if let PropertyKind::Data { writable, .. } = &p.kind {
+-                    if *writable {
++                if let PropertyKind::Data { .. } = &p.kind {
++                    if p.writable {
+                         return Ok(false);
+                     }
+                 }
+@@ -1577,8 +1569,8 @@ fn lookup_accessor(
+             let b = obj.borrow();
+             if let Some(p) = b.own_get(key) {
+                 return Ok(match &p.kind {
+-                    PropertyKind::Accessor { get, set } => {
+-                        let f = if want_get { get } else { set };
++                    PropertyKind::Accessor(acc) => {
++                        let f = if want_get { acc.get } else { acc.set };
+                         f.map_or(Value::Undefined, Value::Object)
+                     }
+                     PropertyKind::Data { .. } => Value::Undefined,
+@@ -1924,8 +1916,8 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+                 return Some(Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(b.array_length() as f64),
+-                        writable: true,
+                     },
++                    writable: true,
+                     enumerable: false,
+                     configurable: false,
+                 });
+@@ -1935,10 +1927,8 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+                     // A hole has no own descriptor.
+                     if !matches!(v, Value::Hole) {
+                         return Some(Property {
+-                            kind: PropertyKind::Data {
+-                                value: v.clone(),
+-                                writable: true,
+-                            },
++                            kind: PropertyKind::Data { value: v.clone() },
++                            writable: true,
+                             enumerable: true,
+                             configurable: true,
+                         });
+@@ -1967,10 +1957,8 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+                             Value::Number(crate::typed_array::decode(bytes, off, t.kind))
+                         };
+                         return Some(Property {
+-                            kind: PropertyKind::Data {
+-                                value,
+-                                writable: true,
+-                            },
++                            kind: PropertyKind::Data { value },
++                            writable: true,
+                             enumerable: true,
+                             configurable: true,
+                         });
+@@ -1988,8 +1976,8 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+                     return Some(Property {
+                         kind: PropertyKind::Data {
+                             value: cell.borrow().clone(),
+-                            writable: true,
+                         },
++                        writable: true,
+                         enumerable: true,
+                         configurable: false,
+                     });
+@@ -2002,8 +1990,8 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+                 return Some(Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(s.len_utf16() as f64),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: false,
+                 });
+@@ -2013,8 +2001,8 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+                     return Some(Property {
+                         kind: PropertyKind::Data {
+                             value: Value::String(JsString::from_code_units(&[u])),
+-                            writable: false,
+                         },
++                        writable: false,
+                         enumerable: true,
+                         configurable: false,
+                     });
+@@ -2078,14 +2066,15 @@ pub(crate) fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
+     {
+         let mut b = o.borrow_mut();
+         match &p.kind {
+-            PropertyKind::Data { value, writable } => {
++            PropertyKind::Data { value } => {
+                 b.own_insert(PropertyKey::str("value"), Property::data(value.clone()));
+                 b.own_insert(
+                     PropertyKey::str("writable"),
+-                    Property::data(Value::Bool(*writable)),
++                    Property::data(Value::Bool(p.writable)),
+                 );
+             }
+-            PropertyKind::Accessor { get, set } => {
++            PropertyKind::Accessor(acc) => {
++                let (get, set) = (acc.get, acc.set);
+                 b.own_insert(
+                     PropertyKey::str("get"),
+                     Property::data(get.map_or(Value::Undefined, Value::Object)),
+@@ -2182,8 +2171,8 @@ fn install_function(vm: &mut Vm) {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(bound_len),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -2193,8 +2182,8 @@ fn install_function(vm: &mut Vm) {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::str(format!("bound {target_name}")),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -2257,8 +2246,8 @@ fn install_function(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(f),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -2274,10 +2263,8 @@ fn install_function(vm: &mut Vm) {
+         proto.borrow_mut().own_insert(
+             PropertyKey::str(k),
+             Property {
+-                kind: PropertyKind::Data {
+-                    value,
+-                    writable: false,
+-                },
++                kind: PropertyKind::Data { value },
++                writable: false,
+                 enumerable: false,
+                 configurable: true,
+             },
+@@ -2349,8 +2336,8 @@ fn install_symbol(vm: &mut Vm) {
+             Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Symbol(sym),
+-                    writable: false,
+                 },
++                writable: false,
+                 enumerable: false,
+                 configurable: false,
+             },
+@@ -2408,10 +2395,8 @@ fn install_symbol(vm: &mut Vm) {
+     proto.borrow_mut().own_insert(
+         PropertyKey::str("description"),
+         Property {
+-            kind: PropertyKind::Accessor {
+-                get: Some(description_getter),
+-                set: None,
+-            },
++            kind: PropertyKind::accessor(Some(description_getter), None),
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -2432,8 +2417,8 @@ fn install_symbol(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(to_primitive_fn),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -2446,8 +2431,8 @@ fn install_symbol(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Symbol"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/intl.rs b/crates/chidori-js/src/builtins/intl.rs
+index be2d3d5..682fa9a 100644
+--- a/crates/chidori-js/src/builtins/intl.rs
++++ b/crates/chidori-js/src/builtins/intl.rs
+@@ -41,8 +41,8 @@ pub fn install(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Intl"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -167,8 +167,8 @@ fn new_locale_object(vm: &Vm, tag: String, proto: &JsObject) -> Value {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str(tag),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -337,8 +337,8 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -429,8 +429,8 @@ fn install_locale(vm: &mut Vm, intl: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Intl.Locale"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -487,10 +487,8 @@ fn data_prop(target: &JsObject, key: &str, value: Value) {
+     target.borrow_mut().own_insert(
+         PropertyKey::str(key),
+         Property {
+-            kind: PropertyKind::Data {
+-                value,
+-                writable: true,
+-            },
++            kind: PropertyKind::Data { value },
++            writable: true,
+             enumerable: true,
+             configurable: true,
+         },
+@@ -800,8 +798,8 @@ fn construct_plural_rules(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Resu
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(rec),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -823,8 +821,8 @@ fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -953,8 +951,8 @@ fn install_plural_rules(vm: &mut Vm, intl: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Intl.PluralRules"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1461,8 +1459,8 @@ fn construct_number_format(vm: &mut Vm, args: &[Value], proto: &JsObject) -> Res
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(rec),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -1513,8 +1511,8 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -1651,8 +1649,8 @@ fn install_number_format(vm: &mut Vm, intl: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Intl.NumberFormat"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/iterator_helpers.rs b/crates/chidori-js/src/builtins/iterator_helpers.rs
+index 6e32fb9..233ed5a 100644
+--- a/crates/chidori-js/src/builtins/iterator_helpers.rs
++++ b/crates/chidori-js/src/builtins/iterator_helpers.rs
+@@ -63,8 +63,8 @@ pub fn install(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(iter_proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -124,8 +124,8 @@ pub fn install(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Iterator Helper"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -793,10 +793,8 @@ fn install_ignoring_accessor(
+     home.borrow_mut().own_insert(
+         key,
+         Property {
+-            kind: PropertyKind::Accessor {
+-                get: Some(getter),
+-                set: Some(setter),
+-            },
++            kind: PropertyKind::accessor(Some(getter), Some(setter)),
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/mod.rs b/crates/chidori-js/src/builtins/mod.rs
+index 1723c2a..69372da 100644
+--- a/crates/chidori-js/src/builtins/mod.rs
++++ b/crates/chidori-js/src/builtins/mod.rs
+@@ -169,10 +169,8 @@ fn install_lazy_globals(vm: &mut Vm, names: &'static [&'static str], install: fn
+         global.borrow_mut().own_insert(
+             PropertyKey::str(name),
+             Property {
+-                kind: PropertyKind::Accessor {
+-                    get: Some(getter),
+-                    set: Some(setter),
+-                },
++                kind: PropertyKind::accessor(Some(getter), Some(setter)),
++                writable: false,
+                 enumerable: false,
+                 configurable: true,
+             },
+@@ -231,10 +229,8 @@ fn install_restricted_properties(vm: &mut Vm) {
+     use std::rc::Rc;
+     fn frozen(value: Value) -> Property {
+         Property {
+-            kind: PropertyKind::Data {
+-                value,
+-                writable: false,
+-            },
++            kind: PropertyKind::Data { value },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         }
+@@ -263,10 +259,8 @@ fn install_restricted_properties(vm: &mut Vm) {
+     vm.realm.throw_type_error = tte;
+ 
+     let poison = Property {
+-        kind: PropertyKind::Accessor {
+-            get: Some(tte),
+-            set: Some(tte),
+-        },
++        kind: PropertyKind::accessor(Some(tte), Some(tte)),
++        writable: false,
+         enumerable: false,
+         configurable: true,
+     };
+@@ -320,10 +314,8 @@ fn install_kind_function(
+     // Non-writable, non-enumerable, configurable data property.
+     fn ro_c(value: Value) -> Property {
+         Property {
+-            kind: PropertyKind::Data {
+-                value,
+-                writable: false,
+-            },
++            kind: PropertyKind::Data { value },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         }
+@@ -344,8 +336,8 @@ fn install_kind_function(
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(func_proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+diff --git a/crates/chidori-js/src/builtins/numbers.rs b/crates/chidori-js/src/builtins/numbers.rs
+index ed2f089..bfe891a 100644
+--- a/crates/chidori-js/src/builtins/numbers.rs
++++ b/crates/chidori-js/src/builtins/numbers.rs
+@@ -759,8 +759,8 @@ fn install_math(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Math"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1064,8 +1064,8 @@ fn install_json(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("JSON"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/reflect.rs b/crates/chidori-js/src/builtins/reflect.rs
+index bd31a68..d3efa57 100644
+--- a/crates/chidori-js/src/builtins/reflect.rs
++++ b/crates/chidori-js/src/builtins/reflect.rs
+@@ -200,8 +200,8 @@ pub fn install(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Reflect"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -290,8 +290,8 @@ fn reflect_get(
+         match found {
+             Some(prop) => match prop.kind {
+                 PropertyKind::Data { value, .. } => return Ok(value),
+-                PropertyKind::Accessor { get, .. } => {
+-                    return match get {
++                PropertyKind::Accessor(acc) => {
++                    return match acc.get {
+                         Some(getter) => vm.call(Value::Object(getter), receiver, &[]),
+                         None => Ok(Value::Undefined),
+                     }
+@@ -371,8 +371,8 @@ pub(crate) fn reflect_set(
+         let kind = {
+             let b = cur.borrow();
+             b.own_get(key).map(|p| match &p.kind {
+-                PropertyKind::Accessor { set, .. } => DescKind::Accessor(set.map(Value::Object)),
+-                PropertyKind::Data { writable, .. } => DescKind::Data(*writable),
++                PropertyKind::Accessor(acc) => DescKind::Accessor(acc.set.map(Value::Object)),
++                PropertyKind::Data { .. } => DescKind::Data(p.writable),
+             })
+         };
+         match kind {
+@@ -446,9 +446,9 @@ pub(crate) fn reflect_set(
+     crate::builtins::fundamental::ns_tdz_check(vm, &robj, key)?;
+     match own_property_descriptor(&robj, key) {
+         Some(p) => match &p.kind {
+-            PropertyKind::Accessor { .. } => Ok(false),
+-            PropertyKind::Data { writable, .. } => {
+-                if !*writable {
++            PropertyKind::Accessor(_) => Ok(false),
++            PropertyKind::Data { .. } => {
++                if !p.writable {
+                     return Ok(false);
+                 }
+                 let dv = new_desc(vm, value, false)?;
+@@ -497,14 +497,15 @@ fn descriptor_to_object(vm: &mut Vm, p: &Property) -> Value {
+     {
+         let mut b = o.borrow_mut();
+         match &p.kind {
+-            PropertyKind::Data { value, writable } => {
++            PropertyKind::Data { value } => {
+                 b.own_insert(PropertyKey::str("value"), Property::data(value.clone()));
+                 b.own_insert(
+                     PropertyKey::str("writable"),
+-                    Property::data(Value::Bool(*writable)),
++                    Property::data(Value::Bool(p.writable)),
+                 );
+             }
+-            PropertyKind::Accessor { get, set } => {
++            PropertyKind::Accessor(acc) => {
++                let (get, set) = (acc.get, acc.set);
+                 b.own_insert(
+                     PropertyKey::str("get"),
+                     Property::data(get.map_or(Value::Undefined, Value::Object)),
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index ca030f0..5c7f950 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -216,7 +216,7 @@ fn prop_target(prop: &Property, pin_index: usize) -> Option<JsObject> {
+             value: Value::Object(f),
+             ..
+         } if !accessor => Some(*f),
+-        PropertyKind::Accessor { get: Some(f), .. } if accessor => Some(*f),
++        PropertyKind::Accessor(acc) if accessor => acc.get,
+         _ => None,
+     }
+ }
+@@ -236,10 +236,14 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
+         if !b.own_contains_key(&PropertyKey::str(REGEXP_MARK)) {
+             return None;
+         }
+-        match &b.own_get(&PropertyKey::str("lastIndex"))?.kind {
+-            PropertyKind::Data {
+-                value: Value::Number(n),
++        match b.own_get(&PropertyKey::str("lastIndex"))? {
++            Property {
++                kind:
++                    PropertyKind::Data {
++                        value: Value::Number(n),
++                    },
+                 writable: true,
++                ..
+             } => *n,
+             _ => return None,
+         }
+@@ -1058,8 +1062,8 @@ fn install_regexp_string_iterator_proto(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("RegExp String Iterator"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1480,10 +1484,8 @@ fn install_accessor(proto: &JsObject, name: &str, getter: JsObject) {
+     proto.borrow_mut().own_insert(
+         PropertyKey::str(name),
+         Property {
+-            kind: PropertyKind::Accessor {
+-                get: Some(getter),
+-                set: None,
+-            },
++            kind: PropertyKind::accessor(Some(getter), None),
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/temporal.rs b/crates/chidori-js/src/builtins/temporal.rs
+index 1e3a49a..efb902d 100644
+--- a/crates/chidori-js/src/builtins/temporal.rs
++++ b/crates/chidori-js/src/builtins/temporal.rs
+@@ -161,8 +161,8 @@ pub fn install(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Temporal"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -332,8 +332,8 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -528,8 +528,8 @@ fn install_duration(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Temporal.Duration"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -777,8 +777,8 @@ fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -903,8 +903,8 @@ fn install_plain_time(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Temporal.PlainTime"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1070,8 +1070,8 @@ fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -1235,8 +1235,8 @@ fn install_plain_date(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Temporal.PlainDate"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1324,8 +1324,8 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -1461,8 +1461,8 @@ fn install_instant(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Temporal.Instant"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -1588,8 +1588,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -1794,8 +1794,8 @@ fn install_plain_date_time(vm: &mut Vm, temporal: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Temporal.PlainDateTime"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -2250,8 +2250,8 @@ fn install_ctor_proto(vm: &Vm, ctor: &JsObject, proto: &JsObject) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(*proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -2270,8 +2270,8 @@ fn set_tag(vm: &Vm, proto: &JsObject, tag: &str) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str(tag),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/builtins/typedarray.rs b/crates/chidori-js/src/builtins/typedarray.rs
+index 8f4afc4..ba98f26 100644
+--- a/crates/chidori-js/src/builtins/typedarray.rs
++++ b/crates/chidori-js/src/builtins/typedarray.rs
+@@ -136,8 +136,8 @@ fn ab_transfer(
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(m as f64),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: false,
+                 },
+@@ -192,8 +192,8 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(max as f64),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: false,
+                 },
+@@ -383,8 +383,8 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("ArrayBuffer"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -575,8 +575,8 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("SharedArrayBuffer"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -809,8 +809,8 @@ fn install_typed_array_base(vm: &mut Vm, species: &JsSymbol) -> JsObject {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::Object(proto),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         },
+@@ -2025,8 +2025,8 @@ fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(bytes_per),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: false,
+                 },
+@@ -2354,8 +2354,8 @@ fn install_data_view(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("DataView"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+@@ -3153,8 +3153,8 @@ fn install_atomics(vm: &mut Vm) {
+         Property {
+             kind: PropertyKind::Data {
+                 value: Value::str("Atomics"),
+-                writable: false,
+             },
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/dom.rs b/crates/chidori-js/src/dom.rs
+index 86186fa..e7964f3 100644
+--- a/crates/chidori-js/src/dom.rs
++++ b/crates/chidori-js/src/dom.rs
+@@ -1490,10 +1490,11 @@ fn define_accessor(target: &JsObject, name: &str, get: Value, set: Option<Value>
+     target.borrow_mut().own_insert(
+         PropertyKey::str(name),
+         Property {
+-            kind: PropertyKind::Accessor {
+-                get: crate::value::accessor_fn(&get),
+-                set: set.as_ref().and_then(crate::value::accessor_fn),
+-            },
++            kind: PropertyKind::accessor(
++                crate::value::accessor_fn(&get),
++                set.as_ref().and_then(crate::value::accessor_fn),
++            ),
++            writable: false,
+             enumerable: false,
+             configurable: true,
+         },
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 353594b..a734469 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -536,8 +536,8 @@ impl Vm {
+             if let Some(prop) = b.own_get(&key) {
+                 return matches!(
+                     &prop.kind,
+-                    PropertyKind::Accessor { get: Some(g), .. }
+-                        if g.ptr_eq(canon)
++                    PropertyKind::Accessor(acc)
++                        if acc.get.is_some_and(|g| g.ptr_eq(canon))
+                 );
+             }
+             cur = b.proto;
+@@ -902,7 +902,8 @@ impl Vm {
+                         idx,
+                         _,
+                         Property {
+-                            kind: PropertyKind::Data { value, writable },
++                            kind: PropertyKind::Data { value },
++                            writable,
+                             ..
+                         },
+                     )) = b.own_get_full(&PropertyKey::str(&p.key))
+@@ -3380,10 +3381,8 @@ impl Vm {
+                 b.own_insert(
+                     PropertyKey::from_index(i as u32),
+                     Property {
+-                        kind: PropertyKind::Data {
+-                            value: v.clone(),
+-                            writable: true,
+-                        },
++                        kind: PropertyKind::Data { value: v.clone() },
++                        writable: true,
+                         enumerable: true,
+                         configurable: true,
+                     },
+@@ -3394,8 +3393,8 @@ impl Vm {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(frame.args.len() as f64),
+-                        writable: true,
+                     },
++                    writable: true,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -3413,10 +3412,8 @@ impl Vm {
+         o.borrow_mut().own_insert(
+             iter_key,
+             Property {
+-                kind: PropertyKind::Data {
+-                    value: values,
+-                    writable: true,
+-                },
++                kind: PropertyKind::Data { value: values },
++                writable: true,
+                 enumerable: false,
+                 configurable: true,
+             },
+@@ -3435,18 +3432,19 @@ impl Vm {
+                         .as_ref()
+                         .map(|f| Value::Object(*f))
+                         .unwrap_or(Value::Undefined),
+-                    writable: true,
+                 },
++                writable: true,
+                 enumerable: false,
+                 configurable: true,
+             }
+         } else {
+             let tte = Value::Object(self.realm.throw_type_error);
+             Property {
+-                kind: PropertyKind::Accessor {
+-                    get: crate::value::accessor_fn(&tte),
+-                    set: crate::value::accessor_fn(&tte),
+-                },
++                kind: PropertyKind::accessor(
++                    crate::value::accessor_fn(&tte),
++                    crate::value::accessor_fn(&tte),
++                ),
++                writable: false,
+                 enumerable: false,
+                 configurable: false,
+             }
+@@ -4764,10 +4762,8 @@ impl Vm {
+                     let shape_ok = b.own_shape().is_some_and(|s| ic.own_is(s));
+                     if shape_ok {
+                         if let Some(prop) = b.own_prop_at_mut(ic.own_slot.get() as usize) {
+-                            if let PropertyKind::Data {
+-                                value: slot,
+-                                writable: true,
+-                            } = &mut prop.kind
++                            if let (true, PropertyKind::Data { value: slot }) =
++                                (prop.writable, &mut prop.kind)
+                             {
+                                 Value::put(slot, value.clone());
+                                 return Ok(value);
+@@ -4778,10 +4774,8 @@ impl Vm {
+                             b.own_get_index_mut(ic.own_slot.get() as usize)
+                         {
+                             if k == name {
+-                                if let PropertyKind::Data {
+-                                    value: slot,
+-                                    writable: true,
+-                                } = &mut prop.kind
++                                if let (true, PropertyKind::Data { value: slot }) =
++                                    (prop.writable, &mut prop.kind)
+                                 {
+                                     Value::put(slot, value.clone());
+                                     return Ok(value);
+@@ -4803,10 +4797,8 @@ impl Vm {
+                     let mut absent = true;
+                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
+                         absent = false;
+-                        if let PropertyKind::Data {
+-                            value: slot,
+-                            writable: true,
+-                        } = &mut prop.kind
++                        if let (true, PropertyKind::Data { value: slot }) =
++                            (prop.writable, &mut prop.kind)
+                         {
+                             Value::put(slot, value.clone());
+                             match new_shape {
+@@ -5001,10 +4993,8 @@ impl Vm {
+             let mut b = o.borrow_mut();
+             if matches!(b.internal, Internal::Ordinary) {
+                 if let Some((_, _, prop)) = b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
+-                    if let PropertyKind::Data {
+-                        value: slot,
+-                        writable: true,
+-                    } = &mut prop.kind
++                    if let (true, PropertyKind::Data { value: slot }) =
++                        (prop.writable, &mut prop.kind)
+                     {
+                         *slot = value.clone();
+                         return Ok(value);
+@@ -5285,8 +5275,8 @@ impl Vm {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Undefined,
+-                        writable: true,
+                     },
++                    writable: true,
+                     enumerable: true,
+                     configurable: deletable,
+                 },
+@@ -5311,8 +5301,8 @@ impl Vm {
+                     p.configurable
+                         || matches!(
+                             &p.kind,
+-                            PropertyKind::Data { writable, .. }
+-                                if *writable && p.enumerable
++                            PropertyKind::Data { .. }
++                                if p.writable && p.enumerable
+                         )
+                 }
+             }
+@@ -5346,10 +5336,8 @@ impl Vm {
+             b.own_insert(
+                 key,
+                 Property {
+-                    kind: PropertyKind::Data {
+-                        value,
+-                        writable: true,
+-                    },
++                    kind: PropertyKind::Data { value },
++                    writable: true,
+                     enumerable: true,
+                     configurable: deletable,
+                 },
+@@ -5395,8 +5383,8 @@ impl Vm {
+             Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Object(raw_arr),
+-                    writable: false,
+                 },
++                writable: false,
+                 enumerable: false,
+                 configurable: false,
+             },
+@@ -5560,8 +5548,8 @@ impl Vm {
+                     Property {
+                         kind: PropertyKind::Data {
+                             value: Value::str(name),
+-                            writable: false,
+                         },
++                        writable: false,
+                         enumerable: false,
+                         configurable: true,
+                     },
+@@ -9406,21 +9394,22 @@ impl Vm {
+             let mut b = o.borrow_mut();
+             match b.own_get_mut(&key) {
+                 Some(Property {
+-                    kind: PropertyKind::Accessor { get: g, set: s },
++                    kind: PropertyKind::Accessor(acc),
+                     ..
+                 }) => {
+                     if get.is_some() {
+-                        *g = get;
++                        acc.get = get;
+                     }
+                     if set.is_some() {
+-                        *s = set;
++                        acc.set = set;
+                     }
+                 }
+                 _ => {
+                     b.own_insert(
+                         key,
+                         Property {
+-                            kind: PropertyKind::Accessor { get, set },
++                            kind: PropertyKind::accessor(get, set),
++                            writable: false,
+                             enumerable,
+                             configurable: true,
+                         },
+@@ -9472,7 +9461,8 @@ impl Vm {
+             .fn_shapes
+             .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
+         let hidden = |value: Value, writable: bool, configurable: bool| Property {
+-            kind: PropertyKind::Data { value, writable },
++            kind: PropertyKind::Data { value },
++            writable,
+             enumerable: false,
+             configurable,
+         };
+@@ -11066,11 +11056,8 @@ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bo
+     }
+     match b.own_prop_at_mut(ic.own_slot.get() as usize) {
+         Some(Property {
+-            kind:
+-                PropertyKind::Data {
+-                    value: slot,
+-                    writable: true,
+-                },
++            kind: PropertyKind::Data { value: slot },
++            writable: true,
+             ..
+         }) => {
+             Value::put(slot, value.clone());
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 0655e3b..f17bb8f 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1093,9 +1093,9 @@ impl Trace for Property {
+     fn trace(&self, t: &mut Tracer) {
+         match &self.kind {
+             PropertyKind::Data { value, .. } => t.value(value),
+-            PropertyKind::Accessor { get, set } => {
+-                get.trace(t);
+-                set.trace(t);
++            PropertyKind::Accessor(acc) => {
++                acc.get.trace(t);
++                acc.set.trace(t);
+             }
+         }
+     }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 41577f0..edfa671 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -112,8 +112,10 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+     }
+     match b.own_prop_at(slot as usize).map(|p| &p.kind) {
+         Some(PropertyKind::Data { value, .. }) => ChainHit::Value(value.clone()),
+-        Some(PropertyKind::Accessor { get: Some(g), .. }) => ChainHit::Getter(Value::Object(*g)),
+-        Some(PropertyKind::Accessor { get: None, .. }) => ChainHit::Value(Value::Undefined),
++        Some(PropertyKind::Accessor(acc)) => match acc.get {
++            Some(g) => ChainHit::Getter(Value::Object(g)),
++            None => ChainHit::Value(Value::Undefined),
++        },
+         None => ChainHit::Miss,
+     }
+ }
+@@ -227,10 +229,7 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
+     match &e.kind {
+         SetIcKind::Own(slot) => {
+             if let Some(prop) = b.own_prop_at_mut(*slot as usize) {
+-                if let PropertyKind::Data {
+-                    value: cell,
+-                    writable: true,
+-                } = &mut prop.kind
++                if let (true, PropertyKind::Data { value: cell }) = (prop.writable, &mut prop.kind)
+                 {
+                     *cell = value.clone();
+                     return true;
+@@ -386,12 +385,10 @@ impl Vm {
+                 if let Some((idx, _, prop)) = b.own_get_full(&key) {
+                     let hit = match &prop.kind {
+                         PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
+-                        PropertyKind::Accessor { get: Some(g), .. } => {
+-                            ChainHit::Getter(Value::Object(*g))
+-                        }
+-                        PropertyKind::Accessor { get: None, .. } => {
+-                            ChainHit::Value(Value::Undefined)
+-                        }
++                        PropertyKind::Accessor(acc) => match acc.get {
++                            Some(g) => ChainHit::Getter(Value::Object(g)),
++                            None => ChainHit::Value(Value::Undefined),
++                        },
+                     };
+                     break (idx as u32, hit);
+                 }
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index d7be79f..077a278 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -429,12 +429,12 @@ fn intern_symbol(b: &mut Baseline, s: &JsSymbol) -> bool {
+ fn for_each_prop_value(p: &Property, mut f: impl FnMut(&Value)) {
+     match &p.kind {
+         PropertyKind::Data { value, .. } => f(value),
+-        PropertyKind::Accessor { get, set } => {
+-            if let Some(g) = get {
+-                f(&Value::Object(*g));
++        PropertyKind::Accessor(acc) => {
++            if let Some(g) = acc.get {
++                f(&Value::Object(g));
+             }
+-            if let Some(s) = set {
+-                f(&Value::Object(*s));
++            if let Some(s) = acc.set {
++                f(&Value::Object(s));
+             }
+         }
+     }
+@@ -691,18 +691,18 @@ fn fingerprint(b: &Baseline, o: &JsObject) -> u64 {
+         h.u8(prop.enumerable as u8);
+         h.u8(prop.configurable as u8);
+         match &prop.kind {
+-            PropertyKind::Data { value, writable } => {
++            PropertyKind::Data { value } => {
+                 h.u8(0);
+-                h.u8(*writable as u8);
++                h.u8(prop.writable as u8);
+                 hash_value(b, value, &mut h);
+             }
+-            PropertyKind::Accessor { get, set } => {
++            PropertyKind::Accessor(acc) => {
+                 h.u8(1);
+-                for v in [get, set] {
++                for v in [acc.get, acc.set] {
+                     match v {
+                         Some(v) => {
+                             h.u8(1);
+-                            hash_value(b, &Value::Object(*v), &mut h);
++                            hash_value(b, &Value::Object(v), &mut h);
+                         }
+                         None => h.u8(0),
+                     }
+@@ -1282,19 +1282,19 @@ impl<'a> Encoder<'a> {
+ 
+     fn prop(&mut self, p: &Property) -> R<PropImg> {
+         Ok(match &p.kind {
+-            PropertyKind::Data { value, writable } => PropImg::Data {
++            PropertyKind::Data { value } => PropImg::Data {
+                 value: self.value(value)?,
+-                writable: *writable,
++                writable: p.writable,
+                 enumerable: p.enumerable,
+                 configurable: p.configurable,
+             },
+-            PropertyKind::Accessor { get, set } => PropImg::Accessor {
+-                get: match get {
+-                    Some(g) => Some(self.value(&Value::Object(*g))?),
++            PropertyKind::Accessor(acc) => PropImg::Accessor {
++                get: match acc.get {
++                    Some(g) => Some(self.value(&Value::Object(g))?),
+                     None => None,
+                 },
+-                set: match set {
+-                    Some(s) => Some(self.value(&Value::Object(*s))?),
++                set: match acc.set {
++                    Some(s) => Some(self.value(&Value::Object(s))?),
+                     None => None,
+                 },
+                 enumerable: p.enumerable,
+@@ -2095,8 +2095,8 @@ impl<'a> Decoder<'a> {
+             } => Property {
+                 kind: PropertyKind::Data {
+                     value: self.value(value)?,
+-                    writable: *writable,
+                 },
++                writable: *writable,
+                 enumerable: *enumerable,
+                 configurable: *configurable,
+             },
+@@ -2106,16 +2106,17 @@ impl<'a> Decoder<'a> {
+                 enumerable,
+                 configurable,
+             } => Property {
+-                kind: PropertyKind::Accessor {
+-                    get: match get {
++                kind: PropertyKind::accessor(
++                    match get {
+                         Some(g) => crate::value::accessor_fn(&self.value(g)?),
+                         None => None,
+                     },
+-                    set: match set {
++                    match set {
+                         Some(s) => crate::value::accessor_fn(&self.value(s)?),
+                         None => None,
+                     },
+-                },
++                ),
++                writable: false,
+                 enumerable: *enumerable,
+                 configurable: *configurable,
+             },
+diff --git a/crates/chidori-js/src/iter.rs b/crates/chidori-js/src/iter.rs
+index 761c81f..01d9842 100644
+--- a/crates/chidori-js/src/iter.rs
++++ b/crates/chidori-js/src/iter.rs
+@@ -369,7 +369,7 @@ impl Vm {
+                                             && matches!(
+                                                 &shadow_prop,
+                                                 Some(Property {
+-                                                    kind: PropertyKind::Accessor { .. },
++                                                    kind: PropertyKind::Accessor(_),
+                                                     ..
+                                                 })
+                                             )
+diff --git a/crates/chidori-js/src/module.rs b/crates/chidori-js/src/module.rs
+index b877d3d..40d1983 100644
+--- a/crates/chidori-js/src/module.rs
++++ b/crates/chidori-js/src/module.rs
+@@ -1091,8 +1091,8 @@ impl Vm {
+                 Property {
+                     kind: crate::value::PropertyKind::Data {
+                         value: Value::str("Module"),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: false,
+                 },
+diff --git a/crates/chidori-js/src/promise.rs b/crates/chidori-js/src/promise.rs
+index 665f756..82f5b09 100644
+--- a/crates/chidori-js/src/promise.rs
++++ b/crates/chidori-js/src/promise.rs
+@@ -92,7 +92,7 @@ impl Vm {
+         let key = PropertyKey::Sym(self.realm.symbol_species.clone());
+         matches!(
+             ctor.borrow().own_get(&key),
+-            Some(p) if matches!(&p.kind, PropertyKind::Accessor { get: Some(g), .. } if g.same(getter))
++            Some(p) if matches!(&p.kind, PropertyKind::Accessor(acc) if acc.get.is_some_and(|g| g.same(getter)))
+         )
+     }
+ 
+diff --git a/crates/chidori-js/src/proxy.rs b/crates/chidori-js/src/proxy.rs
+index b3d115c..5d51b0f 100644
+--- a/crates/chidori-js/src/proxy.rs
++++ b/crates/chidori-js/src/proxy.rs
+@@ -122,15 +122,15 @@ impl Vm {
+                 if let Some(p) = own_property_descriptor(&target, key) {
+                     if !p.configurable {
+                         match &p.kind {
+-                            PropertyKind::Data { value, writable } if !writable => {
++                            PropertyKind::Data { value } if !p.writable => {
+                                 if !same_value(&result, value) {
+                                     return Err(self.throw_type(
+                                         "proxy get trap violated invariant for a non-configurable, non-writable data property",
+                                     ));
+                                 }
+                             }
+-                            PropertyKind::Accessor { get, .. }
+-                                if get.is_none() && !result.is_undefined() =>
++                            PropertyKind::Accessor(acc)
++                                if acc.get.is_none() && !result.is_undefined() =>
+                             {
+                                 return Err(self.throw_type(
+                                         "proxy get trap must report undefined for a non-configurable accessor with no getter",
+@@ -178,17 +178,14 @@ impl Vm {
+                 if let Some(p) = own_property_descriptor(&target, key) {
+                     if !p.configurable {
+                         match &p.kind {
+-                            PropertyKind::Data {
+-                                value: tv,
+-                                writable,
+-                            } if !writable => {
++                            PropertyKind::Data { value: tv } if !p.writable => {
+                                 if !same_value(&value, tv) {
+                                     return Err(self.throw_type(
+                                         "proxy set: cannot change a non-configurable, non-writable property to a different value",
+                                     ));
+                                 }
+                             }
+-                            PropertyKind::Accessor { set, .. } if set.is_none() => {
++                            PropertyKind::Accessor(acc) if acc.set.is_none() => {
+                                 return Err(self.throw_type(
+                                     "proxy set: cannot set a non-configurable accessor property that has no setter",
+                                 ));
+@@ -615,7 +612,7 @@ impl Vm {
+                         // A non-configurable, non-writable result cannot be reported
+                         // for a non-configurable, writable target data property.
+                         Some(p) => {
+-                            if let PropertyKind::Data { writable: true, .. } = &p.kind {
++                            if let (true, PropertyKind::Data { .. }) = (p.writable, &p.kind) {
+                                 let rw = self.get_prop(&r, &PropertyKey::str("writable"))?;
+                                 if !self.to_boolean(&rw) {
+                                     return Err(self.throw_type(
+@@ -669,10 +666,8 @@ impl Vm {
+             return Ok(true);
+         }
+         match &current.kind {
+-            PropertyKind::Data {
+-                value: cur_val,
+-                writable: cur_writable,
+-            } => {
++            PropertyKind::Data { value: cur_val } => {
++                let cur_writable = &current.writable;
+                 // Cannot change a data property into an accessor.
+                 if desc_is_accessor {
+                     return Ok(false);
+@@ -694,10 +689,8 @@ impl Vm {
+                 }
+                 Ok(true)
+             }
+-            PropertyKind::Accessor {
+-                get: cur_get,
+-                set: cur_set,
+-            } => {
++            PropertyKind::Accessor(acc) => {
++                let (cur_get, cur_set) = (acc.get, acc.set);
+                 // Cannot change an accessor into a data property.
+                 if desc_is_data {
+                     return Ok(false);
+@@ -769,8 +762,8 @@ impl Vm {
+             let own = own_property_descriptor(&cur, key);
+             match own {
+                 Some(p) => match p.kind {
+-                    PropertyKind::Accessor { set, .. } => {
+-                        return match set {
++                    PropertyKind::Accessor(acc) => {
++                        return match acc.set {
+                             Some(setter) => {
+                                 self.call(Value::Object(setter), receiver, &[value])?;
+                                 Ok(true)
+@@ -778,8 +771,8 @@ impl Vm {
+                             None => Ok(false),
+                         };
+                     }
+-                    PropertyKind::Data { writable, .. } => {
+-                        if !writable {
++                    PropertyKind::Data { .. } => {
++                        if !p.writable {
+                             return Ok(false);
+                         }
+                         // A writable data property exists on the chain: the write
+@@ -903,9 +896,9 @@ impl Vm {
+                         }
+                         // Step 16.c: a non-configurable, writable target data
+                         // property cannot be redefined as non-writable.
+-                        if let PropertyKind::Data { writable, .. } = &p.kind {
++                        if let PropertyKind::Data { .. } = &p.kind {
+                             if !p.configurable
+-                                && *writable
++                                && p.writable
+                                 && self.has_prop(&desc, &PropertyKey::str("writable"))?
+                             {
+                                 let w = self.get_prop(&desc, &PropertyKey::str("writable"))?;
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index eeaf0da..a1cd6be 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -2534,7 +2534,8 @@ impl Vm {
+             }
+         };
+         let hidden = |value: Value, writable: bool| Property {
+-            kind: PropertyKind::Data { value, writable },
++            kind: PropertyKind::Data { value },
++            writable,
+             enumerable: false,
+             configurable: false,
+         };
+diff --git a/crates/chidori-js/src/typed_array.rs b/crates/chidori-js/src/typed_array.rs
+index 7b16caa..f6f04ba 100644
+--- a/crates/chidori-js/src/typed_array.rs
++++ b/crates/chidori-js/src/typed_array.rs
+@@ -218,10 +218,8 @@ impl Vm {
+         {
+             let mut b = o.borrow_mut();
+             let slot = |value: Value| Property {
+-                kind: PropertyKind::Data {
+-                    value,
+-                    writable: false,
+-                },
++                kind: PropertyKind::Data { value },
++                writable: false,
+                 enumerable: false,
+                 configurable: false,
+             };
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index cc68c46..01662b5 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1318,6 +1318,8 @@ pub fn protos_allow_any_index_create(start: &JsObject) -> bool {
+ #[derive(Clone)]
+ pub struct Property {
+     pub kind: PropertyKind,
++    /// Meaningful for data properties only; `false` on accessors.
++    pub writable: bool,
+     pub enumerable: bool,
+     pub configurable: bool,
+ }
+@@ -1326,15 +1328,25 @@ pub struct Property {
+ pub enum PropertyKind {
+     Data {
+         value: Value,
+-        writable: bool,
+-    },
+-    /// Getter and setter are callable objects or absent, so each is held
+-    /// as an object reference (8 bytes) and not as a general value (16):
+-    /// that keeps a property record at 32 bytes.
+-    Accessor {
+-        get: Option<JsObject>,
+-        set: Option<JsObject>,
+     },
++    /// Boxed so a property record stays small: accessors are rare next to
++    /// data properties, and every record pays for the larger variant.
++    Accessor(Box<AccessorPair>),
++}
++
++/// An accessor property's functions. Each is a callable object or absent,
++/// so it is held as an object reference and not as a general value.
++#[derive(Clone, Copy, Default)]
++pub struct AccessorPair {
++    pub get: Option<JsObject>,
++    pub set: Option<JsObject>,
++}
++
++impl PropertyKind {
++    #[inline]
++    pub fn accessor(get: Option<JsObject>, set: Option<JsObject>) -> PropertyKind {
++        PropertyKind::Accessor(Box::new(AccessorPair { get, set }))
++    }
+ }
+ 
+ /// The function object in an accessor position: `None` for `undefined` (or
+@@ -1352,10 +1364,8 @@ impl Property {
+     /// ordinary assignment.
+     pub fn data(value: Value) -> Property {
+         Property {
+-            kind: PropertyKind::Data {
+-                value,
+-                writable: true,
+-            },
++            kind: PropertyKind::Data { value },
++            writable: true,
+             enumerable: true,
+             configurable: true,
+         }
+@@ -1363,10 +1373,8 @@ impl Property {
+     /// Non-enumerable method/builtin property (writable, configurable).
+     pub fn builtin(value: Value) -> Property {
+         Property {
+-            kind: PropertyKind::Data {
+-                value,
+-                writable: true,
+-            },
++            kind: PropertyKind::Data { value },
++            writable: true,
+             enumerable: false,
+             configurable: true,
+         }
+@@ -1375,10 +1383,8 @@ impl Property {
+     /// (e.g. `Math.PI`, `Number.MAX_VALUE`).
+     pub fn frozen(value: Value) -> Property {
+         Property {
+-            kind: PropertyKind::Data {
+-                value,
+-                writable: false,
+-            },
++            kind: PropertyKind::Data { value },
++            writable: false,
+             enumerable: false,
+             configurable: false,
+         }
+@@ -1386,7 +1392,7 @@ impl Property {
+     pub fn value(&self) -> Option<&Value> {
+         match &self.kind {
+             PropertyKind::Data { value, .. } => Some(value),
+-            PropertyKind::Accessor { .. } => None,
++            PropertyKind::Accessor(_) => None,
+         }
+     }
+ }
+@@ -2206,8 +2212,8 @@ impl ObjectData {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(len as f64),
+-                        writable,
+                     },
++                    writable,
+                     enumerable: false,
+                     configurable: false,
+                 },
+@@ -2253,7 +2259,7 @@ impl ObjectData {
+         }
+         let writable = self
+             .own_get(&PropertyKey::str("length"))
+-            .map(|p| matches!(&p.kind, PropertyKind::Data { writable, .. } if *writable))
++            .map(|p| p.writable)
+             .unwrap_or(true);
+         self.array_reify_length(needed, writable);
+     }
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 1414363..27a0871 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -880,8 +880,8 @@ impl Vm {
+             Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Number(len as f64),
+-                    writable: false,
+                 },
++                writable: false,
+                 enumerable: false,
+                 configurable: false,
+             },
+@@ -915,8 +915,8 @@ impl Vm {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(length as f64),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -926,8 +926,8 @@ impl Vm {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::str(name),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -965,8 +965,8 @@ impl Vm {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(length as f64),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -976,8 +976,8 @@ impl Vm {
+                 Property {
+                     kind: PropertyKind::Data {
+                         value: Value::str(name),
+-                        writable: false,
+                     },
++                    writable: false,
+                     enumerable: false,
+                     configurable: true,
+                 },
+@@ -994,8 +994,8 @@ impl Vm {
+             Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Object(*proto),
+-                    writable: false,
+                 },
++                writable: false,
+                 enumerable: false,
+                 configurable: false,
+             },
+@@ -1549,8 +1549,8 @@ impl Vm {
+             match b.own_get(key) {
+                 Some(prop) => match &prop.kind {
+                     PropertyKind::Data { value, .. } => Step::Value(value.clone()),
+-                    PropertyKind::Accessor { get, .. } => match get {
+-                        Some(g) => Step::Getter(Value::Object(*g)),
++                    PropertyKind::Accessor(acc) => match acc.get {
++                        Some(g) => Step::Getter(Value::Object(g)),
+                         None => Step::Value(Value::Undefined),
+                     },
+                 },
+@@ -1797,11 +1797,12 @@ impl Vm {
+                 let b = cur.borrow();
+                 match b.own_get(key) {
+                     Some(Property {
+-                        kind: PropertyKind::Accessor { set, .. },
++                        kind: PropertyKind::Accessor(acc),
+                         ..
+-                    }) => Some(set.map(Value::Object)),
++                    }) => Some(acc.set.map(Value::Object)),
+                     Some(Property {
+-                        kind: PropertyKind::Data { writable, .. },
++                        kind: PropertyKind::Data { .. },
++                        writable,
+                         ..
+                     }) => {
+                         if cur.same(&obj) {
+@@ -1962,10 +1963,8 @@ impl Vm {
+         let len_not_writable = matches!(
+             b.own_get(&PropertyKey::str("length")),
+             Some(Property {
+-                kind: PropertyKind::Data {
+-                    writable: false,
+-                    ..
+-                },
++                kind: PropertyKind::Data { .. },
++                writable: false,
+                 ..
+             })
+         );
+@@ -2030,17 +2029,14 @@ impl Vm {
+         let mut ok = true;
+         match b.own_get_mut(key) {
+             Some(p) => match &mut p.kind {
+-                PropertyKind::Data {
+-                    value: slot,
+-                    writable,
+-                } => {
+-                    if *writable {
++                PropertyKind::Data { value: slot } => {
++                    if p.writable {
+                         *slot = value;
+                     } else {
+                         ok = false;
+                     }
+                 }
+-                PropertyKind::Accessor { .. } => {
++                PropertyKind::Accessor(_) => {
+                     // shouldn't get here (handled above), ignore
+                     ok = false;
+                 }
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index 68c6565..c59255d 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -524,9 +524,9 @@ fn for_in_plan_cache_respects_per_object_attributes() {
+     );
+ }
+ 
+-/// A property record is 32 bytes: growing it costs cache misses on every
++/// A property record is 24 bytes: growing it costs cache misses on every
+ /// object (8 bytes more measured about 9% more second-level misses).
+ #[test]
+-fn property_record_is_32_bytes() {
+-    assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 32);
++fn property_record_is_24_bytes() {
++    assert_eq!(std::mem::size_of::<chidori_js::value::Property>(), 24);
+ }
+-- 
+2.43.0
+
