@@ -35,11 +35,12 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0026 | Design phase 2: values are 24 bytes instead of 32 in default builds (the fixed tag layout is kept only for the jit feature) | About 5% faster wall time (best of four 5156 → 4911 ms); instruction count rises 6% (5.736 → 6.104 G) |
 | 0027 | Design phase 2: values are 16 bytes; a heap string's bytes and cached length sit behind one thin pointer, inline strings hold 14 bytes | About 5–8% faster wall time (best of five 4717 → 4346 ms, median 4917 → 4667 ms) |
 | 0028 | Design phase 2: register ops are 16 bytes instead of 24 (the typeof test holds a one-byte code, not a string reference) | About 2% faster wall time, within run-to-run noise (median of six 4675 → 4595 ms) |
-| 0029 | Design phase 2: object records are 96 bytes instead of 144 (rarely used wide variants are boxed) | Memory only: a third less per object; run time unchanged within noise |
+| 0029 | Design phase 2: rarely used wide variants of the object record are boxed (96 bytes; 120 after 0034 undid one of them) | Memory only; run time unchanged within noise |
 | 0030 | Design phase 2, specialised ops: compares against a constant, null or undefined read the operand in place; a bare return is one op | About 4% faster wall time (median of six 4550 → 4357 ms) |
 | 0031 | Design phase 2, specialised ops: a method call's receiver is produced directly in its slot, removing one move per method call | About 1.5% faster wall time, within noise (median of six 4207 → 4145 ms) |
 | 0032 | Design phase 2, specialised ops: compares written constant-first (`null === x`, as minifiers emit) fuse too, by comparing the other way round | About 5.6% faster wall time (median of six 4330 → 4088 ms) |
 | 0033 | Design phase 2, specialised ops: an assignment statement to an initialized local is written by the op that computes the value (no checked-store op, no move) | About 1.7% faster wall time, within noise (median of six 4035 → 3968 ms) |
+| 0034 | Fix to 0029: the dictionary property map is inline again (boxing it made every dead-slot placeholder allocate); object records are 120 bytes | 2.5% fewer instructions (5.939 → 5.789 G); median of six 3998 → 3944 ms |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

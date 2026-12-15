@@ -1,0 +1,57 @@
+From 99926bb3e519e41f1442ae41405ef18fe701d938 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 03:11:53 +0000
+Subject: [PATCH] engine: keep the dictionary property map inline in the object
+ record
+
+The previous change boxed the dictionary-mode property map along with
+the other wide variants. An empty map allocates nothing, but an empty
+box of one does, and the collector's placeholder for a dead slot is an
+empty dictionary object: every freed and every freshly reserved slot
+cost an allocation, about half a million per run of the console bundle.
+The map is inline again. An object record is 120 bytes (144 before the
+boxing, 96 with it); the other boxed variants stay.
+
+Console bundle: 5.939 G -> 5.789 G instructions; one core, back to
+back, median of six 3998 ms -> 3944 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/value.rs | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index cc9ec59..1fab1e0 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1396,7 +1396,7 @@ pub(crate) enum PropStorage {
+         shape: Rc<crate::shape::Shape>,
+         slots: Vec<Property>,
+     },
+-    Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
++    Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
+ }
+ 
+ thread_local! {
+@@ -1670,7 +1670,7 @@ impl ObjectData {
+                 for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
+                     map.insert(k.clone(), p);
+                 }
+-                self.props = PropStorage::Dict(Box::new(map));
++                self.props = PropStorage::Dict(map);
+             }
+         }
+         match &mut self.props {
+@@ -2063,7 +2063,7 @@ impl ObjectData {
+         if self.ic_watched {
+             bump_dict_epoch();
+         }
+-        self.props = PropStorage::Dict(Box::new(map));
++        self.props = PropStorage::Dict(map);
+     }
+ 
+     /// Take every own property VALUE, leaving the storage empty (teardown /
+-- 
+2.43.0
+
