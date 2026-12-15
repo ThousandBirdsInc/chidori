@@ -33,6 +33,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0024 | Design phase 2: direct argument binding also runs under the production op budget, charging the skipped units exactly | Budgeted run 2.1% fewer instructions (7.769 → 7.602 G); a budgeted run was measured 34% slower than an unbudgeted one |
 | 0025 | Design phase 2: a register-tier call to a register-tier function runs inside the same loop, with the caller parked, instead of recursing through Rust | 0.85% fewer instructions (5.784 → 5.735 G); deep recursion no longer uses native stack |
 | 0026 | Design phase 2: values are 24 bytes instead of 32 in default builds (the fixed tag layout is kept only for the jit feature) | About 5% faster wall time (best of four 5156 → 4911 ms); instruction count rises 6% (5.736 → 6.104 G) |
+| 0027 | Design phase 2: values are 16 bytes; a heap string's bytes and cached length sit behind one thin pointer, inline strings hold 14 bytes | About 5–8% faster wall time (best of five 4717 → 4346 ms, median 4917 → 4667 ms) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
