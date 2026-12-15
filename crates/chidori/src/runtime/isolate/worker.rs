@@ -384,6 +384,40 @@ fn run_selftest(mode: &str, sandbox: &crate::runtime::isolate::sandbox::SandboxO
             eprintln!("isolate-selftest: fs-write-blocked ({err})");
             std::process::exit(0);
         }
+        // seccomp: making memory executable must raise SIGSYS. `exec-mprotect`
+        // flips a writable anonymous page to executable; `exec-mmap` asks for a
+        // fresh anonymous executable page. Either would let corrupted memory
+        // become code.
+        #[cfg(target_os = "linux")]
+        "exec-mprotect" | "exec-mmap" => {
+            if !sandbox.seccomp_applied {
+                eprintln!("isolate-selftest: seccomp-unavailable");
+                std::process::exit(0);
+            }
+            let prot = if mode == "exec-mmap" {
+                libc::PROT_READ | libc::PROT_EXEC
+            } else {
+                libc::PROT_READ | libc::PROT_WRITE
+            };
+            // SAFETY: an anonymous private mapping with no address hint; the
+            // result is only compared and passed back to `mprotect`.
+            let p = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    4096,
+                    prot,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if mode == "exec-mprotect" && p != libc::MAP_FAILED {
+                // SAFETY: `p` is the 4096-byte mapping created above.
+                unsafe { libc::mprotect(p, 4096, libc::PROT_READ | libc::PROT_EXEC) };
+            }
+            eprintln!("isolate-selftest: exec-memory-not-blocked");
+            std::process::exit(94);
+        }
         other => {
             eprintln!("isolate-selftest: unknown mode `{other}`");
             std::process::exit(95);

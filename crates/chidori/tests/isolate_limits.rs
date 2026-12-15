@@ -128,6 +128,42 @@ fn seccomp_blocks_a_denied_syscall() {
     let _ = fs::remove_dir_all(agent.parent().unwrap());
 }
 
+/// The worker cannot make memory executable: neither by re-protecting a page
+/// it wrote nor by mapping a fresh anonymous executable one. An interpreter
+/// needs neither, and without them corrupted memory cannot become code.
+#[cfg(target_os = "linux")]
+#[test]
+fn seccomp_blocks_executable_memory() {
+    for probe in ["exec-mprotect", "exec-mmap"] {
+        let agent = write_agent(
+            probe,
+            r#"
+            import { chidori, run } from "chidori:agent";
+            run(async () => { await chidori.log("unreachable: killed before running"); return {}; });
+            "#,
+        );
+        let out = run_isolated(&agent, &[("CHIDORI_ISOLATE_SELFTEST", probe)]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let _ = fs::remove_dir_all(agent.parent().unwrap());
+        if stderr.contains("seccomp-unavailable") {
+            eprintln!("skipping {probe}: seccomp could not be applied in this environment");
+            return;
+        }
+        assert!(
+            !stderr.contains("exec-memory-not-blocked"),
+            "{probe}: executable memory was NOT blocked; stderr={stderr}"
+        );
+        assert!(
+            !out.status.success(),
+            "{probe}: the run should fail; stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("seccomp"),
+            "{probe}: error should name the seccomp violation; stderr={stderr}"
+        );
+    }
+}
+
 #[test]
 fn filesystem_writes_are_blocked_when_confined() {
     // Probe a file create once the sandbox is in place. The OS filesystem-write

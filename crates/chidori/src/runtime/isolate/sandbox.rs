@@ -167,9 +167,7 @@ fn apply_landlock_readonly() -> Result<bool, String> {
 /// and failing closed.
 #[cfg(target_os = "linux")]
 pub fn install_seccomp() -> Result<(), String> {
-    use std::collections::BTreeMap;
-
-    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
+    use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
     let arch = match std::env::consts::ARCH {
         "x86_64" => TargetArch::x86_64,
@@ -178,14 +176,8 @@ pub fn install_seccomp() -> Result<(), String> {
         other => return Err(format!("seccomp: unsupported architecture `{other}`")),
     };
 
-    // An empty rule vec means "match this syscall unconditionally" → `match_action`.
-    let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-    for sysno in denied_syscalls() {
-        rules.insert(sysno, vec![]);
-    }
-
     let filter = SeccompFilter::new(
-        rules,
+        seccomp_rules()?,
         SeccompAction::Allow,       // mismatch (everything not listed): allow
         SeccompAction::KillProcess, // match (a denied syscall): SIGSYS, kill process
         arch,
@@ -198,6 +190,57 @@ pub fn install_seccomp() -> Result<(), String> {
     // `apply_filter` sets `PR_SET_NO_NEW_PRIVS` first, so this works unprivileged.
     seccompiler::apply_filter(&program).map_err(|e| format!("seccomp: applying filter: {e}"))?;
     Ok(())
+}
+
+/// The filter's rule table: every syscall in [`denied_syscalls`]
+/// unconditionally, plus the argument-conditional rules that keep the worker
+/// from making memory executable.
+///
+/// The worker runs an interpreter and never needs to turn data into code, so
+/// a hypothetical memory-corruption bug must not be able to either. Two ways
+/// of getting runnable bytes are closed: changing existing pages to
+/// executable (`mprotect` / `pkey_mprotect` with `PROT_EXEC`), and mapping
+/// fresh anonymous executable pages (`mmap` with `PROT_EXEC` and
+/// `MAP_ANONYMOUS`). A file-backed executable mapping stays allowed, because
+/// that is how the dynamic loader maps a shared library, and the files it can
+/// map are the ones Landlock already makes read-only. This also means a
+/// native code tier cannot run inside the worker: its loader would need
+/// exactly the `mprotect` this denies.
+#[cfg(target_os = "linux")]
+#[allow(clippy::unnecessary_cast)]
+fn seccomp_rules() -> Result<std::collections::BTreeMap<i64, Vec<seccompiler::SeccompRule>>, String>
+{
+    use seccompiler::{SeccompCmpArgLen, SeccompCmpOp, SeccompCondition, SeccompRule};
+
+    let has = |arg: u8, bit: libc::c_int| {
+        SeccompCondition::new(
+            arg,
+            SeccompCmpArgLen::Dword,
+            SeccompCmpOp::MaskedEq(bit as u64),
+            bit as u64,
+        )
+        .map_err(|e| format!("seccomp: building condition: {e}"))
+    };
+    let rule = |conds| SeccompRule::new(conds).map_err(|e| format!("seccomp: building rule: {e}"));
+
+    // An empty rule vec means "match this syscall unconditionally" → `match_action`.
+    let mut rules = std::collections::BTreeMap::new();
+    for sysno in denied_syscalls() {
+        rules.insert(sysno, vec![]);
+    }
+    // `mprotect(addr, len, prot)` and `pkey_mprotect(addr, len, prot, pkey)`.
+    for sysno in [libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
+        rules.insert(sysno as i64, vec![rule(vec![has(2, libc::PROT_EXEC)?])?]);
+    }
+    // `mmap(addr, len, prot, flags, fd, off)`.
+    rules.insert(
+        libc::SYS_mmap as i64,
+        vec![rule(vec![
+            has(2, libc::PROT_EXEC)?,
+            has(3, libc::MAP_ANONYMOUS)?,
+        ])?],
+    );
+    Ok(rules)
 }
 
 /// The denied syscalls. Restricted to numbers that exist on every Linux release
@@ -377,8 +420,7 @@ mod tests {
     fn filter_compiles_for_this_arch() {
         // Building + compiling the filter must succeed on the host arch; we do not
         // *apply* it (that would confine the test process for the rest of its run).
-        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, SeccompRule, TargetArch};
-        use std::collections::BTreeMap;
+        use seccompiler::{BpfProgram, SeccompAction, SeccompFilter, TargetArch};
 
         let arch = match std::env::consts::ARCH {
             "x86_64" => TargetArch::x86_64,
@@ -386,9 +428,11 @@ mod tests {
             "riscv64" => TargetArch::riscv64,
             other => panic!("unexpected test arch {other}"),
         };
-        let mut rules: BTreeMap<i64, Vec<SeccompRule>> = BTreeMap::new();
-        for sysno in denied_syscalls() {
-            rules.insert(sysno, vec![]);
+        let rules = seccomp_rules().expect("rules build");
+        // The executable-memory rules are conditional, never blanket denials:
+        // the worker still needs plain `mmap` and `mprotect`.
+        for sysno in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
+            assert_eq!(rules[&i64::from(sysno)].len(), 1, "syscall {sysno}");
         }
         assert!(!rules.is_empty());
         let filter = SeccompFilter::new(
