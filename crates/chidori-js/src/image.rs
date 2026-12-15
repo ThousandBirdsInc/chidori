@@ -2359,6 +2359,7 @@ impl<'a> Decoder<'a> {
             with_scope,
             trace_token: None,
             skip_delegation_throw: img.skip_delegation_throw,
+            lean: 0,
             eval_vars: match &img.eval_vars {
                 Some(o) => Some(self.obj(o)?),
                 None => None,

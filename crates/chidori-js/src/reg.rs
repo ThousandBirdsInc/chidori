@@ -149,6 +149,22 @@ pub struct RegProto {
     /// their exact total before binding, and takes the ordinary entry when
     /// the budget cannot cover it.
     pub direct_args: Option<Box<[u16]>>,
+    /// The budget units of the argument loads a direct call skips (the sum
+    /// of their `costs`); 0 without `direct_args`.
+    pub direct_units: u32,
+    /// Whether, and how, the register loop may enter a call of this
+    /// function on its lean path, which sets up only what the function can
+    /// use of a frame and scrubs only what it can have touched (a pooled
+    /// frame is blank otherwise):
+    /// * [`LEAN_NONE`]: it may not. The function has cells, an `arguments`
+    ///   object or a function kernel (the compiler clears the class for
+    ///   those), or its code suspends or declares globals.
+    /// * [`LEAN_REGS`]: the code keeps to the registers, the function,
+    ///   `this` and `new.target`.
+    /// * [`LEAN_FRAME`]: it also uses the argument buffer, try-handlers
+    ///   with their parked completions, or for-in enumerators, which are
+    ///   cleared when it leaves.
+    pub lean: u8,
     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
     /// indexed by the op's `ic` payload. Same key-verified discipline as
     /// [`crate::bytecode::FuncProto::ic`].
@@ -1463,7 +1479,15 @@ pub fn regify(
         .map(|&sip| (sip, rpc_at[sip as usize]))
         .collect();
     let direct_args = direct_args(&mut e.code, &kernel_resume);
+    let direct_units = direct_args
+        .as_deref()
+        .map_or(0, |d| e.costs[..d.len()].iter().sum());
+    // The leading argument loads are skipped by a direct call, so they do
+    // not count against the function.
+    let lean = lean_class(&e.code[direct_args.as_deref().map_or(0, <[u16]>::len)..]);
     Some(RegProto {
+        direct_units,
+        lean,
         code: e.code,
         costs: e.costs.into_boxed_slice(),
         num_regs: num_regs as u16,
@@ -1474,7 +1498,57 @@ pub fn regify(
     })
 }
 
-/// Mutable access to an op's branch target for the final remap.
+/// See [`RegProto::lean`].
+pub const LEAN_NONE: u8 = 0;
+/// See [`RegProto::lean`].
+pub const LEAN_REGS: u8 = 1;
+/// See [`RegProto::lean`].
+pub const LEAN_FRAME: u8 = 2;
+
+/// The [`RegProto::lean`] class of `code` (a function's ops after the
+/// argument loads a direct call skips). The function-level conditions are
+/// the compiler's to add.
+fn lean_class(code: &[ROp]) -> u8 {
+    let mut class = LEAN_REGS;
+    for op in code {
+        match op {
+            // Cells need a frame's cell vector; `arguments` needs the
+            // function object; a suspended frame leaves the loop whole;
+            // global declarations belong to scripts.
+            ROp::Arguments { .. }
+            | ROp::LoadCell { .. }
+            | ROp::StoreCell { .. }
+            | ROp::StoreCellChecked { .. }
+            | ROp::InitCell { .. }
+            | ROp::InitCellTdz { .. }
+            | ROp::IncCell { .. }
+            | ROp::LoadCellInit { .. }
+            | ROp::AddCellK { .. }
+            | ROp::ArithCellK { .. }
+            | ROp::CmpBrCellK { .. }
+            | ROp::Await { .. }
+            | ROp::DeclareGlobal { .. }
+            | ROp::CanDeclareGlobalFunc { .. }
+            | ROp::DefineGlobalFunc { .. } => return LEAN_NONE,
+            ROp::Arg { .. }
+            | ROp::RestArgs { .. }
+            | ROp::ArgsLength { .. }
+            | ROp::ArgsGet { .. }
+            | ROp::PushTryHandler { .. }
+            | ROp::PopTryHandler
+            | ROp::CompletionJump { .. }
+            | ROp::EnterFinally
+            | ROp::EndFinally
+            | ROp::IteratorClose { .. }
+            | ROp::ForInEnumerate { .. }
+            | ROp::ForInNext { .. }
+            | ROp::ForInPop => class = LEAN_FRAME,
+            _ => {}
+        }
+    }
+    class
+}
+
 /// See [`RegProto::direct_args`].
 fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u16]>> {
     let mut dsts = Vec::new();

@@ -3546,15 +3546,7 @@ impl Vm {
             .skip(used)
             .all(|v| matches!(v, Value::Undefined)));
         let live = used.min(frame.locals.len());
-        for slot in &mut frame.locals[..live] {
-            // `put` releases a string/symbol/bigint and merely overwrites
-            // anything else (objects are traced, not counted), so the common
-            // leftovers — numbers, booleans, object handles — cost a tag
-            // test and a store instead of a drop-glue call.
-            if !matches!(slot, Value::Undefined) {
-                Value::put(slot, Value::Undefined);
-            }
-        }
+        scrub_registers(&mut frame.locals[..live]);
         if !frame.cells.is_empty() {
             for cell in frame.cells.drain(..) {
                 // A localized binding's slot is the shared placeholder (see
@@ -3606,6 +3598,56 @@ impl Vm {
         } else {
             self.stack_frame_pool.push(frame);
         }
+    }
+
+    /// [`Vm::recycle_frame`] for a frame the register loop entered on its
+    /// lean path (`Frame::lean`): only the registers, the function, `this`
+    /// and the trace token were set, and the code could reach nothing else
+    /// but what its class names.
+    #[inline]
+    fn recycle_lean_frame(&mut self, mut frame: Box<Frame>, used: usize) {
+        if frame.lean == crate::reg::LEAN_FRAME {
+            if !frame.args.is_empty() {
+                frame.args.clear();
+            }
+            if !frame.handlers.is_empty() {
+                frame.handlers.clear();
+            }
+            if frame.pending_completion.is_some() {
+                frame.pending_completion = None;
+            }
+            if !frame.finally_parks.is_empty() {
+                frame.finally_parks.clear();
+            }
+            if !frame.enumerators.is_empty() {
+                frame.enumerators.clear();
+            }
+        }
+        debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
+        debug_assert!(matches!(frame.new_target, Value::Undefined));
+        debug_assert!(frame.handlers.is_empty() && frame.pending_completion.is_none());
+        debug_assert!(frame.finally_parks.is_empty() && frame.pending_throw.is_none());
+        debug_assert!(frame.pending_return.is_none() && frame.args.is_empty());
+        debug_assert!(frame.func_obj.is_none() && frame.dispose_scopes.is_empty());
+        debug_assert!(matches!(frame.completion, Value::Undefined));
+        debug_assert!(frame.enumerators.is_empty() && frame.with_scope.is_empty());
+        debug_assert!(!frame.skip_delegation_throw && frame.eval_vars.is_none());
+        debug_assert!(frame.priv_env.is_none());
+        debug_assert!(frame
+            .locals
+            .iter()
+            .skip(used)
+            .all(|v| matches!(v, Value::Undefined)));
+        let live = used.min(frame.locals.len());
+        scrub_registers(&mut frame.locals[..live]);
+        frame.func = self.dummy_bf.clone();
+        clear_value_slot(&mut frame.this);
+        frame.unwind_pos = None;
+        frame.trace_token = None;
+        frame.lean = 0;
+        // A lean frame came out of this pool, and the pool's cap exceeds
+        // any call depth, so there is room.
+        self.frame_pool.push(frame);
     }
 
     /// Pull a binding cell holding `v` from the pool, or allocate a fresh one.
@@ -3697,6 +3739,7 @@ impl Vm {
                 with_scope: Vec::new(),
                 trace_token: None,
                 skip_delegation_throw: false,
+                lean: 0,
                 eval_vars: None,
                 priv_env: None,
             }),
@@ -5827,7 +5870,11 @@ impl Vm {
                     let token = frame.trace_token;
                     let caller = self.gc_parked.pop().expect("parked caller frame");
                     let callee = std::mem::replace(&mut frame, caller);
-                    self.recycle_frame(callee);
+                    if callee.lean != 0 {
+                        self.recycle_lean_frame(callee, reg.num_regs as usize);
+                    } else {
+                        self.recycle_frame(callee);
+                    }
                     self.gc_running_frames -= 1;
                     depth -= 1;
                     match outcome {
@@ -6706,6 +6753,84 @@ impl Vm {
                             // fixed for a run, so this is nearly always true).
                             let same_loop =
                                 (self.op_budget.is_some() || self.interrupt.is_some()) == COUNTING;
+                            // The lean entry (`RegProto::lean`): only what
+                            // the callee can use of its frame is set (a pooled
+                            // frame is blank otherwise) and only what it can
+                            // have touched is scrubbed when it leaves. A
+                            // closure that inherits a `with` or private-name
+                            // scope takes the ordinary entry, which seeds them.
+                            'lean: {
+                                let Some(creg) = bf.proto.get().reg.as_ref() else {
+                                    break 'lean;
+                                };
+                                if !(creg.lean != crate::reg::LEAN_NONE
+                                    && same_loop
+                                    && bf.captured_with.is_empty()
+                                    && bf.captured_priv_env.is_none()
+                                    && self.call_depth < self.max_call_depth
+                                    && !self.frame_pool.is_empty())
+                                {
+                                    break 'lean;
+                                }
+                                let direct = creg.direct_args.as_deref();
+                                // The argument loads a direct call skips are
+                                // paid for here (see `call_direct_reg`); a
+                                // budget that cannot cover them takes the
+                                // ordinary entry.
+                                if let (Some(budget), Some(_)) = (self.op_budget.as_mut(), direct) {
+                                    let units = u64::from(creg.direct_units);
+                                    if *budget < units {
+                                        break 'lean;
+                                    }
+                                    *budget -= units;
+                                }
+                                let Some(mut callee) = self.frame_pool.pop() else {
+                                    break 'lean;
+                                };
+                                self.call_depth += 1;
+                                if callee.locals.len() < REG_WINDOW {
+                                    callee.locals.resize(REG_WINDOW, Value::Undefined);
+                                }
+                                let (at, argc) = (*at as usize, *argc as usize);
+                                match direct {
+                                    Some(dsts) => {
+                                        for (i, dst) in dsts.iter().enumerate().take(argc) {
+                                            let v = std::mem::replace(
+                                                &mut regs[(at + i) & RM],
+                                                Value::Undefined,
+                                            );
+                                            Value::put(&mut callee.locals[*dst as usize & RM], v);
+                                        }
+                                        // A surplus argument is released.
+                                        for i in dsts.len()..argc {
+                                            Value::put(&mut regs[(at + i) & RM], Value::Undefined);
+                                        }
+                                        callee.ip = dsts.len();
+                                    }
+                                    None => {
+                                        for i in at..at + argc {
+                                            callee.args.push(std::mem::replace(
+                                                &mut regs[i & RM],
+                                                Value::Undefined,
+                                            ));
+                                        }
+                                        callee.ip = 0;
+                                    }
+                                }
+                                callee.trace_token = self.trace_enter(bf.proto.get());
+                                callee.lean = creg.lean;
+                                set_value_slot(&mut callee.this, this_v);
+                                callee.func = bf;
+                                frame.ip = pc;
+                                let caller = std::mem::replace(&mut frame, callee);
+                                self.gc_parked.push(caller);
+                                self.gc_running_frames += 1;
+                                depth += 1;
+                                if self.gc_due.get() && self.gc_block == 0 {
+                                    self.gc_safepoint(&frame);
+                                }
+                                continue 'frame;
+                            }
                             match self.call_direct_reg(
                                 &mut frame, *at, *argc, bf, func_v, this_v, same_loop,
                             ) {
@@ -10843,6 +10968,21 @@ fn set_value_slot(slot: &mut Value, v: Value) {
         drop(old);
     } else {
         std::mem::forget(old);
+    }
+}
+
+/// Reset every register to `undefined`. A string, symbol or bigint is
+/// released; anything else is merely overwritten (objects are traced, not
+/// counted), so the common leftovers — numbers, booleans, object handles —
+/// cost a tag test and a store instead of a drop-glue call, and a slot that
+/// already holds `undefined` (most of them when a function returns) costs
+/// the tag test alone.
+#[inline(always)]
+fn scrub_registers(regs: &mut [Value]) {
+    for slot in regs {
+        if !matches!(slot, Value::Undefined) {
+            Value::put(slot, Value::Undefined);
+        }
     }
 }
 

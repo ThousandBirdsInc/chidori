@@ -154,6 +154,11 @@ pub struct Frame {
     /// completion propagates out of a `yield*` rather than being delegated to
     /// the inner iterator's `throw`.
     pub skip_delegation_throw: bool,
+    /// Nonzero while the frame runs a call the register loop entered on its
+    /// lean path: the function's `RegProto::lean` class, which says what of
+    /// the frame its code can have touched and so what leaving it scrubs.
+    /// Zero in every pooled, suspended or imaged frame.
+    pub lean: u8,
     /// For functions containing direct `eval`: the object holding sloppy
     /// eval-introduced `var`s (also pushed as the outermost with-scope, so
     /// dynamic name ops and nested closures resolve them). `None` elsewhere.

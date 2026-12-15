@@ -2646,10 +2646,38 @@ impl Compiler {
         // direct-eval machinery, suspension, and super/private class wiring.
         let reg = if self.regify {
             crate::reg::regify(&code, loc.num_locals, &fc.consts, &pos, &kernels)
-                .map(std::rc::Rc::new)
         } else {
             None
         };
+        let cells_live = loc
+            .localized
+            .iter()
+            .rposition(|&l| !l)
+            .map_or(0, |i| i as u32 + 1)
+            .max(if loc.localized.is_empty() {
+                fc.num_cells
+            } else {
+                0
+            });
+        // The function-level half of the lean call path's conditions (see
+        // `RegProto::lean`); the translator judged the code.
+        let reg = reg.map(|mut r| {
+            if cells_live != 0
+                || fc.uses_arguments
+                || fn_kernel.is_some()
+                || !matches!(
+                    fc.kind,
+                    FuncKind::Normal
+                        | FuncKind::Arrow
+                        | FuncKind::Method
+                        | FuncKind::Getter
+                        | FuncKind::Setter
+                )
+            {
+                r.lean = crate::reg::LEAN_NONE;
+            }
+            std::rc::Rc::new(r)
+        });
         // Definition-site position for stack traces (0 = unknown: synthetic
         // contexts, or a Compiler driven without its source text) — the
         // fallback when a frame has no per-op position to resolve.
@@ -2700,16 +2728,7 @@ impl Compiler {
                 flags
             },
             stable_cells: fc.stable_cells.clone(),
-            cells_live: loc
-                .localized
-                .iter()
-                .rposition(|&l| !l)
-                .map_or(0, |i| i as u32 + 1)
-                .max(if loc.localized.is_empty() {
-                    fc.num_cells
-                } else {
-                    0
-                }),
+            cells_live,
             localized: loc.localized,
             this_cell: fc.this_cell,
             inherit_home: fc.inherit_home,

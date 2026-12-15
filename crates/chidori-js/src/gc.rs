@@ -1354,6 +1354,7 @@ impl Trace for Frame {
             with_scope,
             trace_token: _,
             skip_delegation_throw: _,
+            lean: _,
             eval_vars,
             priv_env: _,
         } = self;
