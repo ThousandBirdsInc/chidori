@@ -1455,18 +1455,7 @@ pub fn regify(
     if num_regs >= TAKE as u32 || num_regs as usize > REG_WINDOW {
         return None;
     }
-    let ic = (0..e.ics)
-        .map(|_| IcEntry {
-            own_slot: std::cell::Cell::new(u32::MAX),
-            proto_slot: std::cell::Cell::new(u32::MAX),
-            holder: std::cell::Cell::new(None),
-            own_shape: std::cell::RefCell::new(None),
-            proto_shape: std::cell::RefCell::new(None),
-            own_id: std::cell::Cell::new(0),
-            proto_id: std::cell::Cell::new(0),
-            ext: std::cell::RefCell::new(None),
-        })
-        .collect();
+    let ic = (0..e.ics).map(|_| IcEntry::new()).collect();
     debug_assert_eq!(e.code.len(), e.costs.len());
     debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
     let kernel_resume: Vec<(u32, u32)> = kernel_resume_ips

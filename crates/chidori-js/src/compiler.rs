@@ -2671,16 +2671,7 @@ impl Compiler {
             reg,
             ic: code
                 .iter()
-                .map(|_| crate::bytecode::IcEntry {
-                    own_slot: std::cell::Cell::new(u32::MAX),
-                    proto_slot: std::cell::Cell::new(u32::MAX),
-                    holder: std::cell::Cell::new(None),
-                    own_shape: std::cell::RefCell::new(None),
-                    proto_shape: std::cell::RefCell::new(None),
-                    own_id: std::cell::Cell::new(0),
-                    proto_id: std::cell::Cell::new(0),
-                    ext: std::cell::RefCell::new(None),
-                })
+                .map(|_| crate::bytecode::IcEntry::new())
                 .collect(),
             code,
             pos: pos.into_boxed_slice(),

@@ -4619,7 +4619,7 @@ impl Vm {
                     // own props (nothing can shadow) and its CURRENT
                     // direct proto is the cached holder.
                     if b.own_is_empty() {
-                        let holder = ic.holder.get();
+                        let holder = ic.holder();
                         if let Some(h) = &holder {
                             if b.proto.as_ref().is_some_and(|p| p.ptr_eq(h)) {
                                 let hb = h.borrow();
@@ -4655,8 +4655,8 @@ impl Vm {
                     // shape, a getter) would otherwise pay a full — and
                     // failing — own-property lookup on every visit before
                     // reaching the entry that answers it.
-                    let poly = match ic.ext.borrow().as_deref() {
-                        Some(ext) => crate::ic::chain_lookup(o, ext),
+                    let poly = match ic.ext() {
+                        Some(ext) => crate::ic::chain_lookup(o, &ext),
                         None => crate::ic::ChainHit::Miss,
                     };
                     match poly {
@@ -4700,7 +4700,7 @@ impl Vm {
                                         let holder_obj = *p;
                                         ic.set_proto_shape(pb.own_shape().cloned());
                                         drop(pb);
-                                        ic.holder.set(Some(holder_obj));
+                                        ic.set_holder(Some(holder_obj));
                                         return Ok(v);
                                     }
                                 }
@@ -4717,8 +4717,8 @@ impl Vm {
                 let hit = if poly_missed {
                     crate::ic::ChainHit::Miss
                 } else {
-                    match ic.ext.borrow().as_deref() {
-                        Some(ext) => crate::ic::chain_lookup(&start, ext),
+                    match ic.ext() {
+                        Some(ext) => crate::ic::chain_lookup(&start, &ext),
                         None => crate::ic::ChainHit::Miss,
                     }
                 };
@@ -4785,8 +4785,8 @@ impl Vm {
                     }
                     // Polymorphic entries (src/ic.rs): further shapes, and
                     // cached transitions for writes that add the property.
-                    if let Some(ext) = ic.ext.borrow().as_deref() {
-                        if crate::ic::set_lookup(&mut b, ext, &value) {
+                    if let Some(ext) = ic.ext() {
+                        if crate::ic::set_lookup(&mut b, &ext, &value) {
                             return Ok(value);
                         }
                     }

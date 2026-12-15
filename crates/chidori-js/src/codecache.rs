@@ -297,15 +297,6 @@ fn wire_decode(bytes: &[u8]) -> bincode::Result<FuncProto> {
     wire().deserialize(bytes)
 }
 
-/// A fresh, empty inline-cache entry, as the compiler makes them.
-fn empty_ic() -> IcEntry {
-    IcEntry {
-        own_slot: std::cell::Cell::new(u32::MAX),
-        proto_slot: std::cell::Cell::new(u32::MAX),
-        ..IcEntry::default()
-    }
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 enum StrWire {
     Str(String),
@@ -355,7 +346,7 @@ pub(crate) mod ic_len {
         if n > MAX_LEN {
             return Err(serde::de::Error::custom("inline-cache count out of range"));
         }
-        Ok((0..n).map(|_| empty_ic()).collect())
+        Ok((0..n).map(|_| IcEntry::new()).collect())
     }
 }
 

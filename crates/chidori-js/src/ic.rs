@@ -250,8 +250,7 @@ fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
 
 /// Run `f` on the site's extension if it may still take new entries.
 fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
-    let mut slot = ic.ext.borrow_mut();
-    let ext = slot.get_or_insert_with(Default::default);
+    let mut ext = ic.ext_mut();
     if ext.fills >= IC_MAX_FILLS {
         return;
     }
@@ -262,14 +261,11 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
         ext.sets = Vec::new();
         return;
     }
-    f(ext);
+    f(&mut ext);
 }
 
 fn fillable(ic: &IcEntry) -> bool {
-    ic.ext
-        .borrow()
-        .as_ref()
-        .is_none_or(|e| e.fills < IC_MAX_FILLS)
+    ic.ext().is_none_or(|e| e.fills < IC_MAX_FILLS)
 }
 
 fn push_chain(ic: &IcEntry, entry: ChainIc) {

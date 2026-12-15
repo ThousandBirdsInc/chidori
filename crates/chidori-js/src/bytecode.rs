@@ -325,52 +325,96 @@ impl std::fmt::Debug for ObjTemplate {
 }
 
 /// One inline-cache entry (see [`FuncProto::ic`]). `own_slot` indexes the
-/// RECEIVER's own property map; independently, `proto_slot` indexes `holder`
-/// (the receiver's direct prototype as last seen). Two separate slots keep
-/// the hot own-property hit path from ever touching the holder `RefCell`.
+/// RECEIVER's own property map; independently, `proto_slot` indexes the
+/// cached holder (the receiver's direct prototype as last seen).
 ///
-/// Layout (`repr(C)`): the five fields a hit reads come first and fill 32
-/// contiguous bytes; the strong shape references and the polymorphic table
-/// behind them are only read on a miss. Entries are read on every property
-/// operation, so how many fit in the cache matters (measured: this order,
-/// 88 -> 80 bytes, removed 2.5% of first-level cache misses).
-#[derive(Debug, Default)]
+/// The entry itself is the 24 bytes a cached own-property read or write
+/// needs: the shape address to compare and the slot to use. Everything else
+/// a site may come to need — the strong shape references, the one-level
+/// prototype cache, the polymorphic tables — sits in [`IcCold`], allocated
+/// when the site first caches something. Entries are read on every property
+/// operation and there is one per site, so how many share a cache line
+/// matters (measured on the console benchmark; see the commit that
+/// introduced the split).
+#[derive(Debug)]
 #[repr(C)]
 pub struct IcEntry {
-    /// The address of `own_shape`'s shape (0 when none), so a hit is one
-    /// load and compare. The `Rc` below keeps the address from being
-    /// reused while it is cached; the two are only ever set together
-    /// ([`IcEntry::set_own_shape`]).
+    /// The address of the cached own shape (0 when none), so a hit is one
+    /// load and compare. [`IcCold::own_shape`] holds that shape strongly,
+    /// which keeps the address from being reused while it is cached; the
+    /// two are only ever set together ([`IcEntry::set_own_shape`]).
     pub own_id: std::cell::Cell<usize>,
-    /// As `own_id`, for `proto_shape`.
-    pub proto_id: std::cell::Cell<usize>,
     pub own_slot: std::cell::Cell<u32>,
     pub proto_slot: std::cell::Cell<u32>,
-    pub holder: std::cell::Cell<Option<crate::value::JsObject>>,
+    cold: std::cell::OnceCell<Box<IcCold>>,
+}
+
+/// The part of an inline-cache site that a cached own-property hit does not
+/// read (see [`IcEntry`]).
+#[derive(Default)]
+pub struct IcCold {
+    /// As [`IcEntry::own_id`], for `proto_shape`.
+    proto_id: std::cell::Cell<usize>,
+    holder: std::cell::Cell<Option<crate::value::JsObject>>,
     /// The receiver's shape when `own_slot` was resolved (`None` when it was
-    /// in dictionary mode). A pointer-identical CURRENT shape upgrades the
-    /// hit check to one `Rc::ptr_eq` — no key compare, no probe. Holds the
-    /// shape strongly: an IC pins at most one small key chain per site.
-    pub own_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
+    /// in dictionary mode). Holds the shape strongly: an IC pins at most one
+    /// small key chain per site.
+    own_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
     /// As `own_shape`, for the prototype holder's `proto_slot`.
-    pub proto_shape: std::cell::RefCell<Option<Rc<crate::shape::Shape>>>,
-    /// Polymorphic caches for everything the monomorphic fields above do
-    /// not cover; allocated on a site's first such access. See [`IcExt`].
-    pub ext: std::cell::RefCell<Option<Box<IcExt>>>,
+    proto_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
+    /// Polymorphic caches for everything the monomorphic fields do not
+    /// cover. See [`IcExt`].
+    ext: std::cell::RefCell<IcExt>,
+}
+
+impl std::fmt::Debug for IcCold {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("IcCold")
+            .field("proto_id", &self.proto_id.get())
+            .field("ext", &self.ext)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Default for IcEntry {
+    fn default() -> Self {
+        IcEntry::new()
+    }
 }
 
 impl IcEntry {
+    /// A fresh, empty entry.
+    #[inline]
+    pub fn new() -> IcEntry {
+        IcEntry {
+            own_id: std::cell::Cell::new(0),
+            own_slot: std::cell::Cell::new(u32::MAX),
+            proto_slot: std::cell::Cell::new(u32::MAX),
+            cold: std::cell::OnceCell::new(),
+        }
+    }
+    #[inline]
+    fn cold(&self) -> Option<&IcCold> {
+        self.cold.get().map(|c| &**c)
+    }
+    #[inline]
+    fn cold_or_init(&self) -> &IcCold {
+        self.cold.get_or_init(Default::default)
+    }
     #[inline]
     pub fn set_own_shape(&self, s: Option<Rc<crate::shape::Shape>>) {
         self.own_id
             .set(s.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize));
-        *self.own_shape.borrow_mut() = s;
+        if s.is_some() || self.cold().is_some() {
+            self.cold_or_init().own_shape.set(s);
+        }
     }
     #[inline]
     pub fn set_proto_shape(&self, s: Option<Rc<crate::shape::Shape>>) {
-        self.proto_id
+        let cold = self.cold_or_init();
+        cold.proto_id
             .set(s.as_ref().map_or(0, |s| Rc::as_ptr(s) as usize));
-        *self.proto_shape.borrow_mut() = s;
+        cold.proto_shape.set(s);
     }
     /// Whether `s` is the cached own shape.
     #[inline(always)]
@@ -379,7 +423,27 @@ impl IcEntry {
     }
     #[inline(always)]
     pub fn proto_is(&self, s: &Rc<crate::shape::Shape>) -> bool {
-        Rc::as_ptr(s) as usize == self.proto_id.get()
+        self.cold()
+            .is_some_and(|c| Rc::as_ptr(s) as usize == c.proto_id.get())
+    }
+    /// The cached one-level prototype holder, if any.
+    #[inline]
+    pub fn holder(&self) -> Option<crate::value::JsObject> {
+        self.cold().and_then(|c| c.holder.get())
+    }
+    #[inline]
+    pub fn set_holder(&self, h: Option<crate::value::JsObject>) {
+        self.cold_or_init().holder.set(h);
+    }
+    /// The site's polymorphic caches, if it has any.
+    #[inline]
+    pub fn ext(&self) -> Option<std::cell::Ref<'_, IcExt>> {
+        self.cold().map(|c| c.ext.borrow())
+    }
+    /// The site's polymorphic caches, for filling.
+    #[inline]
+    pub fn ext_mut(&self) -> std::cell::RefMut<'_, IcExt> {
+        self.cold_or_init().ext.borrow_mut()
     }
 }
 
