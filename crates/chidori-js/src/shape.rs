@@ -70,29 +70,34 @@ const INDEX_KEY_BOUND: usize = 8;
 
 /// One node in the shape tree. Immutable once created (the interior
 /// mutability is memoization only); shared via `Rc`.
+///
+/// Layout (`repr(C)`): the fields a lookup walk and a cached property add
+/// read come first, next to the reference counts that precede the node in
+/// its allocation. An add writes those counts (the object lets go of one
+/// shape and takes the next) and reads `reach` of both; a walk reads
+/// `parent` and `key` at every level, and `slot` and `flags` where it stops.
+/// The memo tables behind them are several cache lines that neither touches.
+#[repr(C)]
 pub struct Shape {
+    /// The largest property count any object has reached THROUGH this shape
+    /// (its own count until a longer descendant is seen). A sizing hint for
+    /// slot buffers only: objects built key by key by the same code end at
+    /// the same count, so the buffer can be sized for it instead of grown by
+    /// doubling. Never observable and never serialized.
+    reach: std::cell::Cell<u32>,
+    /// Slot index of `key` in the owning object's slot vector (== depth-1).
+    slot: u32,
     /// Parent shape; `None` for the empty root.
     parent: Option<Rc<Shape>>,
     /// The property key this node appends to its parent. For the root this
     /// is an unused sentinel (never compared: lookups stop above the root).
     key: PropertyKey,
-    /// Slot index of `key` in the owning object's slot vector (== depth-1).
-    slot: u32,
     /// The attributes of `key` (`ATTR_*` bits).
     flags: u8,
     /// Every property of the chain has [`ATTR_DEFAULT`] attributes.
     all_default: bool,
     /// Every property of the chain is enumerable.
     all_enumerable: bool,
-    /// key → child shape for the next appended property; weak — see the
-    /// module docs. Inline up to one entry: almost every node sits on a
-    /// linear chain with exactly one successor, and the inline slot spares
-    /// it a heap-allocated table (realm setup alone builds thousands of
-    /// chain nodes).
-    transitions: RefCell<Transitions>,
-    /// key → slot over the whole chain, built lazily once the chain is long
-    /// enough that walking beats hashing no more (see [`INDEX_THRESHOLD`]).
-    index: OnceCell<FxIndexMap<PropertyKey, u32>>,
     /// Set by the first long-chain lookup on this shape; the index is built
     /// on the SECOND. An object grown key-by-key visits each intermediate
     /// shape exactly once (the pre-insert lookup), so eager building there
@@ -104,6 +109,15 @@ pub struct Shape {
     /// `toJSON` [[Get]] (a miss on plain objects is unobservable) with two
     /// cell reads per level instead of a chain of key comparisons.
     lacks_to_json: OnceCell<bool>,
+    /// key → slot over the whole chain, built lazily once the chain is long
+    /// enough that walking beats hashing no more (see [`INDEX_THRESHOLD`]).
+    index: OnceCell<FxIndexMap<PropertyKey, u32>>,
+    /// key → child shape for the next appended property; weak — see the
+    /// module docs. Inline up to one entry: almost every node sits on a
+    /// linear chain with exactly one successor, and the inline slot spares
+    /// it a heap-allocated table (realm setup alone builds thousands of
+    /// chain nodes).
+    transitions: RefCell<Transitions>,
     /// Cached for-in key plan: this shape's string keys IN SLOT ORDER, or
     /// `None` when the shape carries an integer-index key (those enumerate
     /// first, ascending, so slot order is not enumeration order). A shape
@@ -113,12 +127,6 @@ pub struct Shape {
     /// spares each `for-in` the chain walk, the per-key `array_index`
     /// digit parse, and the plan allocation.
     forin: OnceCell<Option<Rc<[PropertyKey]>>>,
-    /// The largest property count any object has reached THROUGH this shape
-    /// (its own count until a longer descendant is seen). A sizing hint for
-    /// slot buffers only: objects built key by key by the same code end at
-    /// the same count, so the buffer can be sized for it instead of grown by
-    /// doubling. Never observable and never serialized.
-    reach: std::cell::Cell<u32>,
 }
 
 impl std::fmt::Debug for Shape {
