@@ -62,6 +62,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0053 | Test fix: the 24-byte property-record assertion applies to the default build, not the experimental `jit` feature | `jit`-feature tests 242 passed, 0 failed (was 1 failing since 0047) |
 | 0054 | Design phase 3b: the checker requires a loop's out-of-budget exit to return at once; without it the budget counter could wrap and a loop outlive its budget | Hole found by the arm64 fuzzer; regression test added; all native-tier tests pass |
 | 0055 | Design phase 3b: arm64 emitter, checker and loader path for the native tier | Encodings equal LLVM's; 3,000 programs agree between arm64 (emulated) and x86-64 (native); ~120,000 mutants safe; cross-compiles; not run on arm64 hardware |
+| 0056 | Design phase 3b: written safety argument for the checker, in its module documentation (not machine-checked) | Documentation only; tests unchanged |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
