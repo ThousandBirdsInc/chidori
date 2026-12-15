@@ -377,6 +377,29 @@ impl JsString {
     pub fn new(s: impl AsRef<str>) -> Self {
         JsString(well_formed_repr(s.as_ref()))
     }
+    /// The decimal digits of `i`, assembled straight into the inline
+    /// representation: at most ten ASCII digits, so there is nothing to
+    /// allocate and nothing to validate.
+    pub fn from_index(i: u32) -> Self {
+        let mut digits = [0u8; 10];
+        let mut at = digits.len();
+        let mut n = i;
+        loop {
+            at -= 1;
+            digits[at] = b'0' + (n % 10) as u8;
+            n /= 10;
+            if n == 0 {
+                break;
+            }
+        }
+        let len = digits.len() - at;
+        let mut buf = [0u8; INLINE_CAP];
+        buf[..len].copy_from_slice(&digits[at..]);
+        JsString(Repr::Inline {
+            meta: len as u8 | INLINE_ASCII,
+            buf,
+        })
+    }
     /// Adopt an existing `Rc<str>` without reallocating — used for bytecode
     /// string-constant loads, which are a hot path.
     pub fn from_rc_str(s: Rc<str>) -> Self {
@@ -521,6 +544,16 @@ impl JsString {
     }
     /// Collect the UTF-16 code units (the regexp / split boundary).
     pub fn to_utf16_vec(&self) -> Vec<u16> {
+        // An inline ASCII string's units are its bytes: no need to validate
+        // the buffer as UTF-8 just to decode it again.
+        if let Repr::Inline { meta, buf } = &self.0 {
+            if *meta & INLINE_ASCII != 0 {
+                return buf[..inline_len(*meta)]
+                    .iter()
+                    .map(|&b| u16::from(b))
+                    .collect();
+            }
+        }
         self.code_units().collect()
     }
     /// Split into code points — combining surrogate pairs — each as a
@@ -1127,13 +1160,21 @@ impl PropertyKey {
         // Stack-format the digits so the key costs one allocation (the
         // `Rc<str>`), not two — this runs per element in `own_keys` and the
         // array builtins' generic paths.
-        let mut buf = [0u8; 10];
-        PropertyKey::Str(JsString::new(fmt_index(i, &mut buf)))
+        PropertyKey::Str(JsString::from_index(i))
     }
     pub fn as_str(&self) -> Option<&str> {
         match self {
             PropertyKey::Str(s) => Some(s.as_str()),
             PropertyKey::Sym(_) => None,
+        }
+    }
+    /// Whether this is the string key `s`: `as_str() == Some(s)` without
+    /// validating an inline string as UTF-8 first.
+    #[inline]
+    pub fn is_str(&self, s: &str) -> bool {
+        match self {
+            PropertyKey::Str(k) => k.is_str(s),
+            PropertyKey::Sym(_) => false,
         }
     }
     /// Returns the array-index interpretation of this key if it is a canonical

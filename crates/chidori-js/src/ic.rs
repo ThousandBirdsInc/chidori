@@ -609,7 +609,11 @@ impl Vm {
         key: &PropertyKey,
         ic: Option<&IcEntry>,
     ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
-        if !key.as_str().is_some_and(plain_name) || !ic.is_none_or(fillable) {
+        let plain = match key {
+            PropertyKey::Str(name) => plain_key(name),
+            PropertyKey::Sym(_) => false,
+        };
+        if !plain || !ic.is_none_or(fillable) {
             return None;
         }
         let (from, mut cur) = {

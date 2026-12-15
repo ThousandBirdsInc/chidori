@@ -190,7 +190,7 @@ fn string_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property> 
     let Internal::StringObj(s) = &b.internal else {
         return None;
     };
-    if let Some("length") = key.as_str() {
+    if key.is_str("length") {
         return Some(Property {
             kind: PropertyKind::Data {
                 value: Value::Number(s.len_utf16() as f64),
@@ -217,7 +217,7 @@ fn string_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property> 
 
 fn array_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property> {
     if let Internal::Array(arr) = &b.internal {
-        if let Some("length") = key.as_str() {
+        if key.is_str("length") {
             return Some(Property {
                 kind: PropertyKind::Data {
                     value: Value::Number(b.array_length() as f64),
@@ -361,7 +361,7 @@ fn define_own_property_inner(
     let d: &PropDesc = if let Some(v) = d
         .value
         .as_ref()
-        .filter(|_| obj_is_array && key.as_str() == Some("length"))
+        .filter(|_| obj_is_array && key.is_str("length"))
     {
         let new_len = vm.to_uint32(v)?;
         let number_len = vm.to_number(v)?;
@@ -509,7 +509,7 @@ fn define_own_property_inner(
     // ArraySetLength: reducing an array's `length` past a non-configurable
     // element is not allowed. Shrink only down to the highest such index + 1
     // (dropping the deletable tail) and then report failure.
-    if is_array && key.as_str() == Some("length") {
+    if is_array && key.is_str("length") {
         if let Some(v) = &d.value {
             let n = vm.to_number(v)?;
             let new_len = n as u32;
@@ -735,7 +735,7 @@ fn store_property(
     if is_array {
         // Array length: a plain writable data length just resizes the backing
         // store; a non-default attribute set is recorded in props as a marker.
-        if let Some("length") = key.as_str() {
+        if key.is_str("length") {
             if let PropertyKind::Data { value } = &prop.kind {
                 let n = vm.to_number(value)?;
                 let len = n as u32;
@@ -1864,7 +1864,7 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
             false
         }
         Internal::Array(arr) => {
-            if let Some("length") = key.as_str() {
+            if key.is_str("length") {
                 return true;
             }
             if let Some(i) = key.array_index() {
@@ -1878,7 +1878,7 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
             false
         }
         Internal::StringObj(s) => {
-            if let Some("length") = key.as_str() {
+            if key.is_str("length") {
                 return true;
             }
             if let Some(i) = key.array_index() {
@@ -1912,7 +1912,7 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
     }
     match &b.internal {
         Internal::Array(arr) => {
-            if let Some("length") = key.as_str() {
+            if key.is_str("length") {
                 return Some(Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(b.array_length() as f64),
@@ -1986,7 +1986,7 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
             None
         }
         Internal::StringObj(s) => {
-            if let Some("length") = key.as_str() {
+            if key.is_str("length") {
                 return Some(Property {
                     kind: PropertyKind::Data {
                         value: Value::Number(s.len_utf16() as f64),

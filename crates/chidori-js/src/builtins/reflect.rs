@@ -263,7 +263,7 @@ fn reflect_get(
             // consulted by the ordinary walk below instead.
             if let Internal::Array(arr) = &b.internal {
                 if !b.own_contains_key(key) {
-                    if let Some("length") = key.as_str() {
+                    if key.is_str("length") {
                         return Ok(Value::Number(b.array_length() as f64));
                     }
                     if let Some(idx) = key.array_index() {
@@ -276,7 +276,7 @@ fn reflect_get(
                 }
             }
             if let Internal::StringObj(s) = &b.internal {
-                if let Some("length") = key.as_str() {
+                if key.is_str("length") {
                     return Ok(Value::Number(s.len_utf16() as f64));
                 }
                 if let Some(idx) = key.array_index() {

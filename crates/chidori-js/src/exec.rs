@@ -4627,7 +4627,7 @@ impl Vm {
                 }
                 let plain_key = !is_arr
                     || (!name.is_str("length")
-                        && crate::value::canonical_index(name.as_str()).is_none());
+                        && crate::value::canonical_index_bytes(name.wtf8_bytes()).is_none());
                 if (is_ord || is_arr) && plain_key {
                     // Own-property hit: never touches the holder cell.
                     if is_ord {
@@ -11095,6 +11095,18 @@ pub(crate) fn number_arith_raw(x: f64, y: f64, kind: ArithKind) -> f64 {
 /// disagrees once an astral character meets a code unit in U+D800..U+FFFF
 /// (e.g. "\u{10000}" < "￿" holds in code-unit order).
 fn js_string_lt(x: &crate::value::JsString, y: &crate::value::JsString) -> bool {
+    // Two flat well-formed strings: UTF-8 bytes order as code points do, and
+    // code points order as code units do except between a character at or
+    // above U+E000 in the BMP (lead byte 0xEE or 0xEF) and an astral one
+    // (lead byte 0xF0 and up). So the first differing byte decides unless
+    // one of the two is that high.
+    if let (Some(a), Some(b)) = (x.flat_wf_bytes(), y.flat_wf_bytes()) {
+        match a.iter().zip(b).find(|(p, q)| p != q) {
+            None => return a.len() < b.len(),
+            Some((p, q)) if *p < 0xEE && *q < 0xEE => return p < q,
+            Some(_) => {}
+        }
+    }
     x.code_units().cmp(y.code_units()) == std::cmp::Ordering::Less
 }
 

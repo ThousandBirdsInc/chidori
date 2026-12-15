@@ -1212,7 +1212,7 @@ impl Vm {
             Value::Undefined | Value::Uninitialized | Value::Hole | Value::Null => false,
             Value::Bool(b) => *b,
             Value::Number(n) => *n != 0.0 && !n.is_nan(),
-            Value::String(s) => !s.as_str().is_empty(),
+            Value::String(s) => s.byte_len() != 0,
             Value::Symbol(_) => true,
             Value::BigInt(n) => !num_traits::Zero::is_zero(n.as_ref()),
             Value::Object(_) => true,
@@ -1514,7 +1514,7 @@ impl Vm {
     }
 
     fn string_own_prop(&self, s: &JsString, key: &PropertyKey) -> Option<Value> {
-        if let Some("length") = key.as_str() {
+        if key.is_str("length") {
             return Some(Value::Number(s.len_utf16() as f64));
         }
         if let Some(idx) = key.array_index() {
@@ -1622,7 +1622,7 @@ impl Vm {
                     // `props` entry for the key shadows the dense Vec; a hole is
                     // an absent index (climb the chain → undefined).
                     Internal::Array(arr) => {
-                        if let Some("length") = key.as_str() {
+                        if key.is_str("length") {
                             if b.own_contains_key(key) {
                                 ordinary(&b)
                             } else {
@@ -1934,7 +1934,7 @@ impl Vm {
         // element-deleting truncation, the writable check that a coercion side
         // effect may itself have installed). Route it through the array exotic
         // [[DefineOwnProperty]] rather than the ordinary props path below.
-        if key.as_str() == Some("length") && obj.borrow().is_array() {
+        if key.is_str("length") && obj.borrow().is_array() {
             // Fast path for the overwhelmingly common `arr.length = <number>`:
             // an empty `props` means `length` is derived (so writable) and no
             // index is reified (so none can be non-configurable and block the
@@ -1978,18 +1978,22 @@ impl Vm {
         // Array exotic write. A reified `props` entry for an index/length shadows
         // the dense store, so route the write through the ordinary props path
         // below (which honours its writable flag) when such an entry exists.
-        let has_props_entry = b.own_contains_key(key);
+        // Both lookups below matter to an array receiver only (they guard
+        // the dense-element branch), so any other object skips them.
+        let is_array = b.is_array();
+        let has_props_entry = is_array && b.own_contains_key(key);
         let extensible = b.extensible;
         // A non-writable `length` marker blocks index writes past the end.
-        let len_not_writable = matches!(
-            b.own_get(&PropertyKey::str("length")),
-            Some(PropRef {
-                kind: PropertyKind::Data { .. },
-                writable: false,
-                ..
-            })
-        );
-        let array_length = if b.is_array() { b.array_length() } else { 0 };
+        let len_not_writable = is_array
+            && matches!(
+                b.own_get(&PropertyKey::str("length")),
+                Some(PropRef {
+                    kind: PropertyKind::Data { .. },
+                    writable: false,
+                    ..
+                })
+            );
+        let array_length = if is_array { b.array_length() } else { 0 };
         if !has_props_entry {
             if let Some(index) = key.array_index().filter(|_| b.is_array()) {
                 let idx = index as usize;
@@ -2130,9 +2134,9 @@ impl Vm {
         // index characters — none are deletable (delete returns false).
         if !has_props_entry {
             match &b.internal {
-                Internal::Array(_) if key.as_str() == Some("length") => return Ok(false),
+                Internal::Array(_) if key.is_str("length") => return Ok(false),
                 Internal::StringObj(s) => {
-                    if key.as_str() == Some("length") {
+                    if key.is_str("length") {
                         return Ok(false);
                     }
                     if let Some(i) = key.array_index() {
@@ -2203,7 +2207,7 @@ impl Vm {
                     }
                 }
                 if let Internal::Array(arr) = &b.internal {
-                    if let Some("length") = key.as_str() {
+                    if key.is_str("length") {
                         has = true;
                     }
                     if let Some(idx) = key.array_index() {
@@ -2219,7 +2223,7 @@ impl Vm {
                 // properties (so generic array-likes over a String wrapper see
                 // them — `get_from_object` already reads them via string_own_prop).
                 if let Internal::StringObj(s) = &b.internal {
-                    if let Some("length") = key.as_str() {
+                    if key.is_str("length") {
                         has = true;
                     } else if let Some(idx) = key.array_index() {
                         if (idx as usize) < s.len_utf16() {
@@ -2252,14 +2256,19 @@ impl Vm {
     /// surfaces (`Object.keys`, spread, `for-in`) already exclude them.
     fn is_internal_slot_key(&self, k: &PropertyKey) -> bool {
         match k {
-            PropertyKey::Str(s) => matches!(
-                s.as_str(),
-                crate::typed_array::ARRAY_BUFFER_MAX_SLOT
+            // Every slot name starts with `[`; an ordinary key is rejected
+            // on that byte, before it is validated as a `&str`.
+            PropertyKey::Str(s) => {
+                s.wtf8_bytes().first() == Some(&b'[')
+                    && matches!(
+                        s.as_str(),
+                        crate::typed_array::ARRAY_BUFFER_MAX_SLOT
                     // A RegExp's [[IsRegExp]]/[[Source]]/[[Flags]] slots.
                     | "[[IsRegExp]]"
-                    | "[[Source]]"
-                    | "[[Flags]]"
-            ),
+                            | "[[Source]]"
+                            | "[[Flags]]"
+                    )
+            }
             PropertyKey::Sym(sym) => {
                 *sym == self.realm.symbol_array_buffer_shared
                     || *sym == self.realm.symbol_disposable_state
