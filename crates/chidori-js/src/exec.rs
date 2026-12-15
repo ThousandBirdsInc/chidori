@@ -6500,7 +6500,7 @@ impl Vm {
                                         // A consumed temp is left `undefined`,
                                         // as `rref!` leaves it.
                                         if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
-                                            regs[oi & RM] = Value::Undefined;
+                                            Value::put(&mut regs[oi & RM], Value::Undefined);
                                         }
                                         Value::put(&mut regs[d], value.clone());
                                         hit = true;
@@ -6557,12 +6557,90 @@ impl Vm {
                         };
                         wr!(*dst, v);
                     }
+                    // `a[i]` on a dense array with an integral index, done in
+                    // the guard for the same reason as the cached property
+                    // read above: the element is cloned straight into the
+                    // destination register. The conditions are those of
+                    // `elem_get`'s first fast path; anything else takes the
+                    // arm below with the registers untouched.
+                    ROp::GetElem { dst, obj, key }
+                        if {
+                            let (oi, ki) = (*obj as usize, *key as usize);
+                            let mut hit = false;
+                            if let (Value::Object(o), Value::Number(n)) =
+                                (&regs[oi & RM], &regs[ki & RM])
+                            {
+                                let (o, n) = (*o, *n);
+                                if let Some(iu) = dense_index(n) {
+                                    let b = o.borrow();
+                                    if let Internal::Array(arr) = &b.internal {
+                                        if b.own_is_empty() {
+                                            if let Some(v) = arr.get(iu) {
+                                                if !matches!(v, Value::Hole) {
+                                                    let d = *dst as usize & RM;
+                                                    let take = crate::reg::TAKE as usize;
+                                                    if oi & take != 0 && oi & RM != d {
+                                                        Value::put(&mut regs[oi & RM], Value::Undefined);
+                                                    }
+                                                    if ki & take != 0 && ki & RM != d {
+                                                        Value::put(&mut regs[ki & RM], Value::Undefined);
+                                                    }
+                                                    Value::put(&mut regs[d], v.clone());
+                                                    hit = true;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            hit
+                        } => {}
                     ROp::GetElem { dst, obj, key } => {
                         let (taken_o, taken_k);
                         let (obj_ref, key_ref) = rref2!(*obj, *key, taken_o, taken_k);
                         let v = tryv!(self.elem_get(obj_ref, key_ref));
                         wr!(*dst, v);
                     }
+                    // `a[i] = v` over an existing element of a dense array:
+                    // `elem_set`'s first fast path, with the value written
+                    // from its register into the element and the result
+                    // register directly.
+                    ROp::SetElem { dst, obj, key, src }
+                        if {
+                            let (oi, ki, si) = (*obj as usize, *key as usize, *src as usize);
+                            let mut hit = false;
+                            if let (Value::Object(o), Value::Number(n)) =
+                                (&regs[oi & RM], &regs[ki & RM])
+                            {
+                                let (o, n) = (*o, *n);
+                                if let Some(iu) = dense_index(n) {
+                                    if let Ok(mut b) = o.0.cell.try_borrow_mut() {
+                                        if b.own_is_empty() {
+                                            if let Internal::Array(arr) = &mut b.internal {
+                                                if let Some(slot) = arr.get_mut(iu) {
+                                                    if !matches!(slot, Value::Hole) {
+                                                        Value::put(slot, regs[si & RM].clone());
+                                                        let d = *dst as usize & RM;
+                                                        let take = crate::reg::TAKE as usize;
+                                                        if si & RM != d {
+                                                            let v = regs[si & RM].clone();
+                                                            Value::put(&mut regs[d], v);
+                                                        }
+                                                        for i in [oi, ki, si] {
+                                                            if i & take != 0 && i & RM != d {
+                                                                Value::put(&mut regs[i & RM], Value::Undefined);
+                                                            }
+                                                        }
+                                                        hit = true;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            hit
+                        } => {}
                     ROp::SetElem { dst, obj, key, src } => {
                         let value = rd!(*src);
                         let (taken_o, taken_k);
