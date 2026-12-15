@@ -707,33 +707,30 @@ impl Vm {
             }
         }
 
-        // Sweep. The dead objects' contents are moved out first and dropped
-        // only after every dead slot has been emptied, so a destructor never
-        // observes a half-swept heap.
-        let mut dead: Vec<ObjectData> = Vec::new();
+        // Sweep, in two steps so that no dead object still counts as live
+        // while a destructor runs: first every unmarked slot leaves the
+        // object list and is flagged free, then each one's contents are
+        // dropped where they sit.
         let mut freed: Vec<&'static GcBox> = Vec::new();
-        {
-            let mut lists = self.gc_lists.borrow_mut();
-            lists.objects.retain(|o| {
-                if o.0.mark.get() == epoch {
-                    return true;
-                }
-                match o.0.cell.try_borrow_mut() {
-                    Ok(mut b) => {
-                        dead.push(std::mem::replace(&mut *b, ObjectData::dead()));
-                        o.0.heap.set(HEAP_FREE);
-                        freed.push(o.0);
-                        true
-                    }
-                    // Still borrowed by someone: it stays (unmarked objects
-                    // are reconsidered by the next collection).
-                    Err(_) => true,
-                }
-            });
-            lists.objects.retain(|o| o.0.is_live());
+        self.gc_lists.borrow_mut().objects.retain(|o| {
+            if o.0.mark.get() == epoch {
+                return true;
+            }
+            // Still borrowed by someone: it stays (unmarked objects are
+            // reconsidered by the next collection).
+            if o.0.cell.try_borrow_mut().is_err() {
+                return true;
+            }
+            o.0.heap.set(HEAP_FREE);
+            freed.push(o.0);
+            false
+        });
+        for slot in &freed {
+            if let Ok(mut b) = slot.cell.try_borrow_mut() {
+                *b = ObjectData::dead();
+            }
         }
         let swept = freed.len();
-        drop(dead);
         if swept > 0 {
             // A dictionary-mode prototype cached by an inline cache may have
             // been reclaimed; a new object in its slot must not match.
