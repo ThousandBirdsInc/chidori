@@ -43,6 +43,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0034 | Fix to 0029: the dictionary property map is inline again (boxing it made every dead-slot placeholder allocate); object records are 120 bytes | 2.5% fewer instructions (5.939 → 5.789 G); median of six 3998 → 3944 ms |
 | 0035 | Design phase 2: the collector's sweep drops dead objects in place instead of copying each record to a side list first | Median of six 4046 → 3974 ms |
 | 0036 | Design phase 2: a collection is due after twice the surviving objects have been allocated (was once) | Collections 10 → 8; median of six 3974 → 3827 ms; peak memory 157 → 167 MB in one measurement |
+| 0037 | Design phase 2: an object record is 128 bytes, cache-line aligned, with everything a property read needs in its first line | Median of eight 3786 → 3697 ms |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

@@ -1,0 +1,110 @@
+From 4e9665b7ba635c2e5c49800da47c6a161cfab20a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 04:03:48 +0000
+Subject: [PATCH] engine: an object record is two cache lines and starts on one
+
+A cached property read spends most of its time waiting for the object
+record: measured on the console benchmark, the lookup costs about 12 ns
+when repeated and about 40 ns the first time. The fields it needs were
+spread over the first 72 bytes of a 136-byte record that was not aligned,
+so they usually fell on two lines.
+
+The record is now 128 bytes, aligned to 64, with the mark, the borrow
+flag, the property storage and the object kind in the first line. To fit,
+the dictionary property map is boxed again; a free slot holds empty shaped
+storage, which owns no allocation (boxing made every free slot allocate
+before, the reason 0034 undid it).
+
+Console benchmark full run, median of eight: 3786 -> 3697 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/gc.rs    |  7 ++++++-
+ crates/chidori-js/src/value.rs | 13 ++++++++-----
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index af6c753..52f5eca 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -87,10 +87,15 @@ const HEAP_UNOWNED: u32 = u32::MAX;
+ 
+ /// One heap slot: an object's data, the epoch of the collection that last
+ /// marked it, and the id of the heap that owns it.
++///
++/// The slot is two cache lines and starts on one. A property read needs the
++/// borrow flag, the shape and slot pointers and the object's kind; the field
++/// order here and in [`ObjectData`] puts all of them in the first line.
++#[repr(C, align(64))]
+ pub struct GcBox {
+-    pub(crate) cell: RefCell<ObjectData>,
+     mark: Cell<u32>,
+     heap: Cell<u32>,
++    pub(crate) cell: RefCell<ObjectData>,
+ }
+ 
+ impl GcBox {
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 1fab1e0..aaa11b8 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1396,7 +1396,7 @@ pub(crate) enum PropStorage {
+         shape: Rc<crate::shape::Shape>,
+         slots: Vec<Property>,
+     },
+-    Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
++    Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
+ }
+ 
+ thread_local! {
+@@ -1549,8 +1549,10 @@ impl Iterator for PropsIntoValues {
+     }
+ }
+ 
++// Field order is fixed: see `gc::GcBox` for why the property storage and
++// the kind come first.
++#[repr(C)]
+ pub struct ObjectData {
+-    pub proto: Option<JsObject>,
+     /// The ordinary own-property storage. Private to this module: every other
+     /// part of the engine goes through the `own_*` accessor API below, so the
+     /// backing representation can vary (shaped vs dictionary) without the
+@@ -1572,6 +1574,7 @@ pub struct ObjectData {
+     /// identity already pins the key set.
+     ic_watched: bool,
+     pub internal: Internal,
++    pub proto: Option<JsObject>,
+     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
+     /// Boxed so the common no-privates object pays one pointer. Attached
+     /// directly to the receiver — even a Proxy — with no traps and no
+@@ -1585,7 +1588,7 @@ impl ObjectData {
+     pub(crate) fn dead() -> Self {
+         ObjectData {
+             proto: None,
+-            props: PropStorage::Dict(Default::default()),
++            props: PropStorage::default(),
+             extensible: false,
+             has_idx_keys: false,
+             ic_watched: false,
+@@ -1670,7 +1673,7 @@ impl ObjectData {
+                 for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
+                     map.insert(k.clone(), p);
+                 }
+-                self.props = PropStorage::Dict(map);
++                self.props = PropStorage::Dict(Box::new(map));
+             }
+         }
+         match &mut self.props {
+@@ -2063,7 +2066,7 @@ impl ObjectData {
+         if self.ic_watched {
+             bump_dict_epoch();
+         }
+-        self.props = PropStorage::Dict(map);
++        self.props = PropStorage::Dict(Box::new(map));
+     }
+ 
+     /// Take every own property VALUE, leaving the storage empty (teardown /
+-- 
+2.43.0
+
