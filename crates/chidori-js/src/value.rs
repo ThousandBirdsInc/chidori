@@ -892,14 +892,16 @@ macro_rules! value_enum {
         pub enum Value { $( $(#[$doc])* $name $( ( $ty ) )? ),* }
     };
 }
+// The order below is the order of the compact (non-`jit`) layout's tag
+// values: the three reference-counted variants come first, so "does this
+// value own a count" is one unsigned compare of the tag byte
+// ([`Value::is_counted`], tested on every register write). With them
+// scattered among the immediates the same test was a decode of the niche
+// tag followed by a bit-mask probe. The `jit` layout's tags are the explicit
+// numbers and do not depend on the order.
 value_enum! {
-    Undefined = 0,
-    Null = 1,
-    Bool(bool) = 2,
-    Number(f64) = 3,
     String(JsString) = 4,
     Symbol(JsSymbol) = 5,
-    Object(JsObject) = 6,
     /// The BigInt primitive (arbitrary precision).
     BigInt(Rc<BigInt>) = 7,
     /// Temporal Dead Zone marker: the value stored in a `let`/`const`/`class`
@@ -912,6 +914,11 @@ value_enum! {
     /// the iteration/own-key machinery skips it; reading it yields `undefined`
     /// (via the prototype chain). It never escapes into user-observable values.
     Hole = 9,
+    Undefined = 0,
+    Null = 1,
+    Bool(bool) = 2,
+    Number(f64) = 3,
+    Object(JsObject) = 6,
 }
 
 /// A value an interpreter op moved out of a register and will let go of
@@ -990,11 +997,12 @@ impl Value {
     /// owns nothing.
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn put(slot: &mut Value, v: Value) {
-        let old = std::mem::replace(slot, v);
-        if old.is_counted() {
-            drop(old);
+        // Tested in place, before the exchange: the usual case then never
+        // copies the old value out at all.
+        if slot.is_counted() {
+            drop(std::mem::replace(slot, v));
         } else {
-            std::mem::forget(old);
+            std::mem::forget(std::mem::replace(slot, v));
         }
     }
 
