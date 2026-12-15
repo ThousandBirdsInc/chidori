@@ -6251,6 +6251,9 @@ impl Vm {
                                 callee.lean = creg.lean;
                                 set_value_slot(&mut callee.this, this_v);
                                 callee.func = bf;
+                                // The callee value is an object handle here:
+                                // let go of it without the drop-glue call.
+                                drop(crate::value::Taken::new(func_v));
                                 frame.ip = pc!();
                                 let caller = std::mem::replace(&mut frame, callee);
                                 self.gc_parked.push(caller);
@@ -6329,14 +6332,13 @@ impl Vm {
                     ROp::Hole { dst } => wr!(*dst, Value::Hole),
                     ROp::This { dst } => wr!(*dst, frame.this.clone()),
                     ROp::NewTarget { dst } => wr!(*dst, frame.new_target.clone()),
-                    ROp::Arg { dst, idx } => wr!(
-                        *dst,
-                        frame
-                            .args
-                            .get(*idx as usize)
-                            .cloned()
-                            .unwrap_or(Value::Undefined)
-                    ),
+                    ROp::Arg { dst, idx } => {
+                        let v = match frame.args.get(*idx as usize) {
+                            Some(v) => v.clone(),
+                            None => Value::Undefined,
+                        };
+                        wr!(*dst, v);
+                    }
                     ROp::TdzCheck { src } => {
                         if matches!(regs[*src as usize & RM], Value::Uninitialized) {
                             tdz_throw!();
