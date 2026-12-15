@@ -49,6 +49,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0040 | Design phase 2: the hasher reads a key's last bytes with two fixed-width loads instead of a memcpy call (hash values unchanged) | Dictionary-mode set+delete 358 → 235 ns per iteration; full run not resolved on a noisy machine |
 | 0041 | Design phase 2: a cached own-property read clones from the property slot straight into the destination register (no stack temporary, so no store-forwarding stall) | Three cached reads 89 → 32 ns per iteration; full run median of eight 3737 → 3534 ms |
 | 0042 | Design phase 2: dense-array `a[i]` and `a[i] = v` copy between register and element directly | Read 44 → 16 ns, write 33 → 12 ns per operation; console benchmark unchanged (it does little indexed access) |
+| 0043 | Design phase 3a spike: `chidori-native` crate (template emitter, checker, loader) and an opt-in `native` feature that runs numeric loop kernels as checked machine code; engine crate still forbids `unsafe` | Tier on vs off: summing loop 1385 → 479 ms, Mandelbrot loop 1232 → 358 ms; console benchmark unchanged, so the phase 3a gate (2×) is not met |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

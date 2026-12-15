@@ -1,0 +1,1414 @@
+From 5db00a1b1b74cfa6433a17f9f8a961191bdc9595 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 09:06:29 +0000
+Subject: [PATCH] engine: checked template native tier for numeric kernels
+ (design phase 3a spike)
+
+New crate chidori-native: a safe emitter for a fixed set of x86-64
+instruction templates, a safe checker, and the loader that holds the only
+unsafe code (map, copy, protect, call). The checker accepts a buffer only
+if every instruction is a known template, every memory access is an
+8-byte slot inside the register window, every jump lands on an
+instruction boundary, every backward jump first spends poll budget, and
+control cannot run off the end.
+
+chidori-js gains an opt-in `native` feature (off by default; the crate
+keeps forbid(unsafe_code) with it on). src/native.rs translates a loop
+kernel's ops to templates; an op it does not cover returns its own pc and
+the kernel interpreter continues there. Back-edges return to safe code
+every 256 iterations to poll the interrupt flag.
+
+Measured, same binary, tier on vs off: summing loop 1385 -> 479 ms,
+Mandelbrot loop 1232 -> 358 ms, console benchmark unchanged (two small
+kernels qualify). The phase 3a gate (edit loop 2x) is therefore not met.
+Kernels still decline under an op budget, so the tier does not run in
+budgeted production runs.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ Cargo.lock                             |   8 +
+ Cargo.toml                             |   1 +
+ crates/chidori-js/Cargo.toml           |   8 +
+ crates/chidori-js/examples/run.rs      |   6 +
+ crates/chidori-js/src/bytecode.rs      |   5 +
+ crates/chidori-js/src/exec.rs          |  44 +++-
+ crates/chidori-js/src/gc.rs            |   5 +-
+ crates/chidori-js/src/kernel.rs        |   2 +
+ crates/chidori-js/src/lib.rs           |   2 +
+ crates/chidori-js/src/native.rs        | 313 +++++++++++++++++++++++++
+ crates/chidori-js/src/vm.rs            |   6 +
+ crates/chidori-js/tests/native_tier.rs | 136 +++++++++++
+ crates/chidori-native/Cargo.toml       |  15 ++
+ crates/chidori-native/src/asm.rs       | 168 +++++++++++++
+ crates/chidori-native/src/check.rs     | 256 ++++++++++++++++++++
+ crates/chidori-native/src/lib.rs       |  32 +++
+ crates/chidori-native/src/load.rs      | 159 +++++++++++++
+ 17 files changed, 1162 insertions(+), 4 deletions(-)
+ create mode 100644 crates/chidori-js/src/native.rs
+ create mode 100644 crates/chidori-js/tests/native_tier.rs
+ create mode 100644 crates/chidori-native/Cargo.toml
+ create mode 100644 crates/chidori-native/src/asm.rs
+ create mode 100644 crates/chidori-native/src/check.rs
+ create mode 100644 crates/chidori-native/src/lib.rs
+ create mode 100644 crates/chidori-native/src/load.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index 1f79ba9..f4b8689 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -435,6 +435,7 @@ name = "chidori-js"
+ version = "0.5.0"
+ dependencies = [
+  "bincode",
++ "chidori-native",
+  "cranelift-codegen",
+  "cranelift-frontend",
+  "cranelift-jit",
+@@ -459,6 +460,13 @@ dependencies = [
+  "unicode-normalization",
+ ]
+ 
++[[package]]
++name = "chidori-native"
++version = "0.5.0"
++dependencies = [
++ "libc",
++]
++
+ [[package]]
+ name = "chidori-wasm"
+ version = "0.1.0"
+diff --git a/Cargo.toml b/Cargo.toml
+index e98a74d..54e6bda 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,7 @@
+ members = [
+     "crates/chidori",
+     "crates/chidori-js",
++    "crates/chidori-native",
+     "crates/chidori-wasm",
+     "crates/test262-runner",
+ ]
+diff --git a/crates/chidori-js/Cargo.toml b/crates/chidori-js/Cargo.toml
+index 8a768db..95d5376 100644
+--- a/crates/chidori-js/Cargo.toml
++++ b/crates/chidori-js/Cargo.toml
+@@ -50,7 +50,15 @@ jit = [
+     "dep:cranelift-native",
+ ]
+ 
++# EXPERIMENTAL template native tier for numeric kernels (`src/native.rs`,
++# design phase 3a). OFF by default. Unlike `jit`, enabling it does NOT relax
++# this crate's `forbid(unsafe_code)`: the emitter here is safe code, and the
++# only `unsafe` (map, copy, protect, call) lives in `chidori-native` behind
++# that crate's checker. x86-64 Linux only; elsewhere the tier declines.
++native = ["dep:chidori-native"]
++
+ [dependencies]
++chidori-native = { path = "../chidori-native", version = "0.5.0", optional = true }
+ # Front end only: we consume the oxc AST and write no lexer/parser of our own.
+ # Parser + semantic analysis — deliberately NO `transformer` / `codegen`:
+ # TypeScript and JSX are compiled straight from their AST to bytecode
+diff --git a/crates/chidori-js/examples/run.rs b/crates/chidori-js/examples/run.rs
+index e5fd780..f68c9ef 100644
+--- a/crates/chidori-js/examples/run.rs
++++ b/crates/chidori-js/examples/run.rs
+@@ -19,6 +19,12 @@ fn main() {
+     {
+         e.vm.op_budget = Some(n);
+     }
++    // CHIDORI_NATIVE=0 turns the template native tier off (`native` feature),
++    // for same-binary A/B runs.
++    #[cfg(feature = "native")]
++    if std::env::var("CHIDORI_NATIVE").is_ok_and(|v| v == "0") {
++        e.vm.native_enabled = false;
++    }
+     // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
+     let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
+         Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 79c506d..c6bddcb 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -1888,6 +1888,11 @@ pub struct Kernel {
+     #[cfg(feature = "jit")]
+     #[serde(skip)]
+     pub native: crate::jit::NativeCache,
++    /// Template native code for this kernel (`native` feature; see
++    /// `crate::native`). Same contract as `native` above.
++    #[cfg(feature = "native")]
++    #[serde(skip)]
++    pub tmpl: crate::native::TemplateCache,
+     /// Synthetic BATCH kernels built around this FUNCTION kernel by the
+     /// array-HOF batch driver (`jit` feature; see `crate::jit::BatchCache`),
+     /// one per batch mode, each carrying its own `native` cache compiled
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 24baca7..3147f79 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -1265,6 +1265,35 @@ impl Vm {
+                 }
+             }
+         }
++        // Template native tier (`native` feature): run the kernel's checked
++        // machine code from pc 0 over this kernel's window. It returns the
++        // pc of the first op it does not implement (the loop below continues
++        // there), or — every `POLL_BUDGET` taken back-edges — a poll request
++        // naming the back-edge target. On an interrupt, hand over to the
++        // loop with its poll counter primed so its next back-edge performs
++        // the ordinary latch-and-unwind.
++        #[cfg(feature = "native")]
++        if self.native_enabled && pc == 0 {
++            if let Some(unit) = k.tmpl.get(&k.code) {
++                let mut entry = 0u32;
++                loop {
++                    let r = unit.run(&mut regs[..KWIN], entry, crate::native::POLL_BUDGET);
++                    if r & crate::native::POLL == 0 {
++                        pc = r as usize;
++                        break;
++                    }
++                    entry = r & !crate::native::POLL;
++                    if interrupt
++                        .as_ref()
++                        .is_some_and(|f| f.load(std::sync::atomic::Ordering::Relaxed))
++                    {
++                        pc = entry as usize;
++                        poll = 0xFF;
++                        break;
++                    }
++                }
++            }
++        }
+         // Masked fixed window: `w` is this kernel's window (first KWIN slots);
+         // `wtail` holds the pinned-callee windows at KWIN strides (CALLEES
+         // only). Every register index is `< n_regs ≤ KWIN` by translation, so
+@@ -6580,10 +6609,16 @@ impl Vm {
+                                                     let d = *dst as usize & RM;
+                                                     let take = crate::reg::TAKE as usize;
+                                                     if oi & take != 0 && oi & RM != d {
+-                                                        Value::put(&mut regs[oi & RM], Value::Undefined);
++                                                        Value::put(
++                                                            &mut regs[oi & RM],
++                                                            Value::Undefined,
++                                                        );
+                                                     }
+                                                     if ki & take != 0 && ki & RM != d {
+-                                                        Value::put(&mut regs[ki & RM], Value::Undefined);
++                                                        Value::put(
++                                                            &mut regs[ki & RM],
++                                                            Value::Undefined,
++                                                        );
+                                                     }
+                                                     Value::put(&mut regs[d], v.clone());
+                                                     hit = true;
+@@ -6628,7 +6663,10 @@ impl Vm {
+                                                         }
+                                                         for i in [oi, ki, si] {
+                                                             if i & take != 0 && i & RM != d {
+-                                                                Value::put(&mut regs[i & RM], Value::Undefined);
++                                                                Value::put(
++                                                                    &mut regs[i & RM],
++                                                                    Value::Undefined,
++                                                                );
+                                                             }
+                                                         }
+                                                         hit = true;
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 52f5eca..0655e3b 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -758,7 +758,8 @@ impl Vm {
+         self.gc_allocs_since_collect.set(0);
+         if self.gc_stress == 0 {
+             let live = self.gc_lists.borrow().objects.len();
+-            self.gc_auto_threshold.set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
++            self.gc_auto_threshold
++                .set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
+         }
+         swept
+     }
+@@ -853,6 +854,8 @@ impl Vm {
+             dummy_bf,
+             #[cfg(feature = "jit")]
+                 jit_enabled: _,
++            #[cfg(feature = "native")]
++                native_enabled: _,
+             kernel_regs: _,
+             // Kernel scratch is only meaningful inside a kernel activation,
+             // which contains no safepoint.
+diff --git a/crates/chidori-js/src/kernel.rs b/crates/chidori-js/src/kernel.rs
+index 21baf6b..55598e8 100644
+--- a/crates/chidori-js/src/kernel.rs
++++ b/crates/chidori-js/src/kernel.rs
+@@ -1006,6 +1006,8 @@ fn translate_inner(x: &mut Xlate) -> Option<Kernel> {
+         uses_char_code: x.uses_char_code,
+         shapes: shapes.into_boxed_slice(),
+         futile: std::cell::Cell::new(0),
++        #[cfg(feature = "native")]
++        tmpl: crate::native::TemplateCache::default(),
+         #[cfg(feature = "jit")]
+         native: crate::jit::NativeCache::new(),
+         #[cfg(feature = "jit")]
+diff --git a/crates/chidori-js/src/lib.rs b/crates/chidori-js/src/lib.rs
+index 2a80e41..c998389 100644
+--- a/crates/chidori-js/src/lib.rs
++++ b/crates/chidori-js/src/lib.rs
+@@ -48,6 +48,8 @@ pub mod kernel;
+ pub mod localize;
+ pub mod module;
+ pub mod names;
++#[cfg(feature = "native")]
++pub mod native;
+ /// Phase-0 opcode-frequency instrumentation; present only under the
+ /// `op-histogram` feature (see `docs/interpreter-optimization.md`).
+ #[cfg(feature = "op-histogram")]
+diff --git a/crates/chidori-js/src/native.rs b/crates/chidori-js/src/native.rs
+new file mode 100644
+index 0000000..76bf6ce
+--- /dev/null
++++ b/crates/chidori-js/src/native.rs
+@@ -0,0 +1,313 @@
++//! Template native tier for numeric kernels (`native` feature; design
++//! phase 3a spike).
++//!
++//! This module is SAFE code: it translates a kernel's [`KOp`] program into
++//! bytes with the template emitter in `chidori-native` and hands them to
++//! that crate's loader, which runs its checker before mapping anything. A
++//! translation bug here can produce a wrong number, never a memory error:
++//! whatever bytes come out, the checker only lets through code that stays
++//! inside the kernel's `f64` register window and returns within its poll
++//! budget.
++//!
++//! Protocol (the same one the Cranelift tier uses): native code runs from
++//! kernel pc 0 and returns the index of the first op it does not implement
++//! (every such op, including `Exit`, is a stub that returns its own pc);
++//! the kernel interpreter continues from there. After [`POLL_BUDGET`] taken
++//! back-edges it returns `POLL | target` so safe code can check the
++//! interrupt flag and re-enter at `target`.
++
++use crate::bytecode::{CmpOp, KOp, KWIN, KWIN_MASK};
++use crate::exec::ArithKind;
++use chidori_native::{Arith, Asm, Cc, Label, Unit};
++use std::cell::OnceCell;
++
++/// Set in the return value when the code stopped at a back-edge poll.
++pub const POLL: u32 = 0x8000_0000;
++/// Taken back-edges between interrupt polls (the interpreter's cadence).
++pub const POLL_BUDGET: u64 = 256;
++
++/// Per-kernel compiled unit: empty until first use, then `None` (declined)
++/// or the mapped code. A pure performance side effect — never serialized,
++/// and a cloned kernel compiles again on its own first activation.
++#[derive(Default)]
++pub struct TemplateCache(OnceCell<Option<Unit>>);
++
++impl TemplateCache {
++    pub fn get(&self, code: &[KOp]) -> Option<&Unit> {
++        self.0.get_or_init(|| compile(code)).as_ref()
++    }
++}
++
++impl Clone for TemplateCache {
++    fn clone(&self) -> Self {
++        Self::default()
++    }
++}
++
++impl std::fmt::Debug for TemplateCache {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.write_str("TemplateCache")
++    }
++}
++
++fn slot(r: u16) -> u32 {
++    (r as usize & KWIN_MASK) as u32
++}
++
++fn arith_of(kind: ArithKind) -> Option<Arith> {
++    match kind {
++        ArithKind::Sub => Some(Arith::Sub),
++        ArithKind::Mul => Some(Arith::Mul),
++        ArithKind::Div => Some(Arith::Div),
++        _ => None,
++    }
++}
++
++struct Emit {
++    a: Asm,
++    /// one label per kernel pc, plus one past the end
++    labels: Vec<Label>,
++    /// out-of-line `spend; jz poll; jmp target` for conditional back-edges
++    stubs: Vec<(Label, u16)>,
++    /// poll exits, one per distinct back-edge target
++    polls: Vec<(u16, Label)>,
++}
++
++impl Emit {
++    fn poll(&mut self, t: u16) -> Label {
++        if let Some(&(_, l)) = self.polls.iter().find(|(pt, _)| *pt == t) {
++            return l;
++        }
++        let l = self.a.label();
++        self.polls.push((t, l));
++        l
++    }
++
++    /// Unconditional jump from `pc` to kernel pc `t`.
++    fn jump(&mut self, pc: usize, t: u16) {
++        if t as usize <= pc {
++            let poll = self.poll(t);
++            self.a.spend();
++            self.a.jcc(Cc::E, poll);
++        }
++        self.a.jmp(self.labels[t as usize]);
++    }
++
++    /// Where a conditional branch from `pc` to `t` should jump.
++    fn dest(&mut self, pc: usize, t: u16) -> Label {
++        if t as usize <= pc {
++            let l = self.a.label();
++            self.stubs.push((l, t));
++            l
++        } else {
++            self.labels[t as usize]
++        }
++    }
++
++    /// `xmm0 = a`, `xmm1 = b` are loaded; branch to `t` when
++    /// `cmp(a, b) == if_true`, with IEEE unordered semantics (every
++    /// comparison with NaN is false except `!=`).
++    fn cond(&mut self, pc: usize, cmp: CmpOp, if_true: bool, t: u16) {
++        let d = self.dest(pc, t);
++        let a = &mut self.a;
++        match cmp {
++            CmpOp::Lt | CmpOp::Le => a.cmp10(),
++            _ => a.cmp01(),
++        }
++        match (cmp, if_true) {
++            (CmpOp::Lt | CmpOp::Gt, true) => a.jcc(Cc::A, d),
++            (CmpOp::Lt | CmpOp::Gt, false) => a.jcc(Cc::Be, d),
++            (CmpOp::Le | CmpOp::Ge, true) => a.jcc(Cc::Ae, d),
++            (CmpOp::Le | CmpOp::Ge, false) => a.jcc(Cc::B, d),
++            (CmpOp::Eq | CmpOp::StrictEq, true) | (CmpOp::Ne | CmpOp::StrictNe, false) => {
++                let skip = a.label();
++                a.jcc(Cc::P, skip);
++                a.jcc(Cc::E, d);
++                a.bind(skip);
++            }
++            (CmpOp::Eq | CmpOp::StrictEq, false) | (CmpOp::Ne | CmpOp::StrictNe, true) => {
++                a.jcc(Cc::Ne, d);
++                a.jcc(Cc::P, d);
++            }
++        }
++    }
++}
++
++/// Translate `code` and load it. `None` when nothing in it is worth
++/// running natively, a target is malformed, or the loader declines.
++pub fn compile(code: &[KOp]) -> Option<Unit> {
++    let n = code.len();
++    if n == 0 || n > u16::MAX as usize {
++        return None;
++    }
++    let in_range = |t: u16| (t as usize) < n;
++    let mut a = Asm::new();
++    let labels: Vec<Label> = (0..=n).map(|_| a.label()).collect();
++    let mut e = Emit {
++        a,
++        labels,
++        stubs: Vec::new(),
++        polls: Vec::new(),
++    };
++    // Entry dispatch: re-entry after a poll lands on a back-edge target.
++    let mut entries: Vec<u16> = Vec::new();
++    for (pc, op) in code.iter().enumerate() {
++        let t = match *op {
++            KOp::Br { target }
++            | KOp::AddKBr { target, .. }
++            | KOp::BrCmp { target, .. }
++            | KOp::BrCmpK { target, .. } => target,
++            _ => continue,
++        };
++        if !in_range(t) {
++            return None;
++        }
++        if t as usize <= pc && t != 0 && !entries.contains(&t) {
++            entries.push(t);
++        }
++    }
++    for &t in &entries {
++        e.a.cmp_entry(t as u32);
++        e.a.jcc(Cc::E, e.labels[t as usize]);
++    }
++    let mut native_ops = 0usize;
++    for (pc, op) in code.iter().enumerate() {
++        e.a.bind(e.labels[pc]);
++        native_ops += 1;
++        match *op {
++            KOp::Mov { dst, src } => {
++                e.a.load0(slot(src));
++                e.a.store0(slot(dst));
++            }
++            KOp::Mov2 { d1, s1, d2, s2 } => {
++                e.a.load0(slot(s1));
++                e.a.store0(slot(d1));
++                e.a.load0(slot(s2));
++                e.a.store0(slot(d2));
++                // skip the landing-pad copy of the second op
++                e.a.jmp(e.labels[(pc + 2).min(n)]);
++            }
++            KOp::Const { dst, k } => {
++                e.a.const0(k);
++                e.a.store0(slot(dst));
++            }
++            KOp::Add { dst, a, b } => {
++                e.a.load0(slot(a));
++                e.a.load1(slot(b));
++                e.a.arith(Arith::Add);
++                e.a.store0(slot(dst));
++            }
++            KOp::AddK { dst, a, k } => {
++                e.a.load0(slot(a));
++                e.a.const1(k);
++                e.a.arith(Arith::Add);
++                e.a.store0(slot(dst));
++            }
++            KOp::AddKBr { dst, a, k, target } => {
++                e.a.load0(slot(a));
++                e.a.const1(k);
++                e.a.arith(Arith::Add);
++                e.a.store0(slot(dst));
++                e.jump(pc, target);
++            }
++            KOp::Arith { kind, dst, a, b } if arith_of(kind).is_some() => {
++                e.a.load0(slot(a));
++                e.a.load1(slot(b));
++                e.a.arith(arith_of(kind)?);
++                e.a.store0(slot(dst));
++            }
++            KOp::ArithK { kind, dst, a, k } if arith_of(kind).is_some() => {
++                e.a.load0(slot(a));
++                e.a.const1(k);
++                e.a.arith(arith_of(kind)?);
++                e.a.store0(slot(dst));
++            }
++            KOp::ArithAdd {
++                kind,
++                dst,
++                a,
++                b,
++                d2,
++                a2,
++                b2,
++            } if arith_of(kind).is_some() => {
++                e.a.load0(slot(a));
++                e.a.load1(slot(b));
++                e.a.arith(arith_of(kind)?);
++                e.a.store0(slot(dst));
++                e.a.load0(slot(a2));
++                e.a.load1(slot(b2));
++                e.a.arith(Arith::Add);
++                e.a.store0(slot(d2));
++                e.a.jmp(e.labels[(pc + 2).min(n)]);
++            }
++            KOp::ArithKAdd {
++                kind,
++                dst,
++                a,
++                k,
++                d2,
++                a2,
++                b2,
++            } if arith_of(kind).is_some() => {
++                e.a.load0(slot(a));
++                e.a.const1(k);
++                e.a.arith(arith_of(kind)?);
++                e.a.store0(slot(dst));
++                e.a.load0(slot(a2));
++                e.a.load1(slot(b2));
++                e.a.arith(Arith::Add);
++                e.a.store0(slot(d2));
++                e.a.jmp(e.labels[(pc + 2).min(n)]);
++            }
++            KOp::Br { target } => e.jump(pc, target),
++            KOp::BrCmp {
++                cmp,
++                a,
++                b,
++                if_true,
++                target,
++            } => {
++                e.a.load0(slot(a));
++                e.a.load1(slot(b));
++                e.cond(pc, cmp, if_true, target);
++            }
++            KOp::BrCmpK {
++                cmp,
++                a,
++                k,
++                if_true,
++                target,
++            } => {
++                e.a.load0(slot(a));
++                e.a.const1(k);
++                e.cond(pc, cmp, if_true, target);
++            }
++            // Everything else — element access, calls, `Exit` — hands
++            // control back to the kernel interpreter at this op.
++            _ => {
++                native_ops -= 1;
++                e.a.ret_imm(pc as u32);
++            }
++        }
++    }
++    if native_ops == 0 {
++        return None;
++    }
++    // Falling past the last op reports pc == len, exactly where the
++    // interpreter loop would be.
++    e.a.bind(e.labels[n]);
++    e.a.ret_imm(n as u32);
++    for (l, t) in std::mem::take(&mut e.stubs) {
++        let poll = e.poll(t);
++        e.a.bind(l);
++        e.a.spend();
++        e.a.jcc(Cc::E, poll);
++        e.a.jmp(e.labels[t as usize]);
++    }
++    for (t, l) in std::mem::take(&mut e.polls) {
++        e.a.bind(l);
++        e.a.ret_imm(POLL | t as u32);
++    }
++    Unit::new(&e.a.finish()?, KWIN)
++}
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index ee68ad1..8e2a82a 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -534,6 +534,10 @@ pub struct Vm {
+     /// guard and exit materialization; everything else is unchanged.
+     #[cfg(feature = "jit")]
+     pub jit_enabled: bool,
++    /// Switch for the template native tier (`native` feature; see
++    /// `crate::native`). ON by default when the feature is compiled in.
++    #[cfg(feature = "native")]
++    pub native_enabled: bool,
+     pub(crate) kernel_regs: Vec<f64>,
+     /// Scratch cache of the array-base objects for the active kernel (see
+     /// `kernel_regs`); cleared after every activation so the pool never
+@@ -656,6 +660,8 @@ impl Vm {
+             stack_frame_pool: Vec::new(),
+             #[cfg(feature = "jit")]
+             jit_enabled: false,
++            #[cfg(feature = "native")]
++            native_enabled: true,
+             kernel_regs: Vec::new(),
+             kernel_objs: Vec::new(),
+             kernel_prop_slots: Vec::new(),
+diff --git a/crates/chidori-js/tests/native_tier.rs b/crates/chidori-js/tests/native_tier.rs
+new file mode 100644
+index 0000000..15f0800
+--- /dev/null
++++ b/crates/chidori-js/tests/native_tier.rs
+@@ -0,0 +1,136 @@
++//! Differential tests for the template native tier (`src/native.rs`,
++//! `native` feature). The tier is a pure performance side effect: every
++//! program must produce the same console output, completion value and
++//! thrown error with `Vm::native_enabled` on and off.
++
++#![cfg(feature = "native")]
++
++use std::rc::Rc;
++
++use chidori_js::compiler::compile_script;
++use chidori_js::{Engine, Value};
++
++/// Run `src` inside a function (so its bindings kernelize) with the tier on
++/// or off and capture what a program can observe.
++fn run(src: &str, native: bool) -> (bool, Vec<String>, String) {
++    let mut e = Engine::new();
++    e.vm.native_enabled = native;
++    let wrapped = format!("(function () {{ {src} }})();");
++    match e.eval(&wrapped) {
++        Ok(v) => (true, e.console().to_vec(), e.vm.to_string_lossy(&v)),
++        Err(err) => (false, e.console().to_vec(), err),
++    }
++}
++
++fn same(src: &str) {
++    let on = run(src, true);
++    let off = run(src, false);
++    assert_eq!(on, off, "tier changed behaviour for:\n{src}");
++    assert!(on.0, "program failed: {}", on.2);
++}
++
++#[test]
++fn accumulation_loops() {
++    same("let s = 0; for (let i = 0; i < 100000; i++) { s = s + i * 0.5; } return s;");
++    same("let s = 0, x = 3; for (let i = 0; i < 5000; i++) { s = s + i / x - i * x; } return s;");
++    same("let a = 1, b = 1; for (let i = 0; i < 80; i++) { const t = a + b; a = b; b = t; } return b;");
++}
++
++#[test]
++fn nested_loops_and_breaks() {
++    same(
++        "let inside = 0;
++         for (let py = 0; py < 40; py++) { for (let px = 0; px < 40; px++) {
++           const x0 = px / 20 - 1.5, y0 = py / 20 - 1.0; let x = 0, y = 0, it = 0;
++           while (it < 60) { const xx = x * x, yy = y * y; if (xx + yy > 4) break;
++             y = 2 * x * y + y0; x = xx - yy + x0; it = it + 1; }
++           if (it === 60) inside = inside + 1; } }
++         return inside;",
++    );
++}
++
++/// Every comparison, both polarities, with NaN, ±0 and infinities on
++/// either side.
++#[test]
++fn comparisons_with_special_values() {
++    for cmp in ["<", "<=", ">", ">=", "===", "!==", "==", "!="] {
++        for v in ["0 / 0", "-0", "0", "1 / 0", "-1 / 0", "1500", "1500.5"] {
++            same(&format!(
++                "let q = {v}, t = 0, f = 0;
++                 for (let i = 0; i < 3000; i++) {{
++                   if (q {cmp} i) t = t + 1; else f = f + 1;
++                   if (i {cmp} q) t = t + 3; else f = f + 3;
++                   if (!(q {cmp} 1500)) f = f + 7;
++                 }}
++                 return t + ':' + f;"
++            ));
++        }
++    }
++}
++
++#[test]
++fn special_results() {
++    same("let s = 1; for (let i = 0; i < 2000; i++) { s = s * 1.7; } return s;");
++    same("let s = 1; for (let i = 0; i < 2000; i++) { s = s / 1.7; } return 1 / s;");
++    same("let s = 0, z = 0; for (let i = 0; i < 300; i++) { z = z * -1; s = s + 1 / z; } return s + ':' + 1 / z;");
++    same("let s = 5; for (let i = 0; i < 300; i++) { s = s - s / 0; } return s;");
++}
++
++/// Loops that leave native code mid-body (element access, calls, `%`) and
++/// continue on the interpreter tier.
++#[test]
++fn exits_to_the_interpreter() {
++    same("const a = [1, 2, 3, 4]; let s = 0; for (let i = 0; i < 4000; i++) { s = s + a[i % 4] * i; } return s;");
++    same("let s = 0; for (let i = 0; i < 4000; i++) { s = (s + i * 3) % 1000003; } return s;");
++    same("let s = 0; for (let i = 0; i < 4000; i++) { s = s + Math.sqrt(i) - (i | 0); } return s;");
++    same("let s = ''; for (let i = 0; i < 300; i++) { s = s + i; } return s.length;");
++}
++
++/// A long loop crosses many poll returns and re-entries.
++#[test]
++fn long_loop_crosses_polls() {
++    same("let s = 0; for (let i = 0; i < 3000000; i++) { if (i > 2999990) s = s + i; else s = s + 1; } return s;");
++}
++
++/// A native infinite loop must still unwind when the interrupt flag is set
++/// from another thread.
++#[test]
++fn native_loop_interrupts() {
++    let proto = Rc::new(
++        compile_script(
++            "(function () { let i = 0; for (;;) { i = i + 1; if (i > 1e300) i = 0; } })();",
++        )
++        .expect("compiles"),
++    );
++    let mut engine = Engine::new();
++    assert!(engine.vm.native_enabled);
++    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
++    engine.vm.interrupt = Some(flag.clone());
++    let setter = {
++        let flag = flag.clone();
++        std::thread::spawn(move || {
++            std::thread::sleep(std::time::Duration::from_millis(150));
++            flag.store(true, std::sync::atomic::Ordering::Relaxed);
++        })
++    };
++    let func = engine.vm.make_closure(proto, Vec::new());
++    let res = engine.vm.call(Value::Object(func), Value::Undefined, &[]);
++    setter.join().expect("setter thread");
++    let err = res.expect_err("interrupt must unwind the loop");
++    assert!(engine.vm.error_to_string(&err).contains("interrupted"));
++}
++
++/// With an op budget installed (every production run) kernels — and so
++/// this tier — stay off, and the count is exact either way.
++#[test]
++fn op_budget_is_unaffected() {
++    let src = "(function () { let s = 0; for (let i = 0; i < 50000; i++) { s = s + i * 0.5; } return s; })();";
++    let left = |native: bool| {
++        let mut e = Engine::new();
++        e.vm.native_enabled = native;
++        e.vm.op_budget = Some(10_000_000);
++        e.eval(src).expect("runs");
++        e.vm.op_budget
++    };
++    assert_eq!(left(true), left(false));
++}
+diff --git a/crates/chidori-native/Cargo.toml b/crates/chidori-native/Cargo.toml
+new file mode 100644
+index 0000000..eeadba0
+--- /dev/null
++++ b/crates/chidori-native/Cargo.toml
+@@ -0,0 +1,15 @@
++[package]
++name = "chidori-native"
++version = "0.5.0"
++edition = "2021"
++rust-version = "1.95"
++license = "Apache-2.0"
++repository.workspace = true
++description = "Template machine code for chidori-js numeric kernels: safe emitter, safe checker, and the one small unsafe loader."
++publish = false
++
++[lints]
++workspace = true
++
++[target.'cfg(all(target_arch = "x86_64", target_os = "linux"))'.dependencies]
++libc = "0.2"
+diff --git a/crates/chidori-native/src/asm.rs b/crates/chidori-native/src/asm.rs
+new file mode 100644
+index 0000000..11afc61
+--- /dev/null
++++ b/crates/chidori-native/src/asm.rs
+@@ -0,0 +1,168 @@
++//! Safe emitter for the instruction templates [`crate::check`] accepts.
++//!
++//! Calling convention of emitted code (System V x86-64):
++//! `rdi` = register window (`*mut f64`), `rsi` = back-edge poll budget,
++//! `edx` = entry selector; result in `eax`. Scratch: `rax`, `xmm0`, `xmm1`.
++
++/// A jump target inside one [`Asm`] buffer.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Label(u32);
++
++/// The four arithmetic templates (`xmm0 = xmm0 <op> xmm1`).
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Arith {
++    Add,
++    Sub,
++    Mul,
++    Div,
++}
++
++/// Condition codes used after `ucomisd` (unsigned-style flags) or `sub`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Cc {
++    /// CF=1
++    B = 0x2,
++    /// CF=0
++    Ae = 0x3,
++    /// ZF=1
++    E = 0x4,
++    /// ZF=0
++    Ne = 0x5,
++    /// CF=1 or ZF=1
++    Be = 0x6,
++    /// CF=0 and ZF=0
++    A = 0x7,
++    /// PF=1 (unordered)
++    P = 0xA,
++    /// PF=0
++    Np = 0xB,
++}
++
++/// Byte buffer plus label bookkeeping. All methods append one template.
++#[derive(Default, Debug)]
++pub struct Asm {
++    buf: Vec<u8>,
++    labels: Vec<Option<u32>>,
++    fixups: Vec<(usize, Label)>,
++}
++
++impl Asm {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    pub fn label(&mut self) -> Label {
++        self.labels.push(None);
++        Label(self.labels.len() as u32 - 1)
++    }
++
++    /// Bind `l` to the current position (the start of the next template).
++    pub fn bind(&mut self, l: Label) {
++        self.labels[l.0 as usize] = Some(self.buf.len() as u32);
++    }
++
++    fn disp(&mut self, slot: u32) {
++        self.buf.extend_from_slice(&(slot * 8).to_le_bytes());
++    }
++
++    /// `movsd xmm0, [rdi + slot*8]`
++    pub fn load0(&mut self, slot: u32) {
++        self.buf.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x87]);
++        self.disp(slot);
++    }
++
++    /// `movsd xmm1, [rdi + slot*8]`
++    pub fn load1(&mut self, slot: u32) {
++        self.buf.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8F]);
++        self.disp(slot);
++    }
++
++    /// `movsd [rdi + slot*8], xmm0`
++    pub fn store0(&mut self, slot: u32) {
++        self.buf.extend_from_slice(&[0xF2, 0x0F, 0x11, 0x87]);
++        self.disp(slot);
++    }
++
++    /// `xmm0 = xmm0 <op> xmm1`
++    pub fn arith(&mut self, op: Arith) {
++        let b = match op {
++            Arith::Add => 0x58,
++            Arith::Sub => 0x5C,
++            Arith::Mul => 0x59,
++            Arith::Div => 0x5E,
++        };
++        self.buf.extend_from_slice(&[0xF2, 0x0F, b, 0xC1]);
++    }
++
++    fn imm_rax(&mut self, k: f64) {
++        self.buf.extend_from_slice(&[0x48, 0xB8]);
++        self.buf.extend_from_slice(&k.to_bits().to_le_bytes());
++    }
++
++    /// `xmm0 = k` (`mov rax, imm64; movq xmm0, rax`)
++    pub fn const0(&mut self, k: f64) {
++        self.imm_rax(k);
++        self.buf.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]);
++    }
++
++    /// `xmm1 = k`
++    pub fn const1(&mut self, k: f64) {
++        self.imm_rax(k);
++        self.buf.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
++    }
++
++    /// `ucomisd xmm0, xmm1` — flags describe `xmm0 ? xmm1`.
++    pub fn cmp01(&mut self) {
++        self.buf.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC1]);
++    }
++
++    /// `ucomisd xmm1, xmm0` — flags describe `xmm1 ? xmm0`.
++    pub fn cmp10(&mut self) {
++        self.buf.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC8]);
++    }
++
++    fn rel32(&mut self, l: Label) {
++        self.fixups.push((self.buf.len(), l));
++        self.buf.extend_from_slice(&[0; 4]);
++    }
++
++    /// `jcc rel32`
++    pub fn jcc(&mut self, cc: Cc, l: Label) {
++        self.buf.extend_from_slice(&[0x0F, 0x80 | cc as u8]);
++        self.rel32(l);
++    }
++
++    /// `jmp rel32`
++    pub fn jmp(&mut self, l: Label) {
++        self.buf.push(0xE9);
++        self.rel32(l);
++    }
++
++    /// `sub rsi, 1` — spend one unit of poll budget (sets ZF at zero).
++    pub fn spend(&mut self) {
++        self.buf.extend_from_slice(&[0x48, 0x83, 0xEE, 0x01]);
++    }
++
++    /// `mov eax, imm32; ret`
++    pub fn ret_imm(&mut self, v: u32) {
++        self.buf.push(0xB8);
++        self.buf.extend_from_slice(&v.to_le_bytes());
++        self.buf.push(0xC3);
++    }
++
++    /// `cmp edx, imm32` — entry selector test.
++    pub fn cmp_entry(&mut self, v: u32) {
++        self.buf.extend_from_slice(&[0x81, 0xFA]);
++        self.buf.extend_from_slice(&v.to_le_bytes());
++    }
++
++    /// Resolve labels. `None` if a used label was never bound.
++    pub fn finish(mut self) -> Option<Vec<u8>> {
++        for &(at, l) in &self.fixups {
++            let target = self.labels[l.0 as usize]? as i64;
++            let rel = i32::try_from(target - (at as i64 + 4)).ok()?;
++            self.buf[at..at + 4].copy_from_slice(&rel.to_le_bytes());
++        }
++        Some(self.buf)
++    }
++}
+diff --git a/crates/chidori-native/src/check.rs b/crates/chidori-native/src/check.rs
+new file mode 100644
+index 0000000..e500e71
+--- /dev/null
++++ b/crates/chidori-native/src/check.rs
+@@ -0,0 +1,256 @@
++//! The checker: the trusted, safe gate in front of the loader.
++//!
++//! It knows nothing about kernels or JavaScript. It accepts a byte buffer
++//! only if, decoded linearly from offset 0, it is a sequence of the
++//! templates below and the control-flow rules hold. Anything else —
++//! including a correct program written with different encodings — is
++//! rejected.
++
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum CheckError {
++    Empty,
++    /// No template matches at this offset.
++    UnknownInstruction(usize),
++    /// Memory operand is not an aligned slot inside the window.
++    WindowAccess(usize),
++    /// Jump target is not the start of an instruction in the buffer.
++    JumpTarget(usize),
++    /// Backward jump that does not spend poll budget first.
++    UnpolledBackEdge(usize),
++    /// The last instruction can fall off the end of the buffer.
++    FallsOffEnd,
++}
++
++#[derive(Clone, Copy, PartialEq, Eq)]
++enum Kind {
++    Plain,
++    Spend,
++    /// conditional jump (target offset, is `jz`)
++    Jcc(usize, bool),
++    Jmp(usize),
++    Ret,
++}
++
++fn u32_at(code: &[u8], at: usize) -> Option<u32> {
++    Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
++}
++
++/// Decode one template at `at`: its length and kind.
++fn decode(code: &[u8], at: usize, slots: usize) -> Result<(usize, Kind), CheckError> {
++    let unknown = CheckError::UnknownInstruction(at);
++    let rest = &code[at..];
++    let jump = |len: usize| -> Result<usize, CheckError> {
++        let rel = u32_at(code, at + len - 4).ok_or(unknown)? as i32 as i64;
++        usize::try_from(at as i64 + len as i64 + rel).map_err(|_| CheckError::JumpTarget(at))
++    };
++    match rest {
++        // movsd xmm0|xmm1, [rdi+disp32]  /  movsd [rdi+disp32], xmm0
++        [0xF2, 0x0F, 0x10, 0x87 | 0x8F, ..] | [0xF2, 0x0F, 0x11, 0x87, ..] => {
++            let d = u32_at(code, at + 4).ok_or(unknown)? as usize;
++            if !d.is_multiple_of(8) || d / 8 >= slots {
++                return Err(CheckError::WindowAccess(at));
++            }
++            Ok((8, Kind::Plain))
++        }
++        // addsd / mulsd / subsd / divsd xmm0, xmm1
++        [0xF2, 0x0F, 0x58 | 0x59 | 0x5C | 0x5E, 0xC1, ..] => Ok((4, Kind::Plain)),
++        // mov rax, imm64
++        [0x48, 0xB8, ..] if rest.len() >= 10 => Ok((10, Kind::Plain)),
++        // movq xmm0|xmm1, rax
++        [0x66, 0x48, 0x0F, 0x6E, 0xC0 | 0xC8, ..] => Ok((5, Kind::Plain)),
++        // ucomisd xmm0, xmm1  /  ucomisd xmm1, xmm0
++        [0x66, 0x0F, 0x2E, 0xC1 | 0xC8, ..] => Ok((4, Kind::Plain)),
++        // sub rsi, 1
++        [0x48, 0x83, 0xEE, 0x01, ..] => Ok((4, Kind::Spend)),
++        // cmp edx, imm32
++        [0x81, 0xFA, ..] if rest.len() >= 6 => Ok((6, Kind::Plain)),
++        // mov eax, imm32
++        [0xB8, ..] if rest.len() >= 5 => Ok((5, Kind::Plain)),
++        // jcc rel32 (b, ae, e, ne, be, a, p, np)
++        [0x0F, cc @ (0x82..=0x87 | 0x8A | 0x8B), ..] if rest.len() >= 6 => {
++            Ok((6, Kind::Jcc(jump(6)?, *cc == 0x84)))
++        }
++        // jmp rel32
++        [0xE9, ..] if rest.len() >= 5 => Ok((5, Kind::Jmp(jump(5)?))),
++        [0xC3, ..] => Ok((1, Kind::Ret)),
++        _ => Err(unknown),
++    }
++}
++
++/// Accept `code` for a window of `slots` f64 registers, or say why not.
++pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
++    if code.is_empty() {
++        return Err(CheckError::Empty);
++    }
++    let mut starts = vec![false; code.len()];
++    let mut insns: Vec<(usize, Kind)> = Vec::new();
++    let mut at = 0;
++    while at < code.len() {
++        let (len, kind) = decode(code, at, slots)?;
++        starts[at] = true;
++        insns.push((at, kind));
++        at += len;
++    }
++    for (i, &(at, kind)) in insns.iter().enumerate() {
++        let target = match kind {
++            Kind::Jcc(t, _) | Kind::Jmp(t) => t,
++            _ => continue,
++        };
++        if !starts.get(target).copied().unwrap_or(false) {
++            return Err(CheckError::JumpTarget(at));
++        }
++        if target <= at {
++            // A backward jump must be `sub rsi,1; jz <forward>; jmp <back>`:
++            // each one spends budget, and at zero control leaves forward.
++            let polled = matches!(kind, Kind::Jmp(_))
++                && i >= 2
++                && insns[i - 2].1 == Kind::Spend
++                && matches!(insns[i - 1], (jz_at, Kind::Jcc(t, true)) if t > jz_at)
++                // nothing may jump between the spend and the back jump
++                && !insns.iter().any(|&(_, k)| {
++                    matches!(k, Kind::Jcc(t, _) | Kind::Jmp(t) if t == insns[i - 1].0 || t == at)
++                });
++            if !polled {
++                return Err(CheckError::UnpolledBackEdge(at));
++            }
++        }
++    }
++    match insns.last() {
++        Some((_, Kind::Ret | Kind::Jmp(_))) => Ok(()),
++        _ => Err(CheckError::FallsOffEnd),
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::asm::{Arith, Asm, Cc};
++
++    fn counting_loop() -> Asm {
++        // w[0] += w[1] until w[0] >= w[2]
++        let mut a = Asm::new();
++        let (top, out, poll) = (a.label(), a.label(), a.label());
++        a.bind(top);
++        a.load0(0);
++        a.load1(2);
++        a.cmp01();
++        a.jcc(Cc::Ae, out);
++        a.load1(1);
++        a.arith(Arith::Add);
++        a.store0(0);
++        a.spend();
++        a.jcc(Cc::E, poll);
++        a.jmp(top);
++        a.bind(out);
++        a.ret_imm(7);
++        a.bind(poll);
++        a.ret_imm(0x8000_0000);
++        a
++    }
++
++    #[test]
++    fn accepts_emitter_output() {
++        let code = counting_loop().finish().unwrap();
++        assert_eq!(check(&code, 3), Ok(()));
++    }
++
++    #[test]
++    fn rejects_out_of_window_and_unaligned() {
++        let code = counting_loop().finish().unwrap();
++        assert!(matches!(check(&code, 2), Err(CheckError::WindowAccess(_))));
++        let mut bad = code.clone();
++        bad[4] = 4; // disp 4: inside the window but not a slot
++        assert!(matches!(check(&bad, 3), Err(CheckError::WindowAccess(0))));
++    }
++
++    #[test]
++    fn rejects_unknown_bytes() {
++        // push rbp ; ret
++        assert_eq!(
++            check(&[0x55, 0xC3], 4),
++            Err(CheckError::UnknownInstruction(0))
++        );
++        // syscall
++        assert_eq!(
++            check(&[0x0F, 0x05], 4),
++            Err(CheckError::UnknownInstruction(0))
++        );
++        // movsd through rsi instead of rdi
++        let bad = [0xF2, 0x0F, 0x10, 0x86, 0, 0, 0, 0, 0xC3];
++        assert_eq!(check(&bad, 4), Err(CheckError::UnknownInstruction(0)));
++        assert_eq!(check(&[], 4), Err(CheckError::Empty));
++    }
++
++    #[test]
++    fn rejects_jump_into_an_instruction() {
++        // jmp +2 lands inside the imm of `mov eax, imm32`
++        let code = [0xE9, 2, 0, 0, 0, 0xB8, 0xC3, 0xC3, 0xC3, 0xC3, 0xC3];
++        assert_eq!(check(&code, 4), Err(CheckError::JumpTarget(0)));
++        // jmp past the end
++        let code = [0xE9, 9, 0, 0, 0, 0xC3];
++        assert_eq!(check(&code, 4), Err(CheckError::JumpTarget(0)));
++    }
++
++    #[test]
++    fn rejects_unpolled_back_edges() {
++        // bare `jmp self`
++        assert_eq!(
++            check(&[0xE9, 0xFB, 0xFF, 0xFF, 0xFF], 4),
++            Err(CheckError::UnpolledBackEdge(0))
++        );
++        // backward conditional jump
++        let mut a = Asm::new();
++        let top = a.label();
++        a.bind(top);
++        a.cmp01();
++        a.jcc(Cc::A, top);
++        a.ret_imm(0);
++        assert!(matches!(
++            check(&a.finish().unwrap(), 4),
++            Err(CheckError::UnpolledBackEdge(_))
++        ));
++        // a jump that skips the spend and lands on the back jump
++        let mut a = Asm::new();
++        let (top, back, poll) = (a.label(), a.label(), a.label());
++        a.bind(top);
++        a.cmp01();
++        a.jcc(Cc::A, back);
++        a.spend();
++        a.jcc(Cc::E, poll);
++        a.bind(back);
++        a.jmp(top);
++        a.bind(poll);
++        a.ret_imm(0);
++        assert!(matches!(
++            check(&a.finish().unwrap(), 4),
++            Err(CheckError::UnpolledBackEdge(_))
++        ));
++    }
++
++    #[test]
++    fn rejects_falling_off_the_end() {
++        let mut a = Asm::new();
++        a.load0(0);
++        a.store0(1);
++        assert_eq!(check(&a.finish().unwrap(), 4), Err(CheckError::FallsOffEnd));
++    }
++
++    /// Flip every byte of a valid program to every value: the checker must
++    /// never panic, and (run under the loader's tests) whatever it accepts
++    /// must still obey the rules by construction.
++    #[test]
++    fn mutation_never_panics() {
++        let code = counting_loop().finish().unwrap();
++        let mut accepted = 0u32;
++        for i in 0..code.len() {
++            for v in 0..=255u8 {
++                let mut m = code.clone();
++                m[i] = v;
++                if check(&m, 3).is_ok() {
++                    accepted += 1;
++                }
++            }
++        }
++        assert!(accepted >= code.len() as u32); // the identity mutations
++    }
++}
+diff --git a/crates/chidori-native/src/lib.rs b/crates/chidori-native/src/lib.rs
+new file mode 100644
+index 0000000..1f2015b
+--- /dev/null
++++ b/crates/chidori-native/src/lib.rs
+@@ -0,0 +1,32 @@
++//! Template machine code for `chidori-js` numeric kernels (design phase 3a).
++//!
++//! Three parts, in order of trust:
++//!
++//! - [`asm`] — a SAFE emitter for a fixed set of x86-64 instruction
++//!   templates. It only appends bytes to a `Vec<u8>`; a bug here cannot
++//!   break memory safety because nothing it produces runs unchecked.
++//! - [`check`] — a SAFE checker. It decodes a byte buffer from offset 0 and
++//!   accepts it only if every instruction is one of the known templates,
++//!   every memory access is an 8-byte slot inside the register window,
++//!   every jump lands on an instruction boundary inside the buffer, every
++//!   backward jump first spends one unit of the poll budget, and control
++//!   cannot run off the end. This is the trusted part, and it is small
++//!   enough to read in one sitting.
++//! - [`load`] — the ONLY `unsafe` code: map pages, copy checked bytes, flip
++//!   them to read+execute, call them. It refuses anything [`check`] has not
++//!   accepted, so the safe API cannot run unchecked bytes.
++//!
++//! What the checker's rules buy, stated as the property the loader relies
++//! on: accepted code reads and writes only `window[0..slots]`, touches only
++//! `rax`, `rsi`, `xmm0`, `xmm1` and flags (all caller-saved), uses no stack
++//! besides the final `ret`, and returns after at most
++//! `budget × code length` instructions.
++#![deny(unsafe_code)]
++
++pub mod asm;
++pub mod check;
++pub mod load;
++
++pub use asm::{Arith, Asm, Cc, Label};
++pub use check::{check, CheckError};
++pub use load::Unit;
+diff --git a/crates/chidori-native/src/load.rs b/crates/chidori-native/src/load.rs
+new file mode 100644
+index 0000000..ce44975
+--- /dev/null
++++ b/crates/chidori-native/src/load.rs
+@@ -0,0 +1,159 @@
++//! The loader: the only `unsafe` in the tier.
++//!
++//! [`Unit::new`] runs [`crate::check`] itself, so there is no safe way to
++//! execute bytes the checker has not accepted. On targets other than
++//! x86-64 Linux it always declines.
++
++#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
++#[allow(unsafe_code)]
++mod imp {
++    /// Checked machine code mapped read+execute.
++    #[derive(Debug)]
++    pub struct Unit {
++        ptr: *mut libc::c_void,
++        map_len: usize,
++        slots: usize,
++    }
++
++    impl Unit {
++        /// Check `code` against a window of `slots` registers and map it.
++        /// `None` if the checker rejects it or the OS refuses the mapping.
++        pub fn new(code: &[u8], slots: usize) -> Option<Unit> {
++            crate::check(code, slots).ok()?;
++            let map_len = code.len().next_multiple_of(4096);
++            // SAFETY: a fresh private anonymous mapping; no existing memory
++            // is affected. The result is checked against MAP_FAILED.
++            let ptr = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    map_len,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                    -1,
++                    0,
++                )
++            };
++            if ptr == libc::MAP_FAILED {
++                return None;
++            }
++            // SAFETY: `ptr` is a live writable mapping of `map_len >=
++            // code.len()` bytes that nothing else references.
++            unsafe { std::ptr::copy_nonoverlapping(code.as_ptr(), ptr.cast::<u8>(), code.len()) };
++            // SAFETY: `ptr`/`map_len` are exactly the mapping made above.
++            // After this the pages are never writable again (W^X).
++            if unsafe { libc::mprotect(ptr, map_len, libc::PROT_READ | libc::PROT_EXEC) } != 0 {
++                // SAFETY: unmapping the mapping made above, once.
++                unsafe { libc::munmap(ptr, map_len) };
++                return None;
++            }
++            Some(Unit {
++                ptr,
++                map_len,
++                slots,
++            })
++        }
++
++        /// Run from entry selector `entry` with `budget` backward jumps
++        /// allowed. Returns whatever the code left in `eax`; the caller
++        /// must treat that as an untrusted number.
++        pub fn run(&self, window: &mut [f64], entry: u32, budget: u64) -> u32 {
++            assert!(window.len() >= self.slots, "window smaller than checked");
++            assert!(budget >= 1, "zero budget would wrap");
++            // SAFETY: `self.ptr` holds bytes `check` accepted for `slots`
++            // registers: they read/write only `window[..slots]` (asserted
++            // in bounds above, exclusively borrowed for the call), clobber
++            // only caller-saved registers, use no stack beyond the return
++            // address, and return within `budget` backward jumps.
++            unsafe {
++                let f: unsafe extern "sysv64" fn(*mut f64, u64, u32) -> u32 =
++                    std::mem::transmute(self.ptr);
++                f(window.as_mut_ptr(), budget, entry)
++            }
++        }
++    }
++
++    impl Drop for Unit {
++        fn drop(&mut self) {
++            // SAFETY: the mapping made in `new`, unmapped exactly once; no
++            // call into it can be live because `run` borrows `self`.
++            unsafe { libc::munmap(self.ptr, self.map_len) };
++        }
++    }
++}
++
++#[cfg(not(all(target_arch = "x86_64", target_os = "linux")))]
++mod imp {
++    /// Unsupported target: never constructed.
++    #[derive(Debug)]
++    pub struct Unit(std::convert::Infallible);
++
++    impl Unit {
++        pub fn new(_code: &[u8], _slots: usize) -> Option<Unit> {
++            None
++        }
++
++        pub fn run(&self, _window: &mut [f64], _entry: u32, _budget: u64) -> u32 {
++            match self.0 {}
++        }
++    }
++}
++
++pub use imp::Unit;
++
++#[cfg(all(test, target_arch = "x86_64", target_os = "linux"))]
++mod tests {
++    use super::Unit;
++    use crate::asm::{Arith, Asm, Cc};
++
++    #[test]
++    fn runs_a_counting_loop_and_polls() {
++        let mut a = Asm::new();
++        let (top, out, poll) = (a.label(), a.label(), a.label());
++        a.bind(top);
++        a.load0(0);
++        a.load1(2);
++        a.cmp01();
++        a.jcc(Cc::Ae, out);
++        a.load1(1);
++        a.arith(Arith::Add);
++        a.store0(0);
++        a.spend();
++        a.jcc(Cc::E, poll);
++        a.jmp(top);
++        a.bind(out);
++        a.ret_imm(7);
++        a.bind(poll);
++        a.ret_imm(0x8000_0000);
++        let unit = Unit::new(&a.finish().unwrap(), 3).unwrap();
++
++        let mut w = [0.0, 1.5, 9.0];
++        assert_eq!(unit.run(&mut w, 0, 1000), 7);
++        assert_eq!(w[0], 9.0);
++
++        // Budget 4: four iterations, then the poll exit.
++        let mut w = [0.0, 1.0, 1e9];
++        assert_eq!(unit.run(&mut w, 0, 4), 0x8000_0000);
++        assert_eq!(w[0], 4.0);
++
++        // NaN bound: `w[0] >= NaN` is false, so only the budget stops it.
++        let mut w = [0.0, 1.0, f64::NAN];
++        assert_eq!(unit.run(&mut w, 0, 10), 0x8000_0000);
++        assert_eq!(w[0], 10.0);
++    }
++
++    #[test]
++    fn refuses_unchecked_bytes() {
++        assert!(Unit::new(&[0x0F, 0x05, 0xC3], 4).is_none()); // syscall
++        assert!(Unit::new(&[0xC3], 0).is_some());
++    }
++
++    #[test]
++    #[should_panic(expected = "window smaller")]
++    fn refuses_short_window() {
++        let mut a = Asm::new();
++        a.load0(3);
++        a.ret_imm(0);
++        let unit = Unit::new(&a.finish().unwrap(), 4).unwrap();
++        unit.run(&mut [0.0; 2], 0, 1);
++    }
++}
+-- 
+2.43.0
+
