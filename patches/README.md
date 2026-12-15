@@ -45,6 +45,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0036 | Design phase 2: a collection is due after twice the surviving objects have been allocated (was once) | Collections 10 → 8; median of six 3974 → 3827 ms; peak memory 157 → 167 MB in one measurement |
 | 0037 | Design phase 2: an object record is 128 bytes, cache-line aligned, with everything a property read needs in its first line | Median of eight 3786 → 3697 ms |
 | 0038 | Design phase 2: a global load is verified by the global object's shape instead of a key lookup that walked the shape chain | Six million loads 509 → 221 ms; full run about 1% (4076 → 4034 ms, median of six on a noisier machine) |
+| 0039 | Design phase 2: a Number local increments in place and every compare op decides Number against Number inline | Loops the kernel tier declines are about 35 ns per iteration cheaper; full run within noise (3912 → 3858 ms) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

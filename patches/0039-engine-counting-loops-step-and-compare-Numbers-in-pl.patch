@@ -1,0 +1,124 @@
+From 9ef8b3b145245b91bbd407624c2d8b94b77f0d8d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 04:47:28 +0000
+Subject: [PATCH] engine: counting loops step and compare Numbers in place
+
+Two paths every counting loop takes had no fast case in the register tier.
+An increment or decrement of a local went through the generic numeric
+conversion and arithmetic helpers, about 120 instructions. A relational
+compare against a constant, and every compare of two registers, called
+the generic compare out of line.
+
+A Number local now steps in place, and all four compare ops decide
+Number against Number inline.
+
+Per iteration of a loop that the kernel tier declines: `x = !o` 48 -> 14
+ns, a typeof test 63 -> 23 ns, an upvalue read 48 -> 11 ns. Console
+benchmark full run, median of six: 3912 -> 3858 ms (within noise).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 51 ++++++++++++++++++++++-------------
+ 1 file changed, 33 insertions(+), 18 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 1d588ae..4cdf742 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -9,6 +9,21 @@ use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN
+ use crate::value::*;
+ use crate::vm::*;
+ 
++/// Any comparison of two Numbers. The loose and strict forms agree on
++/// Numbers, and a NaN operand makes every ordering false, as IEEE compares
++/// already do.
++#[inline(always)]
++fn cmp_numbers(cmp: CmpOp, x: f64, y: f64) -> bool {
++    match cmp {
++        CmpOp::Eq | CmpOp::StrictEq => x == y,
++        CmpOp::Ne | CmpOp::StrictNe => x != y,
++        CmpOp::Lt => x < y,
++        CmpOp::Gt => x > y,
++        CmpOp::Le => x <= y,
++        CmpOp::Ge => x >= y,
++    }
++}
++
+ /// What [`Vm::call_direct_reg`] did with a call: ran it to completion, or
+ /// prepared the callee's frame for the register loop to run in place.
+ enum DirectCall {
+@@ -6108,6 +6123,14 @@ impl Vm {
+                         Value::put(slot, v);
+                     }
+                     ROp::InitLocalTdz { local } => wr!(*local, Value::Uninitialized),
++                    // The loop counter: a Number steps in place.
++                    ROp::IncLocal { local, dec }
++                        if matches!(regs[*local as usize & RM], Value::Number(_)) =>
++                    {
++                        if let Value::Number(n) = &mut regs[*local as usize & RM] {
++                            *n += if *dec { -1.0 } else { 1.0 };
++                        }
++                    }
+                     ROp::IncLocal { local, dec } => {
+                         let v = rd!(*local);
+                         if matches!(v, Value::Uninitialized) {
+@@ -6289,11 +6312,10 @@ impl Vm {
+                     // frames — it can reach this frame's CELLS, never its
+                     // locals — so the borrows are sound.
+                     ROp::Cmp { cmp, dst, a, b } => {
+-                        let r = tryv!(self.cmp_values(
+-                            *cmp,
+-                            &regs[*a as usize & RM],
+-                            &regs[*b as usize & RM]
+-                        ));
++                        let r = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
++                            (Value::Number(x), Value::Number(y)) => cmp_numbers(*cmp, *x, *y),
++                            (x, y) => tryv!(self.cmp_values(*cmp, x, y)),
++                        };
+                         wr!(*dst, Value::Bool(r));
+                     }
+                     // ---- control flow ----
+@@ -6357,11 +6379,10 @@ impl Vm {
+                         if_true,
+                         target,
+                     } => {
+-                        let r = tryv!(self.cmp_values(
+-                            *cmp,
+-                            &regs[*a as usize & RM],
+-                            &regs[*b as usize & RM]
+-                        ));
++                        let r = match (&regs[*a as usize & RM], &regs[*b as usize & RM]) {
++                            (Value::Number(x), Value::Number(y)) => cmp_numbers(*cmp, *x, *y),
++                            (x, y) => tryv!(self.cmp_values(*cmp, x, y)),
++                        };
+                         if r == *if_true {
+                             jump!(*target);
+                         }
+@@ -6408,8 +6429,7 @@ impl Vm {
+                         let r = match (*cmp, &regs[*a as usize & RM], &consts[*konst as usize]) {
+                             (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
+                             (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
+-                            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
+-                            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
++                            (c, Value::Number(x), Const::Number(k)) => cmp_numbers(c, *x, *k),
+                             (CmpOp::StrictEq, Value::String(_), Const::Number(_))
+                             | (CmpOp::StrictEq, Value::Number(_), Const::String(_)) => false,
+                             (CmpOp::StrictNe, Value::String(_), Const::Number(_))
+@@ -9667,12 +9687,7 @@ impl Vm {
+         Ok(match (cmp, a, &consts[konst as usize]) {
+             (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
+             (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
+-            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
+-            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
+-            (CmpOp::Lt, Value::Number(x), Const::Number(k)) => x < k,
+-            (CmpOp::Gt, Value::Number(x), Const::Number(k)) => x > k,
+-            (CmpOp::Le, Value::Number(x), Const::Number(k)) => x <= k,
+-            (CmpOp::Ge, Value::Number(x), Const::Number(k)) => x >= k,
++            (c, Value::Number(x), Const::Number(k)) => cmp_numbers(c, *x, *k),
+             _ => {
+                 let b = const_of(consts, konst);
+                 self.cmp_values(cmp, a, &b)?
+-- 
+2.43.0
+
