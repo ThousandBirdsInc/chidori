@@ -4981,6 +4981,27 @@ impl Vm {
         name: JsString,
         ic: Option<&crate::bytecode::IcEntry>,
     ) -> Result<Value, Value> {
+        let g = self.realm.global;
+        // Shape-verified hit: the global object still has the shape this
+        // site last resolved against, so the property sits at the cached
+        // slot. The site also recorded how many global lexicals existed
+        // then; they are only ever added, so an equal count means none has
+        // come to shadow this name since.
+        let lexicals = self.global_lexicals.len() as u32;
+        if let Some(ic) = ic {
+            if ic.proto_slot.get() == lexicals {
+                let b = g.borrow();
+                if b.own_shape().is_some_and(|s| ic.own_is(s)) {
+                    if let Some(Property {
+                        kind: PropertyKind::Data { value, .. },
+                        ..
+                    }) = b.own_prop_at(ic.own_slot.get() as usize)
+                    {
+                        return Ok(value.clone());
+                    }
+                }
+            }
+        }
         // Global lexicals (script-level let/const/class) shadow global-object
         // properties. The emptiness check keeps the hot path one branch.
         if !self.global_lexicals.is_empty() {
@@ -4995,18 +5016,19 @@ impl Vm {
                 return Ok(v);
             }
         }
-        let g = self.realm.global;
-        // Inline cache (key-verified slot hint; see `FuncProto::ic`):
-        // after the first resolution, a global read — above all a
-        // function resolving its own recursive self-reference — is one
-        // indexed load plus a pointer-equality key check, no hashing.
+        // Key-verified slot hint, for a global object in dictionary mode
+        // (a shaped one is answered above, or refilled below).
         if let Some(ic) = ic {
             let b = g.borrow();
-            if let Some((PropertyKey::Str(k), prop)) = b.own_get_index(ic.own_slot.get() as usize) {
-                if let PropertyKind::Data { value, .. } = &prop.kind {
-                    if k == &name {
-                        let v = value.clone();
-                        return Ok(v);
+            if b.own_shape().is_none() {
+                if let Some((PropertyKey::Str(k), prop)) =
+                    b.own_get_index(ic.own_slot.get() as usize)
+                {
+                    if let PropertyKind::Data { value, .. } = &prop.kind {
+                        if k == &name {
+                            let v = value.clone();
+                            return Ok(v);
+                        }
                     }
                 }
             }
@@ -5029,6 +5051,8 @@ impl Vm {
                 )) => {
                     if let Some(ic) = ic {
                         ic.own_slot.set(idx as u32);
+                        ic.set_own_shape(b.own_shape().cloned());
+                        ic.proto_slot.set(lexicals);
                     }
                     Some(value.clone())
                 }

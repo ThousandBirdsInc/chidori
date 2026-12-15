@@ -1066,3 +1066,35 @@ fn assignment_statements_store_directly() {
     assert_eq!(props, 2, "both property reads translate");
     assert_eq!((stores, movs), (0, 0), "each read writes the local itself");
 }
+
+/// A global load caches the global object's shape and slot. A lexical
+/// declared by a later script shadows the property, and a property that is
+/// deleted, replaced or redefined as an accessor must be seen as such.
+#[test]
+fn cached_global_loads_see_later_changes() {
+    let mut engine = Engine::new();
+    let mut eval = |src: &str| {
+        let v = engine.eval(src).expect("runs");
+        engine.vm.to_string_lossy(&v)
+    };
+    assert_eq!(
+        eval("globalThis.g = 1; function f() { return g; } f(); f(); f()"),
+        "1"
+    );
+    assert_eq!(eval("g = 2; f()"), "2");
+    assert_eq!(eval("var other = 0; f()"), "2");
+    assert_eq!(
+        eval("Object.defineProperty(globalThis, 'g', { get() { return 3; }, configurable: true }); f()"),
+        "3"
+    );
+    assert_eq!(eval("delete globalThis.g; globalThis.g = 4; f()"), "4");
+    assert_eq!(
+        eval("function h() { return Object; } h(); h(); typeof h()"),
+        "function"
+    );
+    assert_eq!(eval("let Object = 5; h()"), "5");
+    assert_eq!(
+        eval("delete globalThis.g; try { f() } catch (e) { e.name }"),
+        "ReferenceError"
+    );
+}
