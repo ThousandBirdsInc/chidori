@@ -64,6 +64,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0055 | Design phase 3b: arm64 emitter, checker and loader path for the native tier | Encodings equal LLVM's; 3,000 programs agree between arm64 (emulated) and x86-64 (native); ~120,000 mutants safe; cross-compiles; not run on arm64 hardware |
 | 0056 | Design phase 3b: written safety argument for the checker, in its module documentation (not machine-checked) | Documentation only; tests unchanged |
 | 0057 | Design phase 3b: the arm64 checker core is allocation-free and has a Kani proof harness | Every accepted program of up to 4 instructions proven safe on a separate processor model (504 s of solving); bound too small to include loops |
+| 0058 | Native-tier checker rejects stray budget decrements (both architectures) and negative x86-64 displacements; control-flow rules shared and linear-time | Two checker holes closed, each with a test that fails on the previous checker; a new engine test pins that real loop shapes still load |
+| 0059 | Design phase 3b: per-step Kani proofs of both checkers that cover loops | Safety and bounded return for any window size and budget; bounded in code length (16 bytes x86-64, 16 words arm64, 12 control-flow units) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
