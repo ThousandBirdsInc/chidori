@@ -1,0 +1,360 @@
+From f5c470e7bdc9c2e30f71cf14ae48949e3a82e471 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 01:58:17 +0000
+Subject: [PATCH] engine: compare against a constant, null or undefined in
+ place
+
+A compare whose right operand is a constant, null or undefined used to
+load that operand into a register with one op and compare with the next.
+The translator now emits a single op that reads the operand in place
+(CmpK, CmpNil, and CmpBrNil in branch position), and a bare return is
+one op (RetUndef) instead of a load and a return. Results and side
+effects are those of the generic compare; op-budget charges are
+unchanged because the elided load's units ride on the fused op, as they
+already do for the other lazy operands.
+
+The differential corpus gains cases for every operand kind, strict and
+loose, in value and branch position, and a structural test pins that
+the fused forms are emitted.
+
+Console bundle, one core, back to back: median of six 4550 ms -> 4357 ms.
+
+Also clears five lint warnings left by the previous two changes.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/collections.rs |  8 +-
+ crates/chidori-js/src/exec.rs                 | 78 +++++++++++++++++++
+ crates/chidori-js/src/reg.rs                  | 71 +++++++++++++++++
+ crates/chidori-js/src/value.rs                |  5 +-
+ crates/chidori-js/tests/reg.rs                | 40 ++++++++++
+ 5 files changed, 194 insertions(+), 8 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/collections.rs b/crates/chidori-js/src/builtins/collections.rs
+index d6d2c69..f4f4c20 100644
+--- a/crates/chidori-js/src/builtins/collections.rs
++++ b/crates/chidori-js/src/builtins/collections.rs
+@@ -193,7 +193,7 @@ fn install_weakmap(vm: &mut Vm) {
+         |vm, _t, args| {
+             let m = vm.alloc(ObjectData::new(
+                 Some(vm.realm.weak_map_proto),
+-                Internal::WeakMap(Box::new(FxIndexMap::default())),
++                Internal::WeakMap(Box::default()),
+             ));
+             // AddEntriesFromIterable through the observable `set` method —
+             // same shape as the Map constructor.
+@@ -255,7 +255,7 @@ fn install_weakset(vm: &mut Vm) {
+         |vm, _t, args| {
+             let s = vm.alloc(ObjectData::new(
+                 Some(vm.realm.weak_set_proto),
+-                Internal::WeakSet(Box::new(FxIndexMap::default())),
++                Internal::WeakSet(Box::default()),
+             ));
+             // Per-element calls through the observable `add` method.
+             init_weak_entries(vm, &s, &arg(args, 0), "add", false)?;
+@@ -305,7 +305,7 @@ fn install_map(vm: &mut Vm) {
+         |vm, _t, args| {
+             let m = vm.alloc(ObjectData::new(
+                 Some(vm.realm.map_proto),
+-                Internal::Map(Box::new(FxIndexMap::default())),
++                Internal::Map(Box::default()),
+             ));
+             init_map_entries(vm, &m, &arg(args, 0))?;
+             Ok(Value::Object(m))
+@@ -483,7 +483,7 @@ fn install_set(vm: &mut Vm) {
+         |vm, _t, args| {
+             let s = vm.alloc(ObjectData::new(
+                 Some(vm.realm.set_proto),
+-                Internal::Set(Box::new(FxIndexMap::default())),
++                Internal::Set(Box::default()),
+             ));
+             init_set_entries(vm, &s, &arg(args, 0))?;
+             Ok(Value::Object(s))
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 0d95c1e..b1bab3c 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6342,6 +6342,33 @@ impl Vm {
+                             jump!(*target);
+                         }
+                     }
++                    ROp::CmpK { cmp, dst, a, konst } => {
++                        let r =
++                            tryv!(self.cmp_const(*cmp, &regs[*a as usize & RM], consts, *konst));
++                        wr!(*dst, Value::Bool(r));
++                    }
++                    ROp::CmpNil { cmp, dst, a, undef } => {
++                        let r = tryv!(self.cmp_nil(*cmp, &regs[*a as usize & RM], *undef));
++                        wr!(*dst, Value::Bool(r));
++                    }
++                    ROp::CmpBrNil {
++                        cmp,
++                        a,
++                        undef,
++                        if_true,
++                        target,
++                    } => {
++                        let r = tryv!(self.cmp_nil(*cmp, &regs[*a as usize & RM], *undef));
++                        if r == *if_true {
++                            jump!(*target);
++                        }
++                    }
++                    ROp::RetUndef => {
++                        if frame.handlers.is_empty() {
++                            ret!(Value::Undefined);
++                        }
++                        complete!(Completion::Return(Value::Undefined));
++                    }
+                     ROp::CmpBrK {
+                         cmp,
+                         a,
+@@ -9601,6 +9628,57 @@ impl Vm {
+     /// truth shared by the standalone comparison ops and every fused
+     /// compare-and-branch superinstruction, so coercion order and thrown
+     /// errors cannot diverge between fused and unfused code.
++    /// `a <cmp> consts[konst]`, identical in result and side effects to
++    /// [`Vm::cmp_values`] on the materialized constant. Strict (in)equality
++    /// against a string or number constant is decided against the const
++    /// table directly.
++    #[inline]
++    fn cmp_const(
++        &mut self,
++        cmp: CmpOp,
++        a: &Value,
++        consts: &[Const],
++        konst: u32,
++    ) -> Result<bool, Value> {
++        Ok(match (cmp, a, &consts[konst as usize]) {
++            (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
++            (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
++            (CmpOp::StrictEq, Value::Number(x), Const::Number(k)) => x == k,
++            (CmpOp::StrictNe, Value::Number(x), Const::Number(k)) => x != k,
++            (CmpOp::Lt, Value::Number(x), Const::Number(k)) => x < k,
++            (CmpOp::Gt, Value::Number(x), Const::Number(k)) => x > k,
++            (CmpOp::Le, Value::Number(x), Const::Number(k)) => x <= k,
++            (CmpOp::Ge, Value::Number(x), Const::Number(k)) => x >= k,
++            _ => {
++                let b = const_of(consts, konst);
++                self.cmp_values(cmp, a, &b)?
++            }
++        })
++    }
++
++    /// `a <cmp> null` (or `undefined`), identical to [`Vm::cmp_values`]
++    /// against that value. The strict forms only look at the tag.
++    #[inline]
++    fn cmp_nil(&mut self, cmp: CmpOp, a: &Value, undef: bool) -> Result<bool, Value> {
++        let same = match a {
++            Value::Undefined => undef,
++            Value::Null => !undef,
++            Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Object(_) => false,
++            _ => {
++                let b = if undef { Value::Undefined } else { Value::Null };
++                return self.cmp_values(cmp, a, &b);
++            }
++        };
++        match cmp {
++            CmpOp::StrictEq => Ok(same),
++            CmpOp::StrictNe => Ok(!same),
++            _ => {
++                let b = if undef { Value::Undefined } else { Value::Null };
++                self.cmp_values(cmp, a, &b)
++            }
++        }
++    }
++
+     pub fn cmp_values(&mut self, cmp: CmpOp, a: &Value, b: &Value) -> Result<bool, Value> {
+         Ok(match cmp {
+             CmpOp::Eq => self.loose_equals(a, b)?,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 7b5abe5..cf0cecf 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -492,6 +492,31 @@ pub enum ROp {
+         if_true: bool,
+         target: u32,
+     },
++    /// `dst = a <cmp> consts[konst]`: a compare whose right operand is a
++    /// constant, read from the const table instead of a register.
++    CmpK {
++        cmp: CmpOp,
++        dst: u16,
++        a: u16,
++        konst: u32,
++    },
++    /// `dst = a <cmp> null` (or `undefined` when `undef`).
++    CmpNil {
++        cmp: CmpOp,
++        dst: u16,
++        a: u16,
++        undef: bool,
++    },
++    /// Branch on `a <cmp> null` (or `undefined` when `undef`).
++    CmpBrNil {
++        cmp: CmpOp,
++        a: u16,
++        undef: bool,
++        if_true: bool,
++        target: u32,
++    },
++    /// `return undefined`.
++    RetUndef,
+     CmpBrK {
+         cmp: CmpOp,
+         a: u16,
+@@ -1492,6 +1517,7 @@ fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+         | ROp::BrNullishUndef { target, .. }
+         | ROp::CmpBr { target, .. }
+         | ROp::CmpBrK { target, .. }
++        | ROp::CmpBrNil { target, .. }
+         | ROp::CmpBrCellK { target, .. }
+         | ROp::TypeofBr { target, .. }
+         | ROp::CompletionJump { target, .. } => Some(target),
+@@ -1528,6 +1554,8 @@ fn rop_set_dst(op: &mut ROp, new_dst: u16) -> bool {
+         | ROp::ArithK { dst, .. }
+         | ROp::Unary { dst, .. }
+         | ROp::Cmp { dst, .. }
++        | ROp::CmpK { dst, .. }
++        | ROp::CmpNil { dst, .. }
+         | ROp::InstanceOf { dst, .. }
+         | ROp::GetProp { dst, .. }
+         | ROp::SetProp { dst, .. }
+@@ -2433,6 +2461,11 @@ impl Emitter<'_> {
+                 self.push_def(ROp::NewSpread { dst, ctor, args });
+                 self.push_temp();
+             }
++            Return if matches!(self.entries.last(), Some(Entry::Undef)) => {
++                self.entries.pop();
++                self.push_op(ROp::RetUndef);
++                return Some((false, 1));
++            }
+             Return => {
+                 let src = self.pop_reg_take();
+                 self.push_op(ROp::Ret { src });
+@@ -2669,6 +2702,18 @@ impl Emitter<'_> {
+                             });
+                         }
+                     }
++                    None if matches!(self.entries.last(), Some(Entry::Null | Entry::Undef)) => {
++                        let undef = self.entries.pop() == Some(Entry::Undef);
++                        let a = self.pop_reg();
++                        self.flush_all();
++                        self.push_op(ROp::CmpBrNil {
++                            cmp: *cmp,
++                            a,
++                            undef,
++                            if_true,
++                            target: *target,
++                        });
++                    }
+                     None => {
+                         let b = self.pop_reg();
+                         let a = self.pop_reg();
+@@ -2827,6 +2872,32 @@ impl Emitter<'_> {
+     }
+ 
+     fn cmp(&mut self, cmp: CmpOp) {
++        // A lazy constant, `null` or `undefined` on the right is compared
++        // in place instead of being loaded into a register first.
++        match self.entries.last().copied() {
++            Some(Entry::K(konst)) => {
++                self.entries.pop();
++                let a = self.pop_reg();
++                let dst = self.dst();
++                self.push_def(ROp::CmpK { cmp, dst, a, konst });
++                self.push_temp();
++                return;
++            }
++            Some(e @ (Entry::Null | Entry::Undef)) => {
++                self.entries.pop();
++                let a = self.pop_reg();
++                let dst = self.dst();
++                self.push_def(ROp::CmpNil {
++                    cmp,
++                    dst,
++                    a,
++                    undef: e == Entry::Undef,
++                });
++                self.push_temp();
++                return;
++            }
++            _ => {}
++        }
+         let b = self.pop_reg();
+         let a = self.pop_reg();
+         let dst = self.dst();
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 7b77a9a..cc9ec59 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -415,10 +415,7 @@ impl JsString {
+     pub fn as_str(&self) -> &str {
+         match &self.0 {
+             Repr::Inline { meta, buf } => inline_str(buf, *meta),
+-            Repr::Utf8(h) => {
+-                let s = &h.s;
+-                s
+-            }
++            Repr::Utf8(h) => &h.s,
+             Repr::Wtf8(w) => &w.lossy,
+             Repr::Rope(r) => r.flat.get_or_init(|| {
+                 let mut out = String::with_capacity(r.bytes);
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index 763e6b2..0634559 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -37,6 +37,15 @@ fn run(src: &str, regs: bool) -> (bool, Vec<String>, String) {
+ }
+ 
+ const CORPUS: &[&str] = &[
++    // ---- compares against a constant, `null` and `undefined` in place ----
++    // (ROp::CmpK / CmpNil / CmpBrNil) and `return undefined` (ROp::RetUndef).
++    // Every operand kind on the left, strict and loose, value and branch
++    // position; an object's `valueOf` must still run for the ordering forms.
++    "function f(x) { return [x === null, x !== null, x == null, x != null, x === undefined, x !== undefined, x == undefined, x != undefined, x < null, x >= undefined]; } var vs = [null, undefined, 0, NaN, '', 'a', false, {}, [], 1n, Symbol.iterator]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i])));",
++    "function f(x) { var r = []; if (x == null) r.push('a'); if (x != null) r.push('b'); if (x === null) r.push('c'); if (x !== undefined) r.push('d'); if (x === undefined) r.push('e'); return r.join(''); } console.log(f(null), f(undefined), f(0), f({}), f(''));",
++    "function f(x) { return [x < 3, x > 3, x <= 3, x >= 3, x === 3, x !== 3, x == 3, x != 3, x === 'k', x !== 'k', x == 'k', x < 'k', x == true, x === false]; } var log = []; var o = { valueOf: function () { log.push('v'); return 3; } }; var vs = [3, 2.5, NaN, -0, '3', 'k', 'j', true, null, undefined, o, 3n]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i]))); console.log(log.join(''));",
++    "function f(a) { var t = a < 10 && a !== null; var u = a == null || a > 2; return t + ':' + u; } console.log(f(1), f(5), f(20), f(null), f(undefined));",
++    "function f(a) { if (a) return undefined; try { return undefined; } finally { console.log('fin'); } } console.log(f(1), f(0)); function g(a) { if (a) { return void 0; } return undefined; } console.log(g(1), g(0));",
+     // ---- `await` suspends and resumes a REGISTER frame (ROp::Await) ----
+     // Result lands in the await's destination; live temps and locals
+     // survive the suspension in the frame's registers.
+@@ -962,3 +971,34 @@ fn awaits_translate_to_register_suspensions() {
+     });
+     assert_eq!(awaits, 2, "each await is one register suspension point");
+ }
++
++/// Compares against a constant, `null` or `undefined` read their right
++/// operand in place, and `return undefined` is one op: none of them loads
++/// the constant into a register first.
++#[test]
++fn constant_compares_and_undefined_returns_are_fused() {
++    use chidori_js::reg::ROp;
++    let proto = compile_script_regs(
++        "function f(x) { var a = x < 3; var b = x === null; if (x != null) return; return a + b; }",
++        true,
++    )
++    .expect("compiles");
++    let (mut k, mut nil, mut brnil, mut ret, mut loads) = (0, 0, 0, 0, 0);
++    walk_protos(&proto, &mut |p| {
++        if let Some(reg) = &p.reg {
++            for op in &reg.code {
++                match op {
++                    ROp::CmpK { .. } => k += 1,
++                    ROp::CmpNil { .. } => nil += 1,
++                    ROp::CmpBrNil { .. } => brnil += 1,
++                    ROp::RetUndef => ret += 1,
++                    ROp::Null { .. } | ROp::Undef { .. } | ROp::Const { .. } => loads += 1,
++                    _ => {}
++                }
++            }
++        }
++    });
++    assert_eq!((k, nil, brnil), (1, 1, 1), "one fused compare of each kind");
++    assert!(ret >= 1, "a bare `return` is a single op");
++    assert_eq!(loads, 0, "no operand constant is loaded into a register");
++}
+-- 
+2.43.0
+
