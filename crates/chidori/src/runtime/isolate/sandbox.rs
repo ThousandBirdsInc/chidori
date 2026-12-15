@@ -417,6 +417,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[allow(clippy::unnecessary_cast)] // `c_long` is 32-bit on some targets
     fn filter_compiles_for_this_arch() {
         // Building + compiling the filter must succeed on the host arch; we do not
         // *apply* it (that would confine the test process for the rest of its run).
@@ -432,7 +433,7 @@ mod tests {
         // The executable-memory rules are conditional, never blanket denials:
         // the worker still needs plain `mmap` and `mprotect`.
         for sysno in [libc::SYS_mmap, libc::SYS_mprotect, libc::SYS_pkey_mprotect] {
-            assert_eq!(rules[&i64::from(sysno)].len(), 1, "syscall {sysno}");
+            assert_eq!(rules[&(sysno as i64)].len(), 1, "syscall {sysno}");
         }
         assert!(!rules.is_empty());
         let filter = SeccompFilter::new(
