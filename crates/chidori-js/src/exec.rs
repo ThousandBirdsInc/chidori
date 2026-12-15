@@ -4619,8 +4619,8 @@ impl Vm {
                     // own props (nothing can shadow) and its CURRENT
                     // direct proto is the cached holder.
                     if b.own_is_empty() {
-                        let holder = ic.holder.borrow();
-                        if let Some(h) = &*holder {
+                        let holder = ic.holder.get();
+                        if let Some(h) = &holder {
                             if b.proto.as_ref().is_some_and(|p| p.ptr_eq(h)) {
                                 let hb = h.borrow();
                                 // Holder identity is already verified; a
@@ -4701,7 +4701,7 @@ impl Vm {
                                         let holder_obj = *p;
                                         ic.set_proto_shape(pb.own_shape().cloned());
                                         drop(pb);
-                                        *ic.holder.borrow_mut() = Some(holder_obj);
+                                        ic.holder.set(Some(holder_obj));
                                         return Ok(v);
                                     }
                                 }

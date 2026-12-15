@@ -2674,7 +2674,7 @@ impl Compiler {
                 .map(|_| crate::bytecode::IcEntry {
                     own_slot: std::cell::Cell::new(u32::MAX),
                     proto_slot: std::cell::Cell::new(u32::MAX),
-                    holder: std::cell::RefCell::new(None),
+                    holder: std::cell::Cell::new(None),
                     own_shape: std::cell::RefCell::new(None),
                     proto_shape: std::cell::RefCell::new(None),
                     own_id: std::cell::Cell::new(0),
