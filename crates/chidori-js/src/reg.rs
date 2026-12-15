@@ -1030,6 +1030,20 @@ struct Emitter<'a> {
 /// an ANCHOR: it takes the accumulated charge as a hard `pre` check and
 /// must not execute unless the stack tier would have reached its twin.
 /// (Whitelist deliberately minimal — anchoring a pure op is always sound.)
+/// The compare that gives `b <cmp'> a` the result and side effects of
+/// `a <cmp> b` when `a` is a constant: equality is symmetric, an ordering
+/// flips, and a constant has no coercion to run, so which operand converts
+/// first cannot be observed.
+fn mirror_cmp(cmp: CmpOp) -> CmpOp {
+    match cmp {
+        CmpOp::Lt => CmpOp::Gt,
+        CmpOp::Gt => CmpOp::Lt,
+        CmpOp::Le => CmpOp::Ge,
+        CmpOp::Ge => CmpOp::Le,
+        eq => eq,
+    }
+}
+
 fn rop_budget_pure(op: &ROp) -> bool {
     matches!(
         op,
@@ -2727,6 +2741,35 @@ impl Emitter<'_> {
                             target: *target,
                         });
                     }
+                    // Constant written first: compare the other way round.
+                    None if self.entries.len() >= 2
+                        && matches!(
+                            self.entries[self.entries.len() - 2],
+                            Entry::K(_) | Entry::Null | Entry::Undef
+                        ) =>
+                    {
+                        let a = self.pop_reg();
+                        let lazy = self.entries.pop().expect("checked above");
+                        self.last_def = None;
+                        self.flush_all();
+                        let cmp = mirror_cmp(*cmp);
+                        self.push_op(match lazy {
+                            Entry::K(konst) => ROp::CmpBrK {
+                                cmp,
+                                a,
+                                konst,
+                                if_true,
+                                target: *target,
+                            },
+                            e => ROp::CmpBrNil {
+                                cmp,
+                                a,
+                                undef: e == Entry::Undef,
+                                if_true,
+                                target: *target,
+                            },
+                        });
+                    }
                     None => {
                         let b = self.pop_reg();
                         let a = self.pop_reg();
@@ -2910,6 +2953,40 @@ impl Emitter<'_> {
                 return;
             }
             _ => {}
+        }
+        // The same with the constant written first (`null === x`, the form
+        // minifiers emit): compare the other way round.
+        let n = self.entries.len();
+        if n >= 2 {
+            match self.entries[n - 2] {
+                Entry::K(konst) => {
+                    let a = self.pop_reg();
+                    self.entries.pop();
+                    let dst = self.dst();
+                    self.push_def(ROp::CmpK {
+                        cmp: mirror_cmp(cmp),
+                        dst,
+                        a,
+                        konst,
+                    });
+                    self.push_temp();
+                    return;
+                }
+                e @ (Entry::Null | Entry::Undef) => {
+                    let a = self.pop_reg();
+                    self.entries.pop();
+                    let dst = self.dst();
+                    self.push_def(ROp::CmpNil {
+                        cmp: mirror_cmp(cmp),
+                        dst,
+                        a,
+                        undef: e == Entry::Undef,
+                    });
+                    self.push_temp();
+                    return;
+                }
+                _ => {}
+            }
         }
         let b = self.pop_reg();
         let a = self.pop_reg();
