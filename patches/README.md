@@ -38,6 +38,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0029 | Design phase 2: object records are 96 bytes instead of 144 (rarely used wide variants are boxed) | Memory only: a third less per object; run time unchanged within noise |
 | 0030 | Design phase 2, specialised ops: compares against a constant, null or undefined read the operand in place; a bare return is one op | About 4% faster wall time (median of six 4550 → 4357 ms) |
 | 0031 | Design phase 2, specialised ops: a method call's receiver is produced directly in its slot, removing one move per method call | About 1.5% faster wall time, within noise (median of six 4207 → 4145 ms) |
+| 0032 | Design phase 2, specialised ops: compares written constant-first (`null === x`, as minifiers emit) fuse too, by comparing the other way round | About 5.6% faster wall time (median of six 4330 → 4088 ms) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

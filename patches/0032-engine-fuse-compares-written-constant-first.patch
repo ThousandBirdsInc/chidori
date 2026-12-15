@@ -1,0 +1,143 @@
+From 93ad969ff46fd972ff031ba091133b11eb8b9b7d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 02:26:35 +0000
+Subject: [PATCH] engine: fuse compares written constant-first
+
+Minified code writes `null === x` and `3 < x`, with the constant on
+the left, so the in-place compare ops added for a constant on the right
+missed most of the bundle's compares. The translator now handles a
+constant, null or undefined in either position, in value and branch
+position, by comparing the other way round: equality is symmetric, an
+ordering flips, and a constant has no coercion to run, so the order in
+which operands convert cannot be observed. The differential corpus
+covers every operator against every operand kind, including an object
+whose valueOf is counted.
+
+Console bundle, one core, back to back: median of six 4330 ms -> 4088 ms.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs   | 77 ++++++++++++++++++++++++++++++++++
+ crates/chidori-js/tests/reg.rs |  3 ++
+ 2 files changed, 80 insertions(+)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index b015fd2..ed4ba69 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1030,6 +1030,20 @@ struct Emitter<'a> {
+ /// an ANCHOR: it takes the accumulated charge as a hard `pre` check and
+ /// must not execute unless the stack tier would have reached its twin.
+ /// (Whitelist deliberately minimal — anchoring a pure op is always sound.)
++/// The compare that gives `b <cmp'> a` the result and side effects of
++/// `a <cmp> b` when `a` is a constant: equality is symmetric, an ordering
++/// flips, and a constant has no coercion to run, so which operand converts
++/// first cannot be observed.
++fn mirror_cmp(cmp: CmpOp) -> CmpOp {
++    match cmp {
++        CmpOp::Lt => CmpOp::Gt,
++        CmpOp::Gt => CmpOp::Lt,
++        CmpOp::Le => CmpOp::Ge,
++        CmpOp::Ge => CmpOp::Le,
++        eq => eq,
++    }
++}
++
+ fn rop_budget_pure(op: &ROp) -> bool {
+     matches!(
+         op,
+@@ -2727,6 +2741,35 @@ impl Emitter<'_> {
+                             target: *target,
+                         });
+                     }
++                    // Constant written first: compare the other way round.
++                    None if self.entries.len() >= 2
++                        && matches!(
++                            self.entries[self.entries.len() - 2],
++                            Entry::K(_) | Entry::Null | Entry::Undef
++                        ) =>
++                    {
++                        let a = self.pop_reg();
++                        let lazy = self.entries.pop().expect("checked above");
++                        self.last_def = None;
++                        self.flush_all();
++                        let cmp = mirror_cmp(*cmp);
++                        self.push_op(match lazy {
++                            Entry::K(konst) => ROp::CmpBrK {
++                                cmp,
++                                a,
++                                konst,
++                                if_true,
++                                target: *target,
++                            },
++                            e => ROp::CmpBrNil {
++                                cmp,
++                                a,
++                                undef: e == Entry::Undef,
++                                if_true,
++                                target: *target,
++                            },
++                        });
++                    }
+                     None => {
+                         let b = self.pop_reg();
+                         let a = self.pop_reg();
+@@ -2911,6 +2954,40 @@ impl Emitter<'_> {
+             }
+             _ => {}
+         }
++        // The same with the constant written first (`null === x`, the form
++        // minifiers emit): compare the other way round.
++        let n = self.entries.len();
++        if n >= 2 {
++            match self.entries[n - 2] {
++                Entry::K(konst) => {
++                    let a = self.pop_reg();
++                    self.entries.pop();
++                    let dst = self.dst();
++                    self.push_def(ROp::CmpK {
++                        cmp: mirror_cmp(cmp),
++                        dst,
++                        a,
++                        konst,
++                    });
++                    self.push_temp();
++                    return;
++                }
++                e @ (Entry::Null | Entry::Undef) => {
++                    let a = self.pop_reg();
++                    self.entries.pop();
++                    let dst = self.dst();
++                    self.push_def(ROp::CmpNil {
++                        cmp: mirror_cmp(cmp),
++                        dst,
++                        a,
++                        undef: e == Entry::Undef,
++                    });
++                    self.push_temp();
++                    return;
++                }
++                _ => {}
++            }
++        }
+         let b = self.pop_reg();
+         let a = self.pop_reg();
+         let dst = self.dst();
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index c914e40..60af43d 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -44,6 +44,9 @@ const CORPUS: &[&str] = &[
+     "function f(x) { return [x === null, x !== null, x == null, x != null, x === undefined, x !== undefined, x == undefined, x != undefined, x < null, x >= undefined]; } var vs = [null, undefined, 0, NaN, '', 'a', false, {}, [], 1n, Symbol.iterator]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i])));",
+     "function f(x) { var r = []; if (x == null) r.push('a'); if (x != null) r.push('b'); if (x === null) r.push('c'); if (x !== undefined) r.push('d'); if (x === undefined) r.push('e'); return r.join(''); } console.log(f(null), f(undefined), f(0), f({}), f(''));",
+     "function f(x) { return [x < 3, x > 3, x <= 3, x >= 3, x === 3, x !== 3, x == 3, x != 3, x === 'k', x !== 'k', x == 'k', x < 'k', x == true, x === false]; } var log = []; var o = { valueOf: function () { log.push('v'); return 3; } }; var vs = [3, 2.5, NaN, -0, '3', 'k', 'j', true, null, undefined, o, 3n]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i]))); console.log(log.join(''));",
++    // The same with the constant written first, as minifiers emit it.
++    "function f(x) { return [null === x, null !== x, null == x, null != x, void 0 === x, void 0 == x, null < x, void 0 >= x, 3 < x, 3 > x, 3 <= x, 3 >= x, 3 === x, 3 != x, 'k' === x, 'k' == x, 'k' < x, true == x, 3n < x]; } var log = []; var o = { valueOf: function () { log.push('v'); return 3; } }; var vs = [null, undefined, 3, 2.5, 4, NaN, '3', 'k', 'l', true, {}, o, 3n, 4n]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i]), function (k, v) { return typeof v === 'bigint' ? String(v) : v; })); console.log(log.join(''));",
++    "function f(x) { var r = []; if (null == x) r.push('a'); if (null !== x) r.push('b'); if (void 0 === x) r.push('c'); if (3 < x) r.push('d'); if (3 >= x) r.push('e'); if ('k' === x) r.push('f'); if ('k' != x) r.push('g'); return r.join(''); } console.log(f(null), f(undefined), f(0), f(5), f('k'), f({}), f(NaN));",
+     "function f(a) { var t = a < 10 && a !== null; var u = a == null || a > 2; return t + ':' + u; } console.log(f(1), f(5), f(20), f(null), f(undefined));",
+     "function f(a) { if (a) return undefined; try { return undefined; } finally { console.log('fin'); } } console.log(f(1), f(0)); function g(a) { if (a) { return void 0; } return undefined; } console.log(g(1), g(0));",
+     // ---- `await` suspends and resumes a REGISTER frame (ROp::Await) ----
+-- 
+2.43.0
+
