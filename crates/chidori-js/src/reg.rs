@@ -1918,6 +1918,10 @@ impl Emitter<'_> {
             // ---- locals ----
             LoadLocal(i) => self.push_local(*i),
             StoreLocal(i) => self.store_local(*i as u16),
+            // An assignment the dataflow proved cannot hit the TDZ marker is
+            // an ordinary store: the op that produced the value writes the
+            // local directly and no store op is emitted at all.
+            StoreLocalChecked(i) if !self.tdz.get(*i) => self.store_local(*i as u16),
             StoreLocalChecked(i) => {
                 self.flush_local(*i as u16);
                 let src = self.pop_reg_take();
@@ -2119,6 +2123,21 @@ impl Emitter<'_> {
                 self.pop();
             }
             Dup => {
+                // Assignment statement `x = v;` (`Dup; Store; Pop`): the
+                // copy exists only to be dropped, so store the value itself.
+                // The checked store qualifies when the dataflow proved the
+                // local initialized. All three units are unobservable and
+                // ride to the next charged op.
+                if let (Some(StoreLocal(l) | StoreLocalChecked(l)), Some(Pop)) =
+                    (code.get(ip as usize + 1), code.get(ip as usize + 2))
+                {
+                    let proven = matches!(code.get(ip as usize + 1), Some(StoreLocal(_)))
+                        || !self.tdz.get(*l);
+                    if proven && !is_label(ip + 1) && !is_label(ip + 2) {
+                        self.store_local(*l as u16);
+                        return Some((true, 3));
+                    }
+                }
                 // Method-call idiom `Dup; GetProp(name); Swap` (the compiler's
                 // `o.m(...)` prologue): fuse so it pays ONE property op (plus
                 // at most one move) instead of three dispatches.

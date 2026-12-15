@@ -44,6 +44,13 @@ const CORPUS: &[&str] = &[
     "function f(x) { return [x === null, x !== null, x == null, x != null, x === undefined, x !== undefined, x == undefined, x != undefined, x < null, x >= undefined]; } var vs = [null, undefined, 0, NaN, '', 'a', false, {}, [], 1n, Symbol.iterator]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i])));",
     "function f(x) { var r = []; if (x == null) r.push('a'); if (x != null) r.push('b'); if (x === null) r.push('c'); if (x !== undefined) r.push('d'); if (x === undefined) r.push('e'); return r.join(''); } console.log(f(null), f(undefined), f(0), f({}), f(''));",
     "function f(x) { return [x < 3, x > 3, x <= 3, x >= 3, x === 3, x !== 3, x == 3, x != 3, x === 'k', x !== 'k', x == 'k', x < 'k', x == true, x === false]; } var log = []; var o = { valueOf: function () { log.push('v'); return 3; } }; var vs = [3, 2.5, NaN, -0, '3', 'k', 'j', true, null, undefined, o, 3n]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i]))); console.log(log.join(''));",
+    // Assignment statements to locals: an initialized `let`, a `var`, a
+    // `let` still in its dead zone (must throw), a self-referencing read,
+    // and a getter that throws (the local keeps its old value).
+    "function f(a) { let x = 1; x = a.p; var y; y = x; x = x + y; x = { n: x }; x = x.n; return x + ':' + y; } console.log(f({ p: 5 }));",
+    "function f() { try { x = 1; } catch (e) { console.log(e.name); } let x = 2; x = 3; return x; } console.log(f());",
+    "function f(o) { let x = 'old'; try { x = o.boom; } catch (e) { console.log('caught', x); } return x; } console.log(f({ get boom() { throw new Error('b'); } }));",
+    "function f(n) { let s = 0; let last; for (let i = 0; i < n; i++) { last = i * 2; s = s + last; } return s + ':' + last; } console.log(f(5), f(0));",
     // The same with the constant written first, as minifiers emit it.
     "function f(x) { return [null === x, null !== x, null == x, null != x, void 0 === x, void 0 == x, null < x, void 0 >= x, 3 < x, 3 > x, 3 <= x, 3 >= x, 3 === x, 3 != x, 'k' === x, 'k' == x, 'k' < x, true == x, 3n < x]; } var log = []; var o = { valueOf: function () { log.push('v'); return 3; } }; var vs = [null, undefined, 3, 2.5, 4, NaN, '3', 'k', 'l', true, {}, o, 3n, 4n]; for (var i = 0; i < vs.length; i++) console.log(JSON.stringify(f(vs[i]), function (k, v) { return typeof v === 'bigint' ? String(v) : v; })); console.log(log.join(''));",
     "function f(x) { var r = []; if (null == x) r.push('a'); if (null !== x) r.push('b'); if (void 0 === x) r.push('c'); if (3 < x) r.push('d'); if (3 >= x) r.push('e'); if ('k' === x) r.push('f'); if ('k' != x) r.push('g'); return r.join(''); } console.log(f(null), f(undefined), f(0), f(5), f('k'), f({}), f(NaN));",
@@ -1031,4 +1038,31 @@ fn method_call_receivers_are_not_moved() {
     });
     assert_eq!(calls, 2, "both method calls translate");
     assert_eq!(movs, 0, "no receiver is moved");
+}
+
+/// An assignment statement to an initialized local writes the local from
+/// the op that computes the value: no checked-store op and no move.
+#[test]
+fn assignment_statements_store_directly() {
+    use chidori_js::reg::ROp;
+    let proto = compile_script_regs(
+        "function f(a) { let x = 1; x = a.p; x = a.q; return x; }",
+        true,
+    )
+    .expect("compiles");
+    let (mut props, mut stores, mut movs) = (0, 0, 0);
+    walk_protos(&proto, &mut |p| {
+        if let Some(reg) = &p.reg {
+            for op in &reg.code {
+                match op {
+                    ROp::GetProp { .. } => props += 1,
+                    ROp::StoreLocalChecked { .. } => stores += 1,
+                    ROp::Mov { .. } => movs += 1,
+                    _ => {}
+                }
+            }
+        }
+    });
+    assert_eq!(props, 2, "both property reads translate");
+    assert_eq!((stores, movs), (0, 0), "each read writes the local itself");
 }
