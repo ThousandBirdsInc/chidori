@@ -1396,7 +1396,7 @@ pub(crate) enum PropStorage {
         shape: Rc<crate::shape::Shape>,
         slots: Vec<Property>,
     },
-    Dict(Box<crate::fxhash::FxIndexMap<PropertyKey, Property>>),
+    Dict(crate::fxhash::FxIndexMap<PropertyKey, Property>),
 }
 
 thread_local! {
@@ -1670,7 +1670,7 @@ impl ObjectData {
                 for (k, p) in shape.keys_in_order().into_iter().zip(slots) {
                     map.insert(k.clone(), p);
                 }
-                self.props = PropStorage::Dict(Box::new(map));
+                self.props = PropStorage::Dict(map);
             }
         }
         match &mut self.props {
@@ -2063,7 +2063,7 @@ impl ObjectData {
         if self.ic_watched {
             bump_dict_epoch();
         }
-        self.props = PropStorage::Dict(Box::new(map));
+        self.props = PropStorage::Dict(map);
     }
 
     /// Take every own property VALUE, leaving the storage empty (teardown /
