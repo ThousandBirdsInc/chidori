@@ -1,0 +1,149 @@
+From cb964b2a91c82f9d5cf982084f5e8300f7109672 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 22:15:13 +0000
+Subject: [PATCH] engine: register loop steps a cursor over the code slice
+ instead of an index
+
+The program counter was an index: each dispatch reloaded it and the
+slice base and length from the stack, scaled it, and stored it back
+(the function is too large for the allocator to keep it in a register).
+As a slice cursor the fetch is one end test and one pointer step, and
+the cursor now lives in a callee-saved register. The index is recovered
+(length minus what is left) only where one is wanted: a call's resume
+point, a throw's position, the budget charge. A backward branch is
+recognised by the destination having more ops left than the cursor.
+
+Console benchmark (callgrind), output hashes equal:
+  I refs   18,352,516,453 -> 17,968,359,647  (-2.09%)
+  D1 miss     149,014,659 ->    148,098,145  (-0.61%)
+  LLd miss     18,227,381 ->     18,229,130  (+0.01%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 39 ++++++++++++++++++++++++-----------
+ 1 file changed, 27 insertions(+), 12 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 611cdbe..fe8e0a7 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -5974,21 +5974,35 @@ impl Vm {
+             // `frame.func.proto.consts` was three dependent loads plus a call.
+             let consts = &proto.consts[..];
+             let num_locals = proto.num_locals as usize;
++            // The program counter is a cursor over the code slice rather than
++            // an index: fetching the next op is then one bounds test and one
++            // pointer step, with no index to scale and no slice base to
++            // reload. `pc!()` recovers the index of the next op for the few
++            // places that want one (a call's resume point, a throw's
++            // position, the budget charge).
++            let mut ops = code[pc..].iter();
++            macro_rules! pc {
++                () => {
++                    code.len() - ops.len()
++                };
++            }
+             // Branch to `target`; a backward branch (a loop back-edge) is a
+             // safepoint. Everything live is in the frame at a branch op.
+             macro_rules! jump {
+                 ($t:expr) => {{
+                     let t = $t as usize;
+-                    if t < pc && self.gc_due.get() && self.gc_block == 0 {
++                    let dest = &code[t..];
++                    if dest.len() > ops.len() && self.gc_due.get() && self.gc_block == 0 {
+                         self.gc_safepoint(&frame);
+                         regs = win!();
+                     }
+-                    pc = t;
++                    ops = dest.iter();
+                 }};
+             }
+             loop {
+                 if COUNTING {
+                     if let Some(budget) = self.op_budget.as_mut() {
++                        let pc = pc!();
+                         let cost = u64::from(costs[pc]);
+                         if *budget < cost {
+                             *budget = 0;
+@@ -6004,15 +6018,16 @@ impl Vm {
+                             if let Some(flag) = &self.interrupt {
+                                 if flag.load(std::sync::atomic::Ordering::Relaxed) {
+                                     self.op_budget = Some(0);
+-                                    self.throw_pos = reg.pos.get(pc).copied();
++                                    self.throw_pos = reg.pos.get(pc!()).copied();
+                                     done!(Flow::Throw(self.throw_range("execution interrupted")));
+                                 }
+                             }
+                         }
+                     }
+                 }
+-                let op = &code[pc];
+-                pc += 1;
++                let Some(op) = ops.next() else {
++                    unreachable!("a register program ends in a return")
++                };
+                 // Take-aware operand read: the translator tags a source index
+                 // with `reg::TAKE` when the op consumes a dying stack temp —
+                 // the value MOVES out (no `Rc` round-trip) and the dead slot
+@@ -6112,10 +6127,10 @@ impl Vm {
+                             &mut frame,
+                             num_locals,
+                             $comp,
+-                            reg.pos.get(pc - 1).copied(),
++                            reg.pos.get(pc!() - 1).copied(),
+                         ) {
+                             Ok(RegCtl::Jump(t)) => {
+-                                pc = t;
++                                ops = code[t..].iter();
+                                 regs = win!();
+                                 continue;
+                             }
+@@ -6126,7 +6141,7 @@ impl Vm {
+                                 self.throw_pos = frame
+                                     .unwind_pos
+                                     .take()
+-                                    .or_else(|| reg.pos.get(pc - 1).copied());
++                                    .or_else(|| reg.pos.get(pc!() - 1).copied());
+                                 done!(Flow::Throw(e))
+                             }
+                         }
+@@ -6229,7 +6244,7 @@ impl Vm {
+                                 callee.lean = creg.lean;
+                                 set_value_slot(&mut callee.this, this_v);
+                                 callee.func = bf;
+-                                frame.ip = pc;
++                                frame.ip = pc!();
+                                 let caller = std::mem::replace(&mut frame, callee);
+                                 self.gc_parked.push(caller);
+                                 self.gc_running_frames += 1;
+@@ -6248,7 +6263,7 @@ impl Vm {
+                                     r
+                                 }
+                                 DirectCall::Enter(callee) => {
+-                                    frame.ip = pc;
++                                    frame.ip = pc!();
+                                     let caller = std::mem::replace(&mut frame, callee);
+                                     self.gc_parked.push(caller);
+                                     self.gc_running_frames += 1;
+@@ -6293,7 +6308,7 @@ impl Vm {
+                         // The frame leaves whole, at its exact size (the pooled
+                         // window's unused tail is not part of a suspended frame,
+                         // so an image of it does not depend on the pool).
+-                        frame.ip = pc;
++                        frame.ip = pc!();
+                         frame.locals.truncate(reg.num_regs as usize);
+                         return Flow::Suspend(Suspension {
+                             frame,
+@@ -6539,7 +6554,7 @@ impl Vm {
+                                         .kernel_resume
+                                         .binary_search_by_key(&sip, |e| e.0)
+                                         .expect("kernel exits resume only at mapped labels");
+-                                    pc = reg.kernel_resume[at].1 as usize;
++                                    ops = code[reg.kernel_resume[at].1 as usize..].iter();
+                                 }
+                             }
+                         }
+-- 
+2.43.0
+

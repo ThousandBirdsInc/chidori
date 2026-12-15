@@ -74,6 +74,17 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0065 | Cache property-adding writes through a computed string key | Instructions 22.28G → 21.69G (−2.7%); D1 +2% |
 | 0066 | Lean entry and exit for register-tier calls | Instructions −5.1%, D1 −3.5% against the same base |
 | 0067 | Calls read short argument lists from their registers (`CallRegs`) | Instructions −6.1% in total with 0066 |
+| 0068 | `Shape` puts the fields a lookup reads first | Neutral in totals; fewer misses in `ic_set_prop` and `Shape::find` |
+| 0069 | Skip UTF-8 validation and repeated lookups on property-key paths | Instructions −1.5% |
+| 0070 | Hash string keys of up to 14 bytes from two words | Instructions −0.6% |
+| 0071 | First write-cache entry inline in the cache block | D1 misses 144.3M → 141.0M |
+| 0072 | Computed string keys looked up without building a `PropertyKey`; `hasOwnProperty` fast path | Instructions −1.55% |
+| 0073 | Counted variants first in `Value`; a register write tests one tag compare | Instructions −9.8% (20.48G → 18.48G) |
+| 0074 | Register dispatch names every cold op, dropping the opcode range check | Instructions −0.67% |
+| 0075 | Register loop steps a cursor over the code slice instead of an index | Instructions −2.1% |
+| 0076 | Return-time register scrub overwrites without testing | Instructions −0.83% |
+| 0077 | A taken branch tests the collection-due flag first and alone | Instructions −0.68% |
+| 0078 | Lean call entry and `Arg` skip drop glue for values that own nothing | Instructions −0.91% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

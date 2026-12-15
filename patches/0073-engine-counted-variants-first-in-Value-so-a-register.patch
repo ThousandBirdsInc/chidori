@@ -1,0 +1,85 @@
+From c4305e84f8cbc659b9827df56d58bbfc5b4cc770 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 22:04:45 +0000
+Subject: [PATCH] engine: counted variants first in Value, so a register write
+ tests one tag compare
+
+Value::put (every register write in the register loop, and most other
+slot stores) decides whether the old value owns a reference count. With
+String/Symbol/BigInt scattered among the immediates, the compact layout's
+test was a decode of the niche tag (sub, cmov, range check) followed by a
+bit-mask probe, and the old value was copied out to the stack before the
+test: 19 instructions per write. Declaring the three counted variants
+first makes the test one unsigned compare of the tag byte, and testing
+the slot in place before the exchange drops the copy: 4 instructions.
+The jit layout's explicit tags are unchanged.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   20,484,214,934 -> 18,475,415,823  (-9.81%)
+  D1 miss     151,797,132 ->    147,723,656  (-2.68%)
+  LLd miss     18,178,210 ->     18,170,260  (-0.04%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/value.rs | 26 +++++++++++++++++---------
+ 1 file changed, 17 insertions(+), 9 deletions(-)
+
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index da7fefc..ef14a99 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -892,14 +892,16 @@ macro_rules! value_enum {
+         pub enum Value { $( $(#[$doc])* $name $( ( $ty ) )? ),* }
+     };
+ }
++// The order below is the order of the compact (non-`jit`) layout's tag
++// values: the three reference-counted variants come first, so "does this
++// value own a count" is one unsigned compare of the tag byte
++// ([`Value::is_counted`], tested on every register write). With them
++// scattered among the immediates the same test was a decode of the niche
++// tag followed by a bit-mask probe. The `jit` layout's tags are the explicit
++// numbers and do not depend on the order.
+ value_enum! {
+-    Undefined = 0,
+-    Null = 1,
+-    Bool(bool) = 2,
+-    Number(f64) = 3,
+     String(JsString) = 4,
+     Symbol(JsSymbol) = 5,
+-    Object(JsObject) = 6,
+     /// The BigInt primitive (arbitrary precision).
+     BigInt(Rc<BigInt>) = 7,
+     /// Temporal Dead Zone marker: the value stored in a `let`/`const`/`class`
+@@ -912,6 +914,11 @@ value_enum! {
+     /// the iteration/own-key machinery skips it; reading it yields `undefined`
+     /// (via the prototype chain). It never escapes into user-observable values.
+     Hole = 9,
++    Undefined = 0,
++    Null = 1,
++    Bool(bool) = 2,
++    Number(f64) = 3,
++    Object(JsObject) = 6,
+ }
+ 
+ /// A value an interpreter op moved out of a register and will let go of
+@@ -990,11 +997,12 @@ impl Value {
+     /// owns nothing.
+     #[cfg_attr(not(debug_assertions), inline(always))]
+     pub fn put(slot: &mut Value, v: Value) {
+-        let old = std::mem::replace(slot, v);
+-        if old.is_counted() {
+-            drop(old);
++        // Tested in place, before the exchange: the usual case then never
++        // copies the old value out at all.
++        if slot.is_counted() {
++            drop(std::mem::replace(slot, v));
+         } else {
+-            std::mem::forget(old);
++            std::mem::forget(std::mem::replace(slot, v));
+         }
+     }
+ 
+-- 
+2.43.0
+

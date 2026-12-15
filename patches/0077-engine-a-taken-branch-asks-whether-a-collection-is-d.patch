@@ -1,0 +1,49 @@
+From 9054b654e5a6b7b753493d7aef612d554bc160a8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 22:47:05 +0000
+Subject: [PATCH] engine: a taken branch asks whether a collection is due
+ before anything else
+
+A taken jump computed its direction and tested two collector fields,
+folded into one branch, on every jump. The due flag is now tested first
+and alone; the direction and the block count are only looked at when a
+collection is actually pending.
+
+Console benchmark (callgrind), output hashes equal:
+  I refs   17,819,494,016 -> 17,697,503,150  (-0.68%)
+  D1 miss     148,666,326 ->    150,596,432  (+1.30%, within layout noise)
+  LLd miss     18,211,684 ->     18,213,431  (+0.01%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 13 ++++++++++---
+ 1 file changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 6dbd503..37b08f8 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -5992,9 +5992,16 @@ impl Vm {
+                 ($t:expr) => {{
+                     let t = $t as usize;
+                     let dest = &code[t..];
+-                    if dest.len() > ops.len() && self.gc_due.get() && self.gc_block == 0 {
+-                        self.gc_safepoint(&frame);
+-                        regs = win!();
++                    // Whether a collection is due is asked first and alone:
++                    // it almost never is, and then the branch costs one
++                    // flag test, with the direction of the jump left
++                    // uncomputed.
++                    if self.gc_due.get() {
++                        let backward = dest.len() > ops.len();
++                        if backward && self.gc_block == 0 {
++                            self.gc_safepoint(&frame);
++                            regs = win!();
++                        }
+                     }
+                     ops = dest.iter();
+                 }};
+-- 
+2.43.0
+

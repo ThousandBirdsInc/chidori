@@ -1,0 +1,107 @@
+From 97afd094d6ea4885729a1c7bdcfdf918b4dbeb33 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 23:19:39 +0000
+Subject: [PATCH] engine: look up computed string keys without building a
+ PropertyKey
+
+StrKey borrows a JsString and hashes and compares like the
+PropertyKey::String it stands for, so obj[str] reads and writes on own
+properties and hasOwnProperty(str) on ordinary objects no longer clone
+the string into a key first. hasOwnProperty answers directly from the
+own-property table for ordinary objects with a string argument.
+
+Console benchmark, callgrind: instructions 20,076M -> 19,764M (-1.55%),
+D1 misses 141.0M -> 139.0M, LLd misses 18.20M -> 18.19M.
+
+Series total against the starting commit: instructions
+20,486M -> 19,764M (-3.5%), D1 misses 148.1M -> 139.0M (-6.1%),
+LLd misses 18.22M -> 18.19M. Benchmark output hashes unchanged.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs |  9 ++++++++
+ crates/chidori-js/src/exec.rs                 |  6 ++---
+ crates/chidori-js/src/value.rs                | 22 +++++++++++++++++++
+ 3 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 50af833..d4578bc 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -808,6 +808,15 @@ fn install_object(vm: &mut Vm) {
+     let proto = vm.realm.object_proto;
+ 
+     vm.define_method(&proto, "hasOwnProperty", 1, |vm, this, args| {
++        // A plain object asked about a string key — the guard of every
++        // `for (k in o)` copy loop — has nothing to convert and no exotic
++        // own property to consider: the answer is one probe of its own keys.
++        if let (Value::Object(o), Some(Value::String(s))) = (&this, args.first()) {
++            let b = o.borrow();
++            if matches!(b.internal, Internal::Ordinary) {
++                return Ok(Value::Bool(b.own_contains_key(&crate::value::StrKey(s))));
++            }
++        }
+         let key = vm.to_property_key(&arg(args, 0))?;
+         let o = this_object(vm, &this)?;
+         // A Proxy receiver dispatches [[GetOwnProperty]] (the trap, or the
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index dc49a84..cc247d6 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4939,7 +4939,7 @@ impl Vm {
+         if let (Value::Object(o), Value::String(s)) = (obj, key_v) {
+             let b = o.borrow();
+             if matches!(b.internal, Internal::Ordinary) {
+-                if let Some((_, _, prop)) = b.own_get_full(&PropertyKey::Str(s.clone())) {
++                if let Some(prop) = b.own_get(&crate::value::StrKey(s)) {
+                     if let PropertyKind::Data { value, .. } = &prop.kind {
+                         return Ok(value.clone());
+                     }
+@@ -5043,8 +5043,8 @@ impl Vm {
+                 if self.keyed_add(&mut b, s, &value) {
+                     return Ok(value);
+                 }
+-                match b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
+-                    Some((_, _, prop)) => {
++                match b.own_get_mut(&crate::value::StrKey(s)) {
++                    Some(prop) => {
+                         if let (true, PropertyKind::Data { value: slot }) =
+                             (prop.writable, prop.kind)
+                         {
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 976bde4..da7fefc 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1186,6 +1186,28 @@ impl indexmap::Equivalent<PropertyKey> for StrKeyRef<'_> {
+     }
+ }
+ 
++/// A borrowed [`JsString`] as a property-map probe: hashes and compares as
++/// `PropertyKey::Str` of the same string, without the copy of the string —
++/// a reference-count round trip when it is a heap one — that building the
++/// key costs. For lookups whose key is a string VALUE (`o[k]`,
++/// `hasOwnProperty(k)`).
++pub struct StrKey<'a>(pub &'a JsString);
++
++impl std::hash::Hash for StrKey<'_> {
++    #[inline]
++    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
++        state.write_u8(0);
++        self.0.hash(state);
++    }
++}
++
++impl indexmap::Equivalent<PropertyKey> for StrKey<'_> {
++    #[inline]
++    fn equivalent(&self, key: &PropertyKey) -> bool {
++        matches!(key, PropertyKey::Str(s) if s == self.0)
++    }
++}
++
+ impl PropertyKey {
+     pub fn str(s: impl AsRef<str>) -> PropertyKey {
+         PropertyKey::Str(JsString::new(s))
+-- 
+2.43.0
+

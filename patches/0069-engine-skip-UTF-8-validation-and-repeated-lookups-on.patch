@@ -1,0 +1,396 @@
+From e4a7bad54b8d0b5ff130ced059655a5c6566c8c6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 23:19:31 +0000
+Subject: [PATCH] engine: skip UTF-8 validation and repeated lookups on
+ property-key paths
+
+PropertyKey::as_str on an inline string re-validates UTF-8 on every
+call. The hot callers only compare against a known name or parse an
+array index, so they now work on the bytes: PropertyKey::is_str for
+the "length" checks, canonical_index_bytes in ic_get_prop, a first-byte
+test in is_internal_slot_key, byte_len in to_boolean, plain_key in
+set_add_plan. JsString::from_index writes the digits straight into an
+inline string, js_string_lt compares bytes when both sides are flat
+and the first difference is below the surrogate range, and
+ordinary_define_own only looks up the array length entry for arrays.
+
+Console benchmark, callgrind: instructions 20,500M -> 20,193M (-1.5%),
+D1 misses 145.8M -> 148.2M (inside the run-to-run spread of about 2%),
+LLd misses 18.21M -> 18.22M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs | 18 +++---
+ crates/chidori-js/src/builtins/reflect.rs     |  4 +-
+ crates/chidori-js/src/exec.rs                 | 14 ++++-
+ crates/chidori-js/src/ic.rs                   |  6 +-
+ crates/chidori-js/src/value.rs                | 45 ++++++++++++++-
+ crates/chidori-js/src/vm.rs                   | 57 +++++++++++--------
+ 6 files changed, 105 insertions(+), 39 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index d8e613f..50af833 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -190,7 +190,7 @@ fn string_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property>
+     let Internal::StringObj(s) = &b.internal else {
+         return None;
+     };
+-    if let Some("length") = key.as_str() {
++    if key.is_str("length") {
+         return Some(Property {
+             kind: PropertyKind::Data {
+                 value: Value::Number(s.len_utf16() as f64),
+@@ -217,7 +217,7 @@ fn string_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property>
+ 
+ fn array_exotic_current(b: &ObjectData, key: &PropertyKey) -> Option<Property> {
+     if let Internal::Array(arr) = &b.internal {
+-        if let Some("length") = key.as_str() {
++        if key.is_str("length") {
+             return Some(Property {
+                 kind: PropertyKind::Data {
+                     value: Value::Number(b.array_length() as f64),
+@@ -361,7 +361,7 @@ fn define_own_property_inner(
+     let d: &PropDesc = if let Some(v) = d
+         .value
+         .as_ref()
+-        .filter(|_| obj_is_array && key.as_str() == Some("length"))
++        .filter(|_| obj_is_array && key.is_str("length"))
+     {
+         let new_len = vm.to_uint32(v)?;
+         let number_len = vm.to_number(v)?;
+@@ -509,7 +509,7 @@ fn define_own_property_inner(
+     // ArraySetLength: reducing an array's `length` past a non-configurable
+     // element is not allowed. Shrink only down to the highest such index + 1
+     // (dropping the deletable tail) and then report failure.
+-    if is_array && key.as_str() == Some("length") {
++    if is_array && key.is_str("length") {
+         if let Some(v) = &d.value {
+             let n = vm.to_number(v)?;
+             let new_len = n as u32;
+@@ -735,7 +735,7 @@ fn store_property(
+     if is_array {
+         // Array length: a plain writable data length just resizes the backing
+         // store; a non-default attribute set is recorded in props as a marker.
+-        if let Some("length") = key.as_str() {
++        if key.is_str("length") {
+             if let PropertyKind::Data { value } = &prop.kind {
+                 let n = vm.to_number(value)?;
+                 let len = n as u32;
+@@ -1864,7 +1864,7 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
+             false
+         }
+         Internal::Array(arr) => {
+-            if let Some("length") = key.as_str() {
++            if key.is_str("length") {
+                 return true;
+             }
+             if let Some(i) = key.array_index() {
+@@ -1878,7 +1878,7 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
+             false
+         }
+         Internal::StringObj(s) => {
+-            if let Some("length") = key.as_str() {
++            if key.is_str("length") {
+                 return true;
+             }
+             if let Some(i) = key.array_index() {
+@@ -1912,7 +1912,7 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+     }
+     match &b.internal {
+         Internal::Array(arr) => {
+-            if let Some("length") = key.as_str() {
++            if key.is_str("length") {
+                 return Some(Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(b.array_length() as f64),
+@@ -1986,7 +1986,7 @@ pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option
+             None
+         }
+         Internal::StringObj(s) => {
+-            if let Some("length") = key.as_str() {
++            if key.is_str("length") {
+                 return Some(Property {
+                     kind: PropertyKind::Data {
+                         value: Value::Number(s.len_utf16() as f64),
+diff --git a/crates/chidori-js/src/builtins/reflect.rs b/crates/chidori-js/src/builtins/reflect.rs
+index 6681812..e920e6a 100644
+--- a/crates/chidori-js/src/builtins/reflect.rs
++++ b/crates/chidori-js/src/builtins/reflect.rs
+@@ -263,7 +263,7 @@ fn reflect_get(
+             // consulted by the ordinary walk below instead.
+             if let Internal::Array(arr) = &b.internal {
+                 if !b.own_contains_key(key) {
+-                    if let Some("length") = key.as_str() {
++                    if key.is_str("length") {
+                         return Ok(Value::Number(b.array_length() as f64));
+                     }
+                     if let Some(idx) = key.array_index() {
+@@ -276,7 +276,7 @@ fn reflect_get(
+                 }
+             }
+             if let Internal::StringObj(s) = &b.internal {
+-                if let Some("length") = key.as_str() {
++                if key.is_str("length") {
+                     return Ok(Value::Number(s.len_utf16() as f64));
+                 }
+                 if let Some(idx) = key.array_index() {
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 6ada3e8..dc49a84 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4627,7 +4627,7 @@ impl Vm {
+                 }
+                 let plain_key = !is_arr
+                     || (!name.is_str("length")
+-                        && crate::value::canonical_index(name.as_str()).is_none());
++                        && crate::value::canonical_index_bytes(name.wtf8_bytes()).is_none());
+                 if (is_ord || is_arr) && plain_key {
+                     // Own-property hit: never touches the holder cell.
+                     if is_ord {
+@@ -11095,6 +11095,18 @@ pub(crate) fn number_arith_raw(x: f64, y: f64, kind: ArithKind) -> f64 {
+ /// disagrees once an astral character meets a code unit in U+D800..U+FFFF
+ /// (e.g. "\u{10000}" < "￿" holds in code-unit order).
+ fn js_string_lt(x: &crate::value::JsString, y: &crate::value::JsString) -> bool {
++    // Two flat well-formed strings: UTF-8 bytes order as code points do, and
++    // code points order as code units do except between a character at or
++    // above U+E000 in the BMP (lead byte 0xEE or 0xEF) and an astral one
++    // (lead byte 0xF0 and up). So the first differing byte decides unless
++    // one of the two is that high.
++    if let (Some(a), Some(b)) = (x.flat_wf_bytes(), y.flat_wf_bytes()) {
++        match a.iter().zip(b).find(|(p, q)| p != q) {
++            None => return a.len() < b.len(),
++            Some((p, q)) if *p < 0xEE && *q < 0xEE => return p < q,
++            Some(_) => {}
++        }
++    }
+     x.code_units().cmp(y.code_units()) == std::cmp::Ordering::Less
+ }
+ 
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 80792a2..76110a7 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -609,7 +609,11 @@ impl Vm {
+         key: &PropertyKey,
+         ic: Option<&IcEntry>,
+     ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
+-        if !key.as_str().is_some_and(plain_name) || !ic.is_none_or(fillable) {
++        let plain = match key {
++            PropertyKey::Str(name) => plain_key(name),
++            PropertyKey::Sym(_) => false,
++        };
++        if !plain || !ic.is_none_or(fillable) {
+             return None;
+         }
+         let (from, mut cur) = {
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 2a9a339..8d1d973 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -377,6 +377,29 @@ impl JsString {
+     pub fn new(s: impl AsRef<str>) -> Self {
+         JsString(well_formed_repr(s.as_ref()))
+     }
++    /// The decimal digits of `i`, assembled straight into the inline
++    /// representation: at most ten ASCII digits, so there is nothing to
++    /// allocate and nothing to validate.
++    pub fn from_index(i: u32) -> Self {
++        let mut digits = [0u8; 10];
++        let mut at = digits.len();
++        let mut n = i;
++        loop {
++            at -= 1;
++            digits[at] = b'0' + (n % 10) as u8;
++            n /= 10;
++            if n == 0 {
++                break;
++            }
++        }
++        let len = digits.len() - at;
++        let mut buf = [0u8; INLINE_CAP];
++        buf[..len].copy_from_slice(&digits[at..]);
++        JsString(Repr::Inline {
++            meta: len as u8 | INLINE_ASCII,
++            buf,
++        })
++    }
+     /// Adopt an existing `Rc<str>` without reallocating — used for bytecode
+     /// string-constant loads, which are a hot path.
+     pub fn from_rc_str(s: Rc<str>) -> Self {
+@@ -521,6 +544,16 @@ impl JsString {
+     }
+     /// Collect the UTF-16 code units (the regexp / split boundary).
+     pub fn to_utf16_vec(&self) -> Vec<u16> {
++        // An inline ASCII string's units are its bytes: no need to validate
++        // the buffer as UTF-8 just to decode it again.
++        if let Repr::Inline { meta, buf } = &self.0 {
++            if *meta & INLINE_ASCII != 0 {
++                return buf[..inline_len(*meta)]
++                    .iter()
++                    .map(|&b| u16::from(b))
++                    .collect();
++            }
++        }
+         self.code_units().collect()
+     }
+     /// Split into code points — combining surrogate pairs — each as a
+@@ -1127,8 +1160,7 @@ impl PropertyKey {
+         // Stack-format the digits so the key costs one allocation (the
+         // `Rc<str>`), not two — this runs per element in `own_keys` and the
+         // array builtins' generic paths.
+-        let mut buf = [0u8; 10];
+-        PropertyKey::Str(JsString::new(fmt_index(i, &mut buf)))
++        PropertyKey::Str(JsString::from_index(i))
+     }
+     pub fn as_str(&self) -> Option<&str> {
+         match self {
+@@ -1136,6 +1168,15 @@ impl PropertyKey {
+             PropertyKey::Sym(_) => None,
+         }
+     }
++    /// Whether this is the string key `s`: `as_str() == Some(s)` without
++    /// validating an inline string as UTF-8 first.
++    #[inline]
++    pub fn is_str(&self, s: &str) -> bool {
++        match self {
++            PropertyKey::Str(k) => k.is_str(s),
++            PropertyKey::Sym(_) => false,
++        }
++    }
+     /// Returns the array-index interpretation of this key if it is a canonical
+     /// integer index in `[0, 2^32-1)`.
+     pub fn array_index(&self) -> Option<u32> {
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 1bff573..2261cad 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -1212,7 +1212,7 @@ impl Vm {
+             Value::Undefined | Value::Uninitialized | Value::Hole | Value::Null => false,
+             Value::Bool(b) => *b,
+             Value::Number(n) => *n != 0.0 && !n.is_nan(),
+-            Value::String(s) => !s.as_str().is_empty(),
++            Value::String(s) => s.byte_len() != 0,
+             Value::Symbol(_) => true,
+             Value::BigInt(n) => !num_traits::Zero::is_zero(n.as_ref()),
+             Value::Object(_) => true,
+@@ -1514,7 +1514,7 @@ impl Vm {
+     }
+ 
+     fn string_own_prop(&self, s: &JsString, key: &PropertyKey) -> Option<Value> {
+-        if let Some("length") = key.as_str() {
++        if key.is_str("length") {
+             return Some(Value::Number(s.len_utf16() as f64));
+         }
+         if let Some(idx) = key.array_index() {
+@@ -1622,7 +1622,7 @@ impl Vm {
+                     // `props` entry for the key shadows the dense Vec; a hole is
+                     // an absent index (climb the chain → undefined).
+                     Internal::Array(arr) => {
+-                        if let Some("length") = key.as_str() {
++                        if key.is_str("length") {
+                             if b.own_contains_key(key) {
+                                 ordinary(&b)
+                             } else {
+@@ -1934,7 +1934,7 @@ impl Vm {
+         // element-deleting truncation, the writable check that a coercion side
+         // effect may itself have installed). Route it through the array exotic
+         // [[DefineOwnProperty]] rather than the ordinary props path below.
+-        if key.as_str() == Some("length") && obj.borrow().is_array() {
++        if key.is_str("length") && obj.borrow().is_array() {
+             // Fast path for the overwhelmingly common `arr.length = <number>`:
+             // an empty `props` means `length` is derived (so writable) and no
+             // index is reified (so none can be non-configurable and block the
+@@ -1978,18 +1978,22 @@ impl Vm {
+         // Array exotic write. A reified `props` entry for an index/length shadows
+         // the dense store, so route the write through the ordinary props path
+         // below (which honours its writable flag) when such an entry exists.
+-        let has_props_entry = b.own_contains_key(key);
++        // Both lookups below matter to an array receiver only (they guard
++        // the dense-element branch), so any other object skips them.
++        let is_array = b.is_array();
++        let has_props_entry = is_array && b.own_contains_key(key);
+         let extensible = b.extensible;
+         // A non-writable `length` marker blocks index writes past the end.
+-        let len_not_writable = matches!(
+-            b.own_get(&PropertyKey::str("length")),
+-            Some(PropRef {
+-                kind: PropertyKind::Data { .. },
+-                writable: false,
+-                ..
+-            })
+-        );
+-        let array_length = if b.is_array() { b.array_length() } else { 0 };
++        let len_not_writable = is_array
++            && matches!(
++                b.own_get(&PropertyKey::str("length")),
++                Some(PropRef {
++                    kind: PropertyKind::Data { .. },
++                    writable: false,
++                    ..
++                })
++            );
++        let array_length = if is_array { b.array_length() } else { 0 };
+         if !has_props_entry {
+             if let Some(index) = key.array_index().filter(|_| b.is_array()) {
+                 let idx = index as usize;
+@@ -2130,9 +2134,9 @@ impl Vm {
+         // index characters — none are deletable (delete returns false).
+         if !has_props_entry {
+             match &b.internal {
+-                Internal::Array(_) if key.as_str() == Some("length") => return Ok(false),
++                Internal::Array(_) if key.is_str("length") => return Ok(false),
+                 Internal::StringObj(s) => {
+-                    if key.as_str() == Some("length") {
++                    if key.is_str("length") {
+                         return Ok(false);
+                     }
+                     if let Some(i) = key.array_index() {
+@@ -2203,7 +2207,7 @@ impl Vm {
+                     }
+                 }
+                 if let Internal::Array(arr) = &b.internal {
+-                    if let Some("length") = key.as_str() {
++                    if key.is_str("length") {
+                         has = true;
+                     }
+                     if let Some(idx) = key.array_index() {
+@@ -2219,7 +2223,7 @@ impl Vm {
+                 // properties (so generic array-likes over a String wrapper see
+                 // them — `get_from_object` already reads them via string_own_prop).
+                 if let Internal::StringObj(s) = &b.internal {
+-                    if let Some("length") = key.as_str() {
++                    if key.is_str("length") {
+                         has = true;
+                     } else if let Some(idx) = key.array_index() {
+                         if (idx as usize) < s.len_utf16() {
+@@ -2252,14 +2256,19 @@ impl Vm {
+     /// surfaces (`Object.keys`, spread, `for-in`) already exclude them.
+     fn is_internal_slot_key(&self, k: &PropertyKey) -> bool {
+         match k {
+-            PropertyKey::Str(s) => matches!(
+-                s.as_str(),
+-                crate::typed_array::ARRAY_BUFFER_MAX_SLOT
++            // Every slot name starts with `[`; an ordinary key is rejected
++            // on that byte, before it is validated as a `&str`.
++            PropertyKey::Str(s) => {
++                s.wtf8_bytes().first() == Some(&b'[')
++                    && matches!(
++                        s.as_str(),
++                        crate::typed_array::ARRAY_BUFFER_MAX_SLOT
+                     // A RegExp's [[IsRegExp]]/[[Source]]/[[Flags]] slots.
+                     | "[[IsRegExp]]"
+-                    | "[[Source]]"
+-                    | "[[Flags]]"
+-            ),
++                            | "[[Source]]"
++                            | "[[Flags]]"
++                    )
++            }
+             PropertyKey::Sym(sym) => {
+                 *sym == self.realm.symbol_array_buffer_shared
+                     || *sym == self.realm.symbol_disposable_state
+-- 
+2.43.0
+

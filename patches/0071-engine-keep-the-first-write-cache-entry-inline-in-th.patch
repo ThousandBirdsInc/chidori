@@ -1,0 +1,318 @@
+From 27445190d2e0f36b869d7766ad3a65a1a37c775f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 23:19:36 +0000
+Subject: [PATCH] engine: keep the first write-cache entry inline in the cache
+ block
+
+The first SetIc of a site now lives in IcExt next to the first read
+entry instead of in a separate Vec allocation, and an add-transition
+entry keeps up to two prototype levels inline instead of in a boxed
+slice. IcCold is aligned to a cache line so both first entries sit at
+fixed line offsets. The no-dictionary case is encoded in the epoch
+field instead of a separate flag.
+
+Console benchmark, callgrind: instructions flat (20,073M -> 20,076M),
+D1 misses 144.3M -> 141.0M; per function, ic_set_prop D1 read misses
+11.2M -> 8.8M and chain_lookup 1.0M fewer. LLd misses 18.17M -> 18.20M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |  68 +++++++++++++++++---
+ crates/chidori-js/src/ic.rs       | 103 +++++++++++++++++++-----------
+ 2 files changed, 125 insertions(+), 46 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 22f0f05..8e3787a 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -351,9 +351,11 @@ pub struct IcEntry {
+ 
+ /// The part of an inline-cache site that a cached own-property hit does not
+ /// read (see [`IcEntry`]). `repr(C)`: the polymorphic caches come first, so
+-/// that their inline first entry starts the allocation.
++/// that their inline first entries start the allocation, and the record is
++/// aligned to a cache line so that each of the two sits within one line of
++/// it as far as its size allows (see [`IcExt`]).
+ #[derive(Default)]
+-#[repr(C)]
++#[repr(C, align(64))]
+ pub struct IcCold {
+     /// Polymorphic caches for everything the monomorphic fields do not
+     /// cover. See [`IcExt`].
+@@ -460,7 +462,11 @@ impl IcEntry {
+ /// Layout (`repr(C)`): the first read-side entry is stored inline and comes
+ /// first, so a site that settled on one outcome — a method found on the
+ /// prototype of same-shaped receivers is the usual one — answers from this
+-/// record alone, without following a pointer to an entry list.
++/// record alone, without following a pointer to an entry list. The first
++/// write-side entry follows it, inline as well: a site is a read or a write,
++/// so a write site finds its entry in the second cache line of the record
++/// (the sizes are asserted below) where it used to follow a pointer to the
++/// entry list and another to the entry's prototype levels.
+ #[derive(Default)]
+ #[repr(C)]
+ pub struct IcExt {
+@@ -470,9 +476,11 @@ pub struct IcExt {
+     /// (functions, arrays, primitives). `chain0` is the first entry; it is
+     /// `None` exactly when there are no entries at all.
+     pub chain0: Option<ChainIc>,
+-    pub chain: Vec<ChainIc>,
+     /// Write-side entries: further receiver shapes for in-place writes, and
+-    /// shape transitions for writes that ADD a property.
++    /// shape transitions for writes that ADD a property. `set0` is the
++    /// first entry; it is `None` exactly when there are no entries at all.
++    pub set0: Option<SetIc>,
++    pub chain: Vec<ChainIc>,
+     pub sets: Vec<SetIc>,
+     /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
+     /// site is megamorphic and stops caching.
+@@ -487,7 +495,7 @@ impl std::fmt::Debug for IcExt {
+             f,
+             "IcExt({} reads, {} writes)",
+             self.chain.len() + usize::from(self.chain0.is_some()),
+-            self.sets.len()
++            self.sets.len() + usize::from(self.set0.is_some())
+         )
+     }
+ }
+@@ -579,15 +587,57 @@ pub enum SetIcKind {
+     Own(u32),
+     /// The receiver lacks the key and so does its whole prototype chain
+     /// (`protos`, starting at the receiver's prototype): the write appends
+-    /// the property, moving the receiver to shape `to`.
++    /// the property, moving the receiver to shape `to`. `epoch` is
++    /// `value::dict_epoch()` at fill when some level is a dictionary-mode
++    /// object, and [`NO_DICT_EPOCH`] when none is (nothing to check).
+     Add {
+         to: Rc<crate::shape::Shape>,
+-        protos: Box<[ChainLevel]>,
+         epoch: u64,
+-        has_dict: bool,
++        protos: ProtoLevels,
+     },
+ }
+ 
++/// [`SetIcKind::Add::epoch`] of an entry with no dictionary-mode level. The
++/// live epoch counts key-set changes up from zero and never gets here.
++pub const NO_DICT_EPOCH: u64 = u64::MAX;
++
++/// The prototype levels of a [`SetIcKind::Add`] entry. Up to two are stored
++/// in the entry itself — an object made by a constructor has its
++/// constructor's prototype and `Object.prototype` above it, an object
++/// literal just the latter — so checking them reads no other allocation.
++pub enum ProtoLevels {
++    /// `None` only after every `Some`.
++    Few([Option<ChainLevel>; 2]),
++    Many(Box<[ChainLevel]>),
++}
++
++impl ProtoLevels {
++    pub fn new(levels: Vec<ChainLevel>) -> ProtoLevels {
++        if levels.len() > 2 {
++            return ProtoLevels::Many(levels.into_boxed_slice());
++        }
++        let mut it = levels.into_iter();
++        ProtoLevels::Few([it.next(), it.next()])
++    }
++
++    /// The levels in order (fill-time comparisons; a lookup matches on the
++    /// two forms itself).
++    pub fn to_vec(&self) -> Vec<&ChainLevel> {
++        match self {
++            ProtoLevels::Few(l) => l.iter().flatten().collect(),
++            ProtoLevels::Many(l) => l.iter().collect(),
++        }
++    }
++}
++
++// An inline write entry must end where the second cache line of its site's
++// `IcCold` does: the borrow flag, the inline read entry, then this.
++const _: () = assert!(
++    std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() + std::mem::size_of::<SetIc>()
++        <= 128
++);
++const _: () = assert!(std::mem::offset_of!(IcExt, set0) == std::mem::size_of::<Option<ChainIc>>());
++
+ impl FuncProto {
+     /// Source position (byte offset) recorded for the op at `ip`, or `None`
+     /// when this proto carries no position table (synthetic protos).
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 76110a7..518b799 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -33,7 +33,8 @@
+ use std::rc::Rc;
+ 
+ use crate::bytecode::{
+-    ChainIc, ChainLevel, IcEntry, IcExt, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS, IC_WAYS,
++    ChainIc, ChainLevel, IcEntry, IcExt, ProtoLevels, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS,
++    IC_WAYS, NO_DICT_EPOCH,
+ };
+ use crate::value::{
+     dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
+@@ -196,7 +197,10 @@ fn entry_lookup(e: &ChainIc, start: &JsObject, sb: &ObjectData, epoch: u64) -> C
+ /// Whether the live chain starting at `first` is exactly `levels` and then
+ /// ends — the "key is absent from every prototype" half of an add entry.
+ #[inline]
+-fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
++fn protos_match<'a>(
++    first: Option<&JsObject>,
++    levels: impl Iterator<Item = &'a ChainLevel>,
++) -> bool {
+     let mut cur = first.cloned();
+     for level in levels {
+         let Some(c) = cur else { return false };
+@@ -212,41 +216,49 @@ fn protos_match(first: Option<&JsObject>, levels: &[ChainLevel]) -> bool {
+     cur.is_none()
+ }
+ 
++/// Whether write entry `e` applies to a receiver at `shape` whose prototype
++/// is `proto`.
++#[inline(always)]
++fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<&JsObject>) -> bool {
++    if !Rc::ptr_eq(&e.from, shape) {
++        return false;
++    }
++    match &e.kind {
++        SetIcKind::Own(_) => true,
++        SetIcKind::Add { epoch, protos, .. } => {
++            (*epoch == NO_DICT_EPOCH || *epoch == dict_epoch())
++                && match protos {
++                    ProtoLevels::Few(l) => protos_match(proto, l.iter().flatten()),
++                    ProtoLevels::Many(l) => protos_match(proto, l.iter()),
++                }
++        }
++    }
++}
++
+ /// Consult the write entries for a plain-object receiver (already mutably
+-/// borrowed as `b`). `Ok(())` means the write was performed.
++/// borrowed as `b`). `true` means the write was performed.
+ #[inline]
+ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool {
++    let Some(first) = &ext.set0 else {
++        return false;
++    };
+     let Some(shape) = b.own_shape() else {
+         return false;
+     };
+     // Entries that share `from` differ in the prototype chain they were
+     // recorded against (one constructor body run for several classes).
+-    let mut found: Option<&SetIc> = None;
+-    for e in &ext.sets {
+-        if !Rc::ptr_eq(&e.from, shape) {
+-            continue;
+-        }
+-        match &e.kind {
+-            SetIcKind::Own(_) => {
+-                found = Some(e);
+-                break;
+-            }
+-            SetIcKind::Add {
+-                protos,
+-                epoch,
+-                has_dict,
+-                ..
+-            } => {
+-                if (!*has_dict || *epoch == dict_epoch()) && protos_match(b.proto.as_ref(), protos)
+-                {
+-                    found = Some(e);
+-                    break;
+-                }
+-            }
++    let proto = b.proto;
++    let e = if set_entry_ok(first, shape, proto.as_ref()) {
++        first
++    } else {
++        match ext
++            .sets
++            .iter()
++            .find(|e| set_entry_ok(e, shape, proto.as_ref()))
++        {
++            Some(e) => e,
++            None => return false,
+         }
+-    }
+-    let Some(e) = found else {
+-        return false;
+     };
+     match &e.kind {
+         SetIcKind::Own(slot) => {
+@@ -319,6 +331,7 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
+         // Megamorphic: stop paying for entries that keep missing.
+         ext.chain0 = None;
+         ext.chain = Vec::new();
++        ext.set0 = None;
+         ext.sets = Vec::new();
+         return;
+     }
+@@ -356,22 +369,35 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
+ 
+ fn push_set(ic: &IcEntry, entry: SetIc) {
+     with_fillable(ic, |ext| {
+-        if let Some(old) = ext.sets.iter_mut().find(|o| {
++        let same = |o: &SetIc| {
+             Rc::ptr_eq(&o.from, &entry.from)
+                 && match (&o.kind, &entry.kind) {
+                     (SetIcKind::Add { protos: a, .. }, SetIcKind::Add { protos: b, .. }) => {
+-                        same_levels(a, b)
++                        let (a, b) = (a.to_vec(), b.to_vec());
++                        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| same_level(x, y))
+                     }
+                     _ => true,
+                 }
+-        }) {
++        };
++        if let Some(old) = ext
++            .set0
++            .iter_mut()
++            .chain(ext.sets.iter_mut())
++            .find(|o| same(o))
++        {
+             *old = entry;
+-        } else if ext.sets.len() < IC_WAYS {
++        } else if ext.set0.is_none() {
++            ext.set0 = Some(entry);
++        } else if ext.sets.len() + 1 < IC_WAYS {
+             ext.sets.push(entry);
+         } else {
++            // Full: replace the entries in turn, the inline one included.
+             let v = ext.victim as usize % IC_WAYS;
+             ext.victim = ext.victim.wrapping_add(1);
+-            ext.sets[v] = entry;
++            match v.checked_sub(1) {
++                Some(i) => ext.sets[i] = entry,
++                None => ext.set0 = Some(entry),
++            }
+         }
+     });
+ }
+@@ -524,9 +550,12 @@ impl Vm {
+                     from,
+                     kind: SetIcKind::Add {
+                         to,
+-                        protos: protos.into_boxed_slice(),
+-                        epoch: dict_epoch(),
+-                        has_dict,
++                        epoch: if has_dict {
++                            dict_epoch()
++                        } else {
++                            NO_DICT_EPOCH
++                        },
++                        protos: ProtoLevels::new(protos),
+                     },
+                 },
+             );
+@@ -551,7 +580,7 @@ impl Vm {
+         Rc::ptr_eq(&e.from, shape)
+             && e.key == *name
+             && (!e.has_dict || e.epoch == dict_epoch())
+-            && protos_match(b.proto.as_ref(), &e.protos)
++            && protos_match(b.proto.as_ref(), e.protos.iter())
+             && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
+     }
+ 
+-- 
+2.43.0
+

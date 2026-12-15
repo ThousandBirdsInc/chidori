@@ -1,0 +1,84 @@
+From fcf25d0d6831b289774f36f3f1e3bf05ddce2bc1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 22:08:21 +0000
+Subject: [PATCH] engine: register dispatch names every cold op, dropping the
+ opcode range check
+
+The loop's last arm was a catch-all handing the rare ops to rstep_cold,
+so the dispatch compared the opcode against the last hot variant before
+indexing its jump table. With the cold variants listed the match is
+exhaustive and the table covers every opcode: two instructions fewer per
+dispatched op.
+
+Console benchmark (callgrind), output hashes equal:
+  I refs   18,475,415,823 -> 18,352,516,453  (-0.67%)
+  D1 miss     147,723,656 ->    149,014,659  (+0.87%, layout noise)
+  LLd miss     18,170,260 ->     18,227,381  (+0.31%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 47 ++++++++++++++++++++++++++++++++++-
+ 1 file changed, 46 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index cc247d6..611cdbe 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7038,7 +7038,52 @@ impl Vm {
+                     // Everything rarer runs through the cold arm, keeping this
+                     // loop's native stack frame small (same split — and same
+                     // reason — as `step`/`step_cold`).
+-                    cold => {
++                    // Named one by one, not `_`: with every variant accounted for
++                    // the dispatch needs no range check on the opcode ahead of
++                    // its jump table.
++                    cold @ (ROp::RestArgs { .. }
++                    | ROp::Arguments { .. }
++                    | ROp::ArgsLength { .. }
++                    | ROp::ArgsGet { .. }
++                    | ROp::BindThisSloppy { .. }
++                    | ROp::StoreCellChecked { .. }
++                    | ROp::InitCell { .. }
++                    | ROp::InitCellTdz { .. }
++                    | ROp::IncCell { .. }
++                    | ROp::LoadCellInit { .. }
++                    | ROp::StoreUpvalue { .. }
++                    | ROp::StoreUpvalueChecked { .. }
++                    | ROp::StoreGlobal { .. }
++                    | ROp::LoadGlobalTypeof { .. }
++                    | ROp::DeclareGlobal { .. }
++                    | ROp::CanDeclareGlobalFunc { .. }
++                    | ROp::DefineGlobalFunc { .. }
++                    | ROp::InstanceOf { .. }
++                    | ROp::DelProp { .. }
++                    | ROp::DelElem { .. }
++                    | ROp::HasProp { .. }
++                    | ROp::CallSpread { .. }
++                    | ROp::NewSpread { .. }
++                    | ROp::ThrowConstAssign
++                    | ROp::NewObject { .. }
++                    | ROp::NewArray { .. }
++                    | ROp::ArraySpread { .. }
++                    | ROp::DefineProp { .. }
++                    | ROp::SetHomeObject { .. }
++                    | ROp::ObjectSpread { .. }
++                    | ROp::CopyDataPropsExcept { .. }
++                    | ROp::GetTemplateObject { .. }
++                    | ROp::NewRegExp { .. }
++                    | ROp::ConcatStrings { .. }
++                    | ROp::RequireObjectCoercible { .. }
++                    | ROp::RequireCoercible { .. }
++                    | ROp::RequireIterResult { .. }
++                    | ROp::SetFunctionNameFromKey { .. }
++                    | ROp::SetProtoFromLiteral { .. }
++                    | ROp::GetIterator { .. }
++                    | ROp::IterNext { .. }
++                    | ROp::IterStepValue { .. }
++                    | ROp::IteratorClose { .. }) => {
+                         tryv!(self.rstep_cold(&mut frame, reg, proto, cold));
+                         regs = win!();
+                     }
+-- 
+2.43.0
+

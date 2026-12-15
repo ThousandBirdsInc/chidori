@@ -1,0 +1,62 @@
+From 9d3545aaa92a6633140f81e3d80ac6e42d8197d1 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Tue, 15 Dec 2026 23:07:07 +0000
+Subject: [PATCH] engine: lean call entry and Arg stop calling drop glue for
+ values that own nothing
+
+Entering a callee in the register loop dropped the callee value (always
+an object handle there) through the out-of-line drop glue, once per
+call; it is now let go with the inline counted test. ROp::Arg built an
+undefined default and dropped it through the same glue on every read;
+it now matches on the argument slot.
+
+Console benchmark (callgrind), output hashes equal:
+  I refs   17,697,503,150 -> 17,535,844,978  (-0.91%)
+  D1 miss     150,596,432 ->    149,437,792  (-0.77%)
+  LLd miss     18,213,431 ->     18,176,054  (-0.21%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 18 ++++++++++--------
+ 1 file changed, 10 insertions(+), 8 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 37b08f8..aaf512d 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6251,6 +6251,9 @@ impl Vm {
+                                 callee.lean = creg.lean;
+                                 set_value_slot(&mut callee.this, this_v);
+                                 callee.func = bf;
++                                // The callee value is an object handle here:
++                                // let go of it without the drop-glue call.
++                                drop(crate::value::Taken::new(func_v));
+                                 frame.ip = pc!();
+                                 let caller = std::mem::replace(&mut frame, callee);
+                                 self.gc_parked.push(caller);
+@@ -6329,14 +6332,13 @@ impl Vm {
+                     ROp::Hole { dst } => wr!(*dst, Value::Hole),
+                     ROp::This { dst } => wr!(*dst, frame.this.clone()),
+                     ROp::NewTarget { dst } => wr!(*dst, frame.new_target.clone()),
+-                    ROp::Arg { dst, idx } => wr!(
+-                        *dst,
+-                        frame
+-                            .args
+-                            .get(*idx as usize)
+-                            .cloned()
+-                            .unwrap_or(Value::Undefined)
+-                    ),
++                    ROp::Arg { dst, idx } => {
++                        let v = match frame.args.get(*idx as usize) {
++                            Some(v) => v.clone(),
++                            None => Value::Undefined,
++                        };
++                        wr!(*dst, v);
++                    }
+                     ROp::TdzCheck { src } => {
+                         if matches!(regs[*src as usize & RM], Value::Uninitialized) {
+                             tdz_throw!();
+-- 
+2.43.0
+
