@@ -1186,6 +1186,28 @@ impl indexmap::Equivalent<PropertyKey> for StrKeyRef<'_> {
     }
 }
 
+/// A borrowed [`JsString`] as a property-map probe: hashes and compares as
+/// `PropertyKey::Str` of the same string, without the copy of the string —
+/// a reference-count round trip when it is a heap one — that building the
+/// key costs. For lookups whose key is a string VALUE (`o[k]`,
+/// `hasOwnProperty(k)`).
+pub struct StrKey<'a>(pub &'a JsString);
+
+impl std::hash::Hash for StrKey<'_> {
+    #[inline]
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        state.write_u8(0);
+        self.0.hash(state);
+    }
+}
+
+impl indexmap::Equivalent<PropertyKey> for StrKey<'_> {
+    #[inline]
+    fn equivalent(&self, key: &PropertyKey) -> bool {
+        matches!(key, PropertyKey::Str(s) if s == self.0)
+    }
+}
+
 impl PropertyKey {
     pub fn str(s: impl AsRef<str>) -> PropertyKey {
         PropertyKey::Str(JsString::new(s))

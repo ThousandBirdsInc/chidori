@@ -4939,7 +4939,7 @@ impl Vm {
         if let (Value::Object(o), Value::String(s)) = (obj, key_v) {
             let b = o.borrow();
             if matches!(b.internal, Internal::Ordinary) {
-                if let Some((_, _, prop)) = b.own_get_full(&PropertyKey::Str(s.clone())) {
+                if let Some(prop) = b.own_get(&crate::value::StrKey(s)) {
                     if let PropertyKind::Data { value, .. } = &prop.kind {
                         return Ok(value.clone());
                     }
@@ -5043,8 +5043,8 @@ impl Vm {
                 if self.keyed_add(&mut b, s, &value) {
                     return Ok(value);
                 }
-                match b.own_get_full_mut(&PropertyKey::Str(s.clone())) {
-                    Some((_, _, prop)) => {
+                match b.own_get_mut(&crate::value::StrKey(s)) {
+                    Some(prop) => {
                         if let (true, PropertyKind::Data { value: slot }) =
                             (prop.writable, prop.kind)
                         {

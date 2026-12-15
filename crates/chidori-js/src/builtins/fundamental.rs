@@ -808,6 +808,15 @@ fn install_object(vm: &mut Vm) {
     let proto = vm.realm.object_proto;
 
     vm.define_method(&proto, "hasOwnProperty", 1, |vm, this, args| {
+        // A plain object asked about a string key — the guard of every
+        // `for (k in o)` copy loop — has nothing to convert and no exotic
+        // own property to consider: the answer is one probe of its own keys.
+        if let (Value::Object(o), Some(Value::String(s))) = (&this, args.first()) {
+            let b = o.borrow();
+            if matches!(b.internal, Internal::Ordinary) {
+                return Ok(Value::Bool(b.own_contains_key(&crate::value::StrKey(s))));
+            }
+        }
         let key = vm.to_property_key(&arg(args, 0))?;
         let o = this_object(vm, &this)?;
         // A Proxy receiver dispatches [[GetOwnProperty]] (the trap, or the
