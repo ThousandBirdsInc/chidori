@@ -1701,6 +1701,8 @@ pub struct ObjectData {
     /// invalidates those caches. Never set on shaped objects — their shape
     /// identity already pins the key set.
     ic_watched: bool,
+    /// Whether the object's ONE property lives in `slot0` (see there).
+    one_inline: bool,
     pub internal: Internal,
     pub proto: Option<JsObject>,
     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
@@ -1708,6 +1710,34 @@ pub struct ObjectData {
     /// directly to the receiver — even a Proxy — with no traps and no
     /// extensibility check.
     pub privates: Option<Box<IndexMap<u64, PrivateElement>>>,
+    /// The single slot of a shaped object that has exactly one property
+    /// (`one_inline`): it sits in bytes of the heap slot that were padding,
+    /// so such an object — a function's `prototype` object, a one-field
+    /// record, a ref cell — has no slot buffer to allocate, trace and
+    /// free. A second property moves it into the buffer with the rest, so
+    /// for every other object the buffer is the whole story. Holds
+    /// `undefined` when unused.
+    slot0: PropertyKind,
+}
+
+/// The live slots of a shaped object: the inline one, or the buffer.
+macro_rules! live_slots {
+    ($self:ident, $slots:expr) => {
+        if $self.one_inline {
+            std::slice::from_ref(&$self.slot0)
+        } else {
+            &$slots[..]
+        }
+    };
+}
+macro_rules! live_slots_mut {
+    ($self:ident, $slots:expr) => {
+        if $self.one_inline {
+            std::slice::from_mut(&mut $self.slot0)
+        } else {
+            &mut $slots[..]
+        }
+    };
 }
 
 impl ObjectData {
@@ -1720,8 +1750,12 @@ impl ObjectData {
             extensible: false,
             has_idx_keys: false,
             ic_watched: false,
+            one_inline: false,
             internal: Internal::Ordinary,
             privates: None,
+            slot0: PropertyKind::Data {
+                value: Value::Undefined,
+            },
         }
     }
 
@@ -1732,8 +1766,12 @@ impl ObjectData {
             extensible: true,
             has_idx_keys: false,
             ic_watched: false,
+            one_inline: false,
             internal,
             privates: None,
+            slot0: PropertyKind::Data {
+                value: Value::Undefined,
+            },
         }
     }
 
@@ -1750,8 +1788,12 @@ impl ObjectData {
             extensible: true,
             has_idx_keys: false,
             ic_watched: false,
+            one_inline: false,
             internal: Internal::Ordinary,
             privates: None,
+            slot0: PropertyKind::Data {
+                value: Value::Undefined,
+            },
         }
     }
 
@@ -1778,9 +1820,86 @@ impl ObjectData {
             extensible: true,
             has_idx_keys,
             ic_watched: false,
+            one_inline: false,
             internal: Internal::Ordinary,
             privates: None,
+            slot0: PropertyKind::Data {
+                value: Value::Undefined,
+            },
         }
+    }
+
+    /// A plain object born shaped with exactly one property (`shape.len()`
+    /// must be 1): no slot buffer is allocated.
+    pub fn new_shaped_one(
+        proto: Option<JsObject>,
+        shape: Rc<crate::shape::Shape>,
+        kind: PropertyKind,
+        has_idx_keys: bool,
+    ) -> Self {
+        debug_assert_eq!(shape.len(), 1);
+        let mut data = ObjectData::new_shaped(proto, shape);
+        data.slot0 = kind;
+        data.one_inline = true;
+        data.has_idx_keys = has_idx_keys;
+        data
+    }
+
+    /// Every slot of a shaped object, leaving it with none (the caller
+    /// replaces or resets the shape).
+    fn take_slots(&mut self) -> Vec<PropertyKind> {
+        let PropStorage::Shaped { slots, .. } = &mut self.props else {
+            return Vec::new();
+        };
+        if self.one_inline {
+            self.one_inline = false;
+            let kind = std::mem::replace(
+                &mut self.slot0,
+                PropertyKind::Data {
+                    value: Value::Undefined,
+                },
+            );
+            return vec![kind];
+        }
+        std::mem::take(slots)
+    }
+
+    /// Append a slot to a shaped object (the caller moves the shape).
+    /// `reach` is the property count to size a new buffer for.
+    #[inline]
+    fn push_slot(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
+        let PropStorage::Shaped { slots, .. } = &mut self.props else {
+            return;
+        };
+        if self.one_inline {
+            // The second property: both move to the buffer.
+            self.one_inline = false;
+            let first = std::mem::replace(
+                &mut self.slot0,
+                PropertyKind::Data {
+                    value: Value::Undefined,
+                },
+            );
+            if slots.capacity() < 2 {
+                let want = if sized { reach.clamp(2, 4) } else { 4 };
+                slots.reserve_exact(want);
+            }
+            slots.push(first);
+            slots.push(kind);
+            return;
+        }
+        if slots.is_empty() && slots.capacity() == 0 {
+            // The first property: inline.
+            self.slot0 = kind;
+            self.one_inline = true;
+            return;
+        }
+        let len = slots.len();
+        if sized && len == slots.capacity() {
+            let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
+            slots.reserve_exact(want - len);
+        }
+        slots.push(kind);
     }
 
     pub fn private_get(&self, id: u64) -> Option<&PrivateElement> {
@@ -1793,7 +1912,8 @@ impl ObjectData {
     /// mutation.
     fn demote(&mut self) -> &mut crate::fxhash::FxIndexMap<PropertyKey, Property> {
         if matches!(self.props, PropStorage::Shaped { .. }) {
-            if let PropStorage::Shaped { shape, slots } = std::mem::take(&mut self.props) {
+            let slots = self.take_slots();
+            if let PropStorage::Shaped { shape, .. } = std::mem::take(&mut self.props) {
                 let mut map = crate::fxhash::FxIndexMap::with_capacity_and_hasher(
                     slots.len() + 1,
                     Default::default(),
@@ -1837,9 +1957,12 @@ impl ObjectData {
     {
         match &self.props {
             PropStorage::Dict(m) => m.get(key).map(Property::as_ref),
-            PropStorage::Shaped { shape, slots } => shape
-                .find(key)
-                .map(|(slot, _, flags)| PropRef::shaped(&slots[slot as usize], flags)),
+            PropStorage::Shaped { shape, slots } => {
+                let slots = live_slots!(self, slots);
+                shape
+                    .find(key)
+                    .map(|(slot, _, flags)| PropRef::shaped(&slots[slot as usize], flags))
+            }
         }
     }
 
@@ -1851,9 +1974,12 @@ impl ObjectData {
     {
         match &mut self.props {
             PropStorage::Dict(m) => m.get_mut(key).map(Property::as_mut),
-            PropStorage::Shaped { shape, slots } => shape
-                .find(key)
-                .map(|(slot, _, flags)| PropMut::shaped(&mut slots[slot as usize], flags)),
+            PropStorage::Shaped { shape, slots } => {
+                let slots = live_slots_mut!(self, slots);
+                shape
+                    .find(key)
+                    .map(|(slot, _, flags)| PropMut::shaped(&mut slots[slot as usize], flags))
+            }
         }
     }
 
@@ -1868,6 +1994,7 @@ impl ObjectData {
         match &self.props {
             PropStorage::Dict(m) => m.get_full(key).map(|(i, k, p)| (i, k, p.as_ref())),
             PropStorage::Shaped { shape, slots } => {
+                let slots = live_slots!(self, slots);
                 let (slot, k, flags) = shape.find(key)?;
                 Some((
                     slot as usize,
@@ -1887,6 +2014,7 @@ impl ObjectData {
         match &mut self.props {
             PropStorage::Dict(m) => m.get_full_mut(key).map(|(i, k, p)| (i, k, p.as_mut())),
             PropStorage::Shaped { shape, slots } => {
+                let slots = live_slots_mut!(self, slots);
                 let (slot, k, flags) = shape.find(key)?;
                 Some((
                     slot as usize,
@@ -1929,6 +2057,7 @@ impl ObjectData {
                 if let Some((slot, _, old_flags)) = shape.find(&key) {
                     // Replacing at an existing key keeps slot order in both
                     // modes; the shape changes only with the attributes.
+                    let slots = live_slots_mut!(self, slots);
                     let old = std::mem::replace(&mut slots[slot as usize], prop.kind);
                     if flags != old_flags {
                         let next = shape.with_flags_at(slot, flags);
@@ -1936,18 +2065,15 @@ impl ObjectData {
                     }
                     return Some(Property::from_parts(old, old_flags));
                 }
-                if crate::shape::Shape::can_append(&key, slots.len()) {
+                let len = if self.one_inline { 1 } else { slots.len() };
+                if crate::shape::Shape::can_append(&key, len) {
                     let next = shape.transition_with(key, flags);
                     let reach = shape.note_step(&next);
                     // Another holder of `next` means objects have taken this
                     // step before: size the buffer as the cached path does.
-                    let len = slots.len();
-                    if len == slots.capacity() && Rc::strong_count(&next) > 1 {
-                        let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
-                        slots.reserve_exact(want - len);
-                    }
+                    let sized = Rc::strong_count(&next) > 1;
                     *shape = next;
-                    slots.push(prop.kind);
+                    self.push_slot(prop.kind, reach, sized);
                     return None;
                 }
             }
@@ -2053,19 +2179,14 @@ impl ObjectData {
         value: Value,
     ) -> Result<(), Value> {
         match &mut self.props {
-            PropStorage::Shaped { shape, slots } if Rc::ptr_eq(shape, from) => {
+            PropStorage::Shaped { shape, .. } if Rc::ptr_eq(shape, from) => {
                 // A cached step is one other objects have taken before, so
                 // the shape's reach is a real prediction: size a full buffer
                 // for it (at most doubling past the default growth, so a
                 // lineage that branches wastes little) instead of 4-8-16-32.
                 let reach = from.note_step(to);
-                let len = slots.len();
-                if len == slots.capacity() {
-                    let want = reach.clamp(len + 1, (2 * (len + 1)).max(4));
-                    slots.reserve_exact(want - len);
-                }
                 *shape = to.clone();
-                slots.push(PropertyKind::Data { value });
+                self.push_slot(PropertyKind::Data { value }, reach, true);
                 Ok(())
             }
             _ => Err(value),
@@ -2078,7 +2199,7 @@ impl ObjectData {
     #[inline]
     pub fn own_prop_at(&self, i: usize) -> Option<PropRef<'_>> {
         match &self.props {
-            PropStorage::Shaped { shape, slots } => slots
+            PropStorage::Shaped { shape, slots } => live_slots!(self, slots)
                 .get(i)
                 .map(|k| PropRef::shaped(k, shape.flags_at(i as u32))),
             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p.as_ref()),
@@ -2089,7 +2210,7 @@ impl ObjectData {
     #[inline]
     pub fn own_prop_at_mut(&mut self, i: usize) -> Option<PropMut<'_>> {
         match &mut self.props {
-            PropStorage::Shaped { shape, slots } => slots
+            PropStorage::Shaped { shape, slots } => live_slots_mut!(self, slots)
                 .get_mut(i)
                 .map(|k| PropMut::shaped(k, shape.flags_at(i as u32))),
             PropStorage::Dict(m) => m.get_index_mut(i).map(|(_, p)| p.as_mut()),
@@ -2102,7 +2223,13 @@ impl ObjectData {
     #[inline]
     pub fn own_kind_at(&self, i: usize) -> Option<&PropertyKind> {
         match &self.props {
-            PropStorage::Shaped { slots, .. } => slots.get(i),
+            // The buffer first: only an object with a single property
+            // misses there and has it inline.
+            PropStorage::Shaped { slots, .. } => match slots.get(i) {
+                Some(k) => Some(k),
+                None if i == 0 && self.one_inline => Some(&self.slot0),
+                None => None,
+            },
             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
         }
     }
@@ -2114,7 +2241,11 @@ impl ObjectData {
     #[inline]
     pub fn own_shaped_kind_at_mut(&mut self, i: usize) -> Option<&mut PropertyKind> {
         match &mut self.props {
-            PropStorage::Shaped { slots, .. } => slots.get_mut(i),
+            PropStorage::Shaped { slots, .. } => match slots.get_mut(i) {
+                Some(k) => Some(k),
+                None if i == 0 && self.one_inline => Some(&mut self.slot0),
+                None => None,
+            },
             PropStorage::Dict(_) => None,
         }
     }
@@ -2127,7 +2258,7 @@ impl ObjectData {
             PropStorage::Dict(m) => m.get_index(i).map(|(k, p)| (k, p.as_ref())),
             PropStorage::Shaped { shape, slots } => {
                 let (k, flags) = shape.entry_at(i as u32)?;
-                Some((k, PropRef::shaped(slots.get(i)?, flags)))
+                Some((k, PropRef::shaped(live_slots!(self, slots).get(i)?, flags)))
             }
         }
     }
@@ -2139,7 +2270,10 @@ impl ObjectData {
             PropStorage::Dict(m) => m.get_index_mut(i).map(|(k, p)| (k, p.as_mut())),
             PropStorage::Shaped { shape, slots } => {
                 let (k, flags) = shape.entry_at(i as u32)?;
-                Some((k, PropMut::shaped(slots.get_mut(i)?, flags)))
+                Some((
+                    k,
+                    PropMut::shaped(live_slots_mut!(self, slots).get_mut(i)?, flags),
+                ))
             }
         }
     }
@@ -2151,7 +2285,7 @@ impl ObjectData {
         use crate::gc::Trace;
         match &self.props {
             PropStorage::Shaped { slots, .. } => {
-                for kind in slots {
+                for kind in live_slots!(self, slots) {
                     kind.trace(t);
                 }
             }
@@ -2168,7 +2302,7 @@ impl ObjectData {
     pub fn own_len(&self) -> usize {
         match &self.props {
             PropStorage::Dict(m) => m.len(),
-            PropStorage::Shaped { slots, .. } => slots.len(),
+            PropStorage::Shaped { slots, .. } => live_slots!(self, slots).len(),
         }
     }
 
@@ -2190,7 +2324,7 @@ impl ObjectData {
     pub fn own_is_empty(&self) -> bool {
         match &self.props {
             PropStorage::Dict(m) => m.is_empty(),
-            PropStorage::Shaped { slots, .. } => slots.is_empty(),
+            PropStorage::Shaped { slots, .. } => !self.one_inline && slots.is_empty(),
         }
     }
 
@@ -2202,7 +2336,7 @@ impl ObjectData {
             PropStorage::Shaped { shape, slots } if slots.len() <= ITER_WALK_MAX => {
                 OwnIter::Shaped {
                     shape,
-                    slots,
+                    slots: live_slots!(self, slots),
                     pos: 0,
                 }
             }
@@ -2222,7 +2356,7 @@ impl ObjectData {
                 OwnKeys::Shaped {
                     shape,
                     pos: 0,
-                    len: slots.len() as u32,
+                    len: live_slots!(self, slots).len() as u32,
                 }
             }
             PropStorage::Shaped { shape, .. } => {
@@ -2245,7 +2379,7 @@ impl ObjectData {
     pub fn own_capacity(&self) -> usize {
         match &self.props {
             PropStorage::Dict(m) => m.capacity(),
-            PropStorage::Shaped { slots, .. } => slots.capacity(),
+            PropStorage::Shaped { slots, .. } => slots.capacity().max(self.one_inline as usize),
         }
     }
 
@@ -2261,6 +2395,10 @@ impl ObjectData {
             PropStorage::Shaped { shape, slots } => {
                 slots.clear();
                 *shape = shape.root();
+                self.one_inline = false;
+                self.slot0 = PropertyKind::Data {
+                    value: Value::Undefined,
+                };
             }
         }
     }
@@ -2273,6 +2411,8 @@ impl ObjectData {
         if self.ic_watched {
             bump_dict_epoch();
         }
+        // An inline slot belongs to the shaped storage being replaced.
+        drop(self.take_slots());
         self.props = PropStorage::Dict(Box::new(map));
     }
 
@@ -2286,9 +2426,10 @@ impl ObjectData {
         if self.ic_watched {
             bump_dict_epoch();
         }
+        let slots = self.take_slots();
         match std::mem::take(&mut self.props) {
             PropStorage::Dict(m) => PropsIntoValues::Dict(m.into_values()),
-            PropStorage::Shaped { slots, .. } => PropsIntoValues::Slots(slots.into_iter()),
+            PropStorage::Shaped { .. } => PropsIntoValues::Slots(slots.into_iter()),
         }
     }
     /// Does `props` hold a (reified) entry for the array index `idx`?

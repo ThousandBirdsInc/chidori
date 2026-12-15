@@ -835,6 +835,18 @@ impl Vm {
                 }
             }
         };
+        let mut values = values;
+        if tpl.map.len() == 1 {
+            // A single property needs no slot buffer.
+            if let Some(value) = values.next() {
+                return self.alloc(ObjectData::new_shaped_one(
+                    Some(self.realm.object_proto),
+                    shape,
+                    PropertyKind::Data { value },
+                    tpl.has_idx_keys,
+                ));
+            }
+        }
         let mut slots = Vec::with_capacity(tpl.map.len());
         slots.extend(values.map(|value| PropertyKind::Data { value }));
         debug_assert_eq!(slots.len(), tpl.map.len(), "template arity");

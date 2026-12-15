@@ -575,3 +575,57 @@ fn attributes_live_in_the_shape() {
         r#"49,7,bc,1,7,3,abc,2,true,{"a":1,"b":2,"c":3},5,true,false,{"a":1,"b":5,"c":3},g,{"value":49,"writable":false,"enumerable":true,"configurable":true}"#
     );
 }
+
+/// An object with a single property keeps it beside the object header
+/// instead of in a separate slot buffer. Nothing about that may show:
+/// growth, deletion, attribute changes, accessors, enumeration.
+#[test]
+fn single_property_objects_behave_like_any_other() {
+    assert_eq!(
+        run(r#"
+            const out = [];
+            function one(v) { return { a: v }; }
+            function rd(o) { return o.a; }
+            function wr(o, v) { o.a = v; return o.a; }
+            const xs = [];
+            for (let i = 0; i < 40; i++) xs.push(one(i));
+            let s = 0;
+            for (const o of xs) s += rd(o);
+            out.push(s);
+            for (const o of xs) wr(o, 2);
+            out.push(xs.reduce((t, o) => t + o.a, 0));
+            // grow one of them: the others keep reading through the same site
+            xs[3].b = 'B'; xs[3].c = 'C';
+            out.push(rd(xs[3]), xs[3].b, xs[3].c, Object.keys(xs[3]).join(''), rd(xs[4]));
+            // delete the only property, then add again
+            delete xs[5].a; out.push(rd(xs[5]), Object.keys(xs[5]).length);
+            xs[5].a = 'again'; out.push(rd(xs[5]));
+            // accessor in the only slot
+            Object.defineProperty(xs[6], 'a', { get() { return 'got'; }, configurable: true });
+            out.push(rd(xs[6]), wr(xs[6], 1));
+            // read-only single slot
+            Object.defineProperty(xs[7], 'a', { writable: false });
+            out.push(wr(xs[7], 9));
+            Object.freeze(xs[8]); out.push(wr(xs[8], 9), Object.isFrozen(xs[8]));
+            // enumeration, spread, JSON, entries
+            out.push(JSON.stringify(xs[9]), JSON.stringify({ ...xs[9], z: 1 }), Object.entries(xs[9]).join('|'));
+            let ks = ''; for (const k in xs[10]) ks += k; out.push(ks);
+            // constructor-built single field and a later second
+            function Box(v) { this.v = v; }
+            const bs = []; for (let i = 0; i < 20; i++) bs.push(new Box(i));
+            bs[2].w = 5; out.push(bs.map(b => b.v).join(''), bs[2].w, JSON.stringify(bs[2]));
+            // function prototype objects (one property: constructor)
+            function F() {} out.push(F.prototype.constructor === F, Object.getOwnPropertyNames(F.prototype).join(''));
+            F.prototype.m = function () { return 'm'; }; out.push(new F().m(), Object.keys(F.prototype).join(''));
+            // Object.assign / defineProperties onto single
+            const t = Object.assign({ q: 1 }, { q: 2 }); out.push(t.q);
+            const u = { only: 1 }; Object.defineProperty(u, 'only', { enumerable: false }); out.push(Object.keys(u).length, u.only);
+            const e = {}; e.x = 1; const e2 = structuredClone ? 0 : 0; out.push(JSON.stringify(e));
+            const arr = []; arr.tag = 't'; out.push(arr.tag, arr.length);
+            const sym = Symbol('s'); const so = { [sym]: 4 }; out.push(so[sym], Object.getOwnPropertySymbols(so).length);
+            const idx = { 7: 'seven' }; idx[3] = 'three'; out.push(Object.keys(idx).join(''));
+            out.join(',')
+        "#),
+        r#"780,80,2,B,C,abc,2,,0,again,got,got,2,2,true,{"a":2},{"a":2,"z":1},a,2,a,012345678910111213141516171819,5,{"v":2,"w":5},true,constructor,m,m,2,0,1,{"x":1},t,0,4,1,37"#
+    );
+}

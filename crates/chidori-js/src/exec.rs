@@ -9485,10 +9485,10 @@ impl Vm {
         // no `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
         // written once the function object exists.
         let proto_obj = if ctor_like {
-            Some(self.alloc(ObjectData::new_shaped_with(
+            Some(self.alloc(ObjectData::new_shaped_one(
                 Some(self.realm.object_proto),
                 shapes.prototype_object.clone(),
-                vec![hidden(Value::Undefined)],
+                hidden(Value::Undefined),
                 false,
             )))
         } else if generator_like {
