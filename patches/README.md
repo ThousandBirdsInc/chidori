@@ -32,6 +32,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0023 | Design phase 1: a paused run resumes from its engine image by default (`CHIDORI_MAINLINE_IMAGE=0` opts out); the journal remains the fallback and source of truth | Resume no longer re-executes history for `input()` pauses |
 | 0024 | Design phase 2: direct argument binding also runs under the production op budget, charging the skipped units exactly | Budgeted run 2.1% fewer instructions (7.769 → 7.602 G); a budgeted run was measured 34% slower than an unbudgeted one |
 | 0025 | Design phase 2: a register-tier call to a register-tier function runs inside the same loop, with the caller parked, instead of recursing through Rust | 0.85% fewer instructions (5.784 → 5.735 G); deep recursion no longer uses native stack |
+| 0026 | Design phase 2: values are 24 bytes instead of 32 in default builds (the fixed tag layout is kept only for the jit feature) | About 5% faster wall time (best of four 5156 → 4911 ms); instruction count rises 6% (5.736 → 6.104 G) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
