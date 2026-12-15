@@ -43,6 +43,26 @@ impl FxHasher {
     }
 }
 
+/// The little-endian value of 1 to 7 bytes, zero-extended. Two overlapping
+/// fixed-width reads cover every length, where copying a variable number of
+/// bytes into a buffer is a `memcpy` call: most property keys are shorter
+/// than eight bytes, so that call was most of the cost of hashing one.
+#[inline]
+fn tail_le(rem: &[u8]) -> u64 {
+    let n = rem.len();
+    if n >= 4 {
+        let lo = u32::from_le_bytes([rem[0], rem[1], rem[2], rem[3]]) as u64;
+        let hi = u32::from_le_bytes([rem[n - 4], rem[n - 3], rem[n - 2], rem[n - 1]]) as u64;
+        lo | hi << (8 * (n - 4))
+    } else if n >= 2 {
+        let lo = u16::from_le_bytes([rem[0], rem[1]]) as u64;
+        let hi = u16::from_le_bytes([rem[n - 2], rem[n - 1]]) as u64;
+        lo | hi << (8 * (n - 2))
+    } else {
+        rem[0] as u64
+    }
+}
+
 impl Hasher for FxHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
@@ -53,10 +73,8 @@ impl Hasher for FxHasher {
         }
         let rem = chunks.remainder();
         if !rem.is_empty() {
-            let mut buf = [0u8; 8];
-            buf[..rem.len()].copy_from_slice(rem);
             // Fold the remainder length in so "ab" and "ab\0" differ.
-            self.add_to_hash(u64::from_le_bytes(buf) ^ (rem.len() as u64));
+            self.add_to_hash(tail_le(rem) ^ (rem.len() as u64));
         }
     }
     #[inline]
@@ -102,6 +120,16 @@ mod tests {
         let b1: BuildHasherDefault<FxHasher> = Default::default();
         let b2: BuildHasherDefault<FxHasher> = Default::default();
         assert_eq!(b1.hash_one("prototype"), b2.hash_one("prototype"));
+    }
+
+    #[test]
+    fn tail_matches_a_zero_padded_copy() {
+        let bytes: Vec<u8> = (1..=7u8).map(|i| i.wrapping_mul(37) | 0x80).collect();
+        for n in 1..=7 {
+            let mut buf = [0u8; 8];
+            buf[..n].copy_from_slice(&bytes[..n]);
+            assert_eq!(tail_le(&bytes[..n]), u64::from_le_bytes(buf), "length {n}");
+        }
     }
 
     #[test]
