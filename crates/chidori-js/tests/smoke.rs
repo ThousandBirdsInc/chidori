@@ -465,3 +465,86 @@ fn indexed_arguments_read_in_a_repeated_callback() {
         "12abc def34"
     );
 }
+
+/// `indexOf` on two ASCII strings searches the bytes in place; every
+/// other pair goes the code-unit way. Both must give the same answers,
+/// for inline and heap strings, every position form, and an empty needle.
+#[test]
+fn index_of_ascii_and_general_agree() {
+    let src = r#"
+        var long = "the quick brown fox jumps over the lazy dog -- twice";
+        var out = [];
+        var hays = ["", "a", "--x", "background-color", long, long + long];
+        var needles = ["", "-", "--", "o", "the", "dog -- twice", "zz", long];
+        var positions = [undefined, 0, 1, 5, -3, 1e9, NaN, "2", Infinity, 2.9];
+        for (var h of hays) for (var n of needles) for (var p of positions) {
+            var got = p === undefined ? h.indexOf(n) : h.indexOf(n, p);
+            // The same search with a non-ASCII character on both sides
+            // (so neither string is ASCII), shifted back by one.
+            var wide = ("é" + h).indexOf(n, p === undefined ? 1 : Math.max(0, Math.min(h.length, Math.trunc(Number(p)) || 0)) + 1);
+            var want = wide < 0 ? -1 : wide - 1;
+            if (got !== want) out.push([h.length, n, String(p), got, want].join("/"));
+        }
+        // Coercion order and non-string operands still take the general path.
+        var order = [];
+        "abc".indexOf({ toString() { order.push("s"); return "c"; } },
+                      { valueOf() { order.push("p"); return 0; } });
+        out.push(order.join(""));
+        out.push("a1b".indexOf(1), "undefined".indexOf(), "😀x".indexOf("x"));
+        out.push(String.prototype.indexOf.call(12345, "34"));
+        out.join(",")
+    "#;
+    assert_eq!(run(src), "sp,1,0,2,2");
+}
+
+/// The comparison and `typeof` paths chosen by a value's kind, end to end.
+#[test]
+fn equality_and_typeof_by_kind() {
+    let src = r#"
+        var o = {}, f = function () {}, s = Symbol("s"), long = "a string too long to be stored inline";
+        var vals = [o, {}, f, 0, -0, 1.5, NaN, true, false, null, undefined, s, 10n, 10n, "", "ab", "ab", long, long + ""];
+        var out = [];
+        for (var i = 0; i < vals.length; i++) {
+            var row = "";
+            for (var j = 0; j < vals.length; j++) {
+                var a = vals[i], b = vals[j];
+                var strict = a === b, loose = a == b;
+                if ((a !== b) === strict || (a != b) === loose) row += "!";
+                row += strict ? "S" : loose ? "L" : ".";
+            }
+            out.push(row);
+        }
+        var types = vals.map(function (v) { return typeof v; }).join(" ");
+        var isFn = vals.filter(function (v) { return "function" === typeof v && typeof v !== "object"; }).length;
+        var truthy = vals.map(function (v) { return v ? 1 : 0; }).join("");
+        var k = vals.map(function (v) { return (v === "ab" ? "s" : "") + (v == "ab" ? "l" : "") + (v !== 1.5 ? "" : "n") + (v != 0 ? "" : "z"); }).join("|");
+        out.join("\n") + "\n" + types + "\n" + isFn + "\n" + truthy + "\n" + k
+    "#;
+    let expected = [
+        "S..................",
+        ".S.................",
+        "..S................",
+        "...SS...L.....L....",
+        "...SS...L.....L....",
+        ".....S.............",
+        "...................",
+        ".......S...........",
+        "...LL...S.....L....",
+        ".........SL........",
+        ".........LS........",
+        "...........S.......",
+        "............SS.....",
+        "............SS.....",
+        "...LL...L.....S....",
+        "...............SS..",
+        "...............SS..",
+        ".................SS",
+        ".................SS",
+        "object object function number number number number boolean boolean object undefined symbol bigint bigint string string string string string",
+        "1",
+        "1110010100011101111",
+        "|||z|z|n|||z||||||z|sl|sl||",
+    ]
+    .join("\n");
+    assert_eq!(run(src), expected);
+}
