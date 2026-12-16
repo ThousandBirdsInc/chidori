@@ -223,19 +223,48 @@ impl Vm {
         }
         if let Value::Object(o) = &func {
             let o = *o;
-            let (callable, is_proxy) = {
-                let b = o.borrow();
-                (b.is_callable(), matches!(b.internal, Internal::Proxy(_)))
+            // One look at the callee says what it is and takes what running
+            // it needs; a native or bytecode function is then called from
+            // here, under the same depth guard and collection block
+            // `call_object` applies.
+            enum Disp {
+                Native(NativeFn),
+                Bytecode(Rc<BytecodeFunction>),
+                Bound,
+                Proxy(bool),
+                NotCallable,
+            }
+            let disp = match &o.borrow().internal {
+                Internal::Function(FunctionInner::Native(nf)) => Disp::Native(nf.func.clone()),
+                Internal::Function(FunctionInner::Bytecode(bf)) => Disp::Bytecode(bf.clone()),
+                Internal::Function(FunctionInner::Bound(_)) => Disp::Bound,
+                // A callable Proxy ([[Call]] forwards to the apply trap /
+                // target).
+                Internal::Proxy(p) => Disp::Proxy(p.callable),
+                _ => Disp::NotCallable,
             };
-            // A callable Proxy ([[Call]] forwards to the apply trap / target);
-            // checked before the ordinary function path, since a proxy now
-            // reports `is_callable` via its captured flag.
-            if is_proxy {
-                if callable {
-                    return self.proxy_call(&o, this, args);
+            match disp {
+                Disp::Native(_) | Disp::Bytecode(_) => {
+                    self.call_depth += 1;
+                    if self.call_depth > self.max_call_depth {
+                        self.call_depth -= 1;
+                        return Err(self.throw_range("Maximum call stack size exceeded"));
+                    }
+                    self.gc_block += 1;
+                    let r = match disp {
+                        Disp::Native(f) => f(self, this, args),
+                        Disp::Bytecode(bf) => {
+                            self.call_bytecode(&o, bf, this, args, Value::Undefined, false)
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.gc_block -= 1;
+                    self.call_depth -= 1;
+                    return r;
                 }
-            } else if callable {
-                return self.call_object(&o, this, args, Value::Undefined);
+                Disp::Bound => return self.call_object(&o, this, args, Value::Undefined),
+                Disp::Proxy(true) => return self.proxy_call(&o, this, args),
+                Disp::Proxy(false) | Disp::NotCallable => {}
             }
         }
         let desc = self.describe(&func);
@@ -4072,8 +4101,24 @@ impl Vm {
                     Value::Object(o) => *o,
                     _ => *cobj,
                 };
-                let proto_val =
-                    self.get_prop(&Value::Object(nt_obj), &PropertyKey::str("prototype"))?;
+                // A function's own `prototype` data property is read where
+                // it lies; anything else (an accessor, a proxy, a function
+                // without one) is the general lookup's.
+                let own = {
+                    let b = nt_obj.borrow();
+                    match &b.internal {
+                        Internal::Function(_) => b
+                            .own_get(&crate::value::StrKeyRef("prototype"))
+                            .and_then(|p| p.value().cloned()),
+                        _ => None,
+                    }
+                };
+                let proto_val = match own {
+                    Some(v) => v,
+                    None => {
+                        self.get_prop(&Value::Object(nt_obj), &PropertyKey::str("prototype"))?
+                    }
+                };
                 let proto = match proto_val {
                     Value::Object(o) => Some(o),
                     // GetPrototypeFromConstructor step 4: a non-object
