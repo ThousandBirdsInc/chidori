@@ -1,0 +1,217 @@
+From 32609849d9dcc6810cd7dd5b3b7571a754c83d7d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 01:22:36 +0000
+Subject: [PATCH] engine: a returning call writes its result register and skips
+ the resume look
+
+A script-to-script return used to hand its value to the caller through the
+caller's operand stack: push on the way out, then the frame prologue popped
+it, looked the call op up again to find its destination and stored it. The
+parked caller now remembers the destination register (`Frame::ret_dst`) and
+the leaving code writes the value there directly.
+
+The prologue's look for a pending throw or a resumed value is skipped for a
+frame a call just entered or a value just returned to (neither can have
+one), and the register-window resize moved out of the prologue to the two
+places a frame first becomes current.
+
+Console benchmark, callgrind (I refs / D1 misses / LLd misses):
+  before                         16,828,139,665  142.05M  18.16M
+  result register written direct 16,775,619,089  139.22M  18.15M
+  (with the trace-sink check of the next commit: 16,688,182,795)
+  + resize out of the prologue   16,634,346,824  137.66M  18.22M
+  + resume look skipped          16,613,406,331  137.93M  18.15M
+Together -128M instructions (-0.76%) for this change; the same binary
+varies by about 9M between runs.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs  | 52 +++++++++++++++++++++++++---------
+ crates/chidori-js/src/gc.rs    |  1 +
+ crates/chidori-js/src/image.rs |  1 +
+ crates/chidori-js/src/vm.rs    |  5 ++++
+ 4 files changed, 45 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index f0abd75..bc7519c 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3740,6 +3740,7 @@ impl Vm {
+                 trace_token: None,
+                 skip_delegation_throw: false,
+                 lean: 0,
++                ret_dst: 0,
+                 eval_vars: None,
+                 priv_env: None,
+             }),
+@@ -5851,6 +5852,20 @@ impl Vm {
+         use crate::reg::{ROp, RUnary};
+         let mut depth: usize = 0;
+         let mut poll: u32 = 0;
++        // Registers 0..num_locals are the localized bindings (already sized
++        // by `init_frame`); the rest are the canonical operand slots.
++        // Grow-only, like `init_frame`: a pooled frame that last served a
++        // larger function keeps its longer (all-`undefined`) register file.
++        // Every frame is given the whole window before it becomes current:
++        // here, and where a call enters its callee.
++        if frame.locals.len() < REG_WINDOW {
++            frame.locals.resize(REG_WINDOW, Value::Undefined);
++        }
++        // Whether the frame about to run may have something waiting for it:
++        // a settled await's value or rejection (the frame this activation
++        // starts with) or a callee's throw. A frame entered by a call, or
++        // returned to with a value, has nothing, and skips the look.
++        let mut resumed = true;
+         'frame: loop {
+             let proto_rc: Rc<crate::bytecode::FuncProto> = Rc::clone(frame.func.proto.get());
+             let proto = &proto_rc;
+@@ -5881,13 +5896,18 @@ impl Vm {
+                     match outcome {
+                         Flow::Return(v) => {
+                             self.trace_exit(token, false);
+-                            frame.stack.push(v);
++                            // Straight into the register the caller's call
++                            // op names (`Frame::ret_dst`).
++                            let dst = frame.ret_dst as usize & RM;
++                            Value::put(&mut frame.locals[dst], v);
++                            resumed = false;
+                         }
+                         Flow::Throw(e) => {
+                             let pos = self.throw_pos.take();
+                             self.record_unwind_frame(&e, proto, pos);
+                             self.trace_exit(token, true);
+                             frame.pending_throw = Some(e);
++                            resumed = true;
+                         }
+                         Flow::Suspend(_) => unreachable!("a plain function does not suspend"),
+                     }
+@@ -5895,13 +5915,6 @@ impl Vm {
+                     continue 'frame;
+                 }};
+             }
+-            // Registers 0..num_locals are the localized bindings (already sized
+-            // by `init_frame`); the rest are the canonical operand slots.
+-            // Grow-only, like `init_frame`: a pooled frame that last served a
+-            // larger function keeps its longer (all-`undefined`) register file.
+-            if frame.locals.len() < REG_WINDOW {
+-                frame.locals.resize(REG_WINDOW, Value::Undefined);
+-            }
+             // The register file as a fixed-size window: every register index is
+             // masked to the window (`RM`), so the compiler can prove each access
+             // in bounds and emits no check. `regify` refuses a function whose
+@@ -5924,10 +5937,14 @@ impl Vm {
+             // the awaited result arrives on the otherwise unused operand stack
+             // (`resume_frame`) and belongs in the await's destination register;
+             // a rejection arrives as `pending_throw` and is raised at the await.
++            // A call's result is already in its register (`done!`); what the
++            // callee threw arrives as `pending_throw` too, raised at the call.
+             // Only `await` suspends a register frame, so `pending_return` (a
+             // generator's `.return()`) never reaches one.
+             debug_assert!(frame.pending_return.is_none());
+-            if let Some(e) = frame.pending_throw.take() {
++            debug_assert!(resumed || (frame.pending_throw.is_none() && frame.stack.is_empty()));
++            if !resumed {
++            } else if let Some(e) = frame.pending_throw.take() {
+                 let at = reg.pos.get(pc.saturating_sub(1)).copied();
+                 match self.reg_do_completion(
+                     &mut frame,
+@@ -5951,12 +5968,10 @@ impl Vm {
+                 }
+             } else if let Some(v) = frame.stack.pop() {
+                 match reg.code.get(pc.wrapping_sub(1)) {
+-                    Some(
+-                        ROp::Await { dst, .. } | ROp::Call { dst, .. } | ROp::CallRegs { dst, .. },
+-                    ) => {
++                    Some(ROp::Await { dst, .. }) => {
+                         Value::put(&mut frame.locals[*dst as usize & RM], v);
+                     }
+-                    _ => unreachable!("a register frame is resumed only at an await or a call"),
++                    _ => unreachable!("a register frame is resumed only at an await"),
+                 }
+             }
+             let mut regs = win!();
+@@ -6248,6 +6263,8 @@ impl Vm {
+                                         callee.ip = 0;
+                                     }
+                                 }
++                                // Asked here, so that a run nobody traces
++                                // makes no call to find that out.
+                                 callee.trace_token = self.trace_enter(bf.proto.get());
+                                 callee.lean = creg.lean;
+                                 set_value_slot(&mut callee.this, this_v);
+@@ -6256,10 +6273,12 @@ impl Vm {
+                                 // let go of it without the drop-glue call.
+                                 drop(crate::value::Taken::new(func_v));
+                                 frame.ip = pc!();
++                                frame.ret_dst = $dst;
+                                 let caller = std::mem::replace(&mut frame, callee);
+                                 self.gc_parked.push(caller);
+                                 self.gc_running_frames += 1;
+                                 depth += 1;
++                                resumed = false;
+                                 if self.gc_due.get() && self.gc_block == 0 {
+                                     self.gc_safepoint(&frame);
+                                 }
+@@ -6273,12 +6292,17 @@ impl Vm {
+                                     regs = win!();
+                                     r
+                                 }
+-                                DirectCall::Enter(callee) => {
++                                DirectCall::Enter(mut callee) => {
++                                    if callee.locals.len() < REG_WINDOW {
++                                        callee.locals.resize(REG_WINDOW, Value::Undefined);
++                                    }
+                                     frame.ip = pc!();
++                                    frame.ret_dst = $dst;
+                                     let caller = std::mem::replace(&mut frame, callee);
+                                     self.gc_parked.push(caller);
+                                     self.gc_running_frames += 1;
+                                     depth += 1;
++                                    resumed = false;
+                                     if self.gc_due.get() && self.gc_block == 0 {
+                                         self.gc_safepoint(&frame);
+                                     }
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 21250c8..eb56e21 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1355,6 +1355,7 @@ impl Trace for Frame {
+             trace_token: _,
+             skip_delegation_throw: _,
+             lean: _,
++            ret_dst: _,
+             eval_vars,
+             priv_env: _,
+         } = self;
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 2c6e49b..2e35146 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -2360,6 +2360,7 @@ impl<'a> Decoder<'a> {
+             trace_token: None,
+             skip_delegation_throw: img.skip_delegation_throw,
+             lean: 0,
++            ret_dst: 0,
+             eval_vars: match &img.eval_vars {
+                 Some(o) => Some(self.obj(o)?),
+                 None => None,
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 5a98734..3680459 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -159,6 +159,11 @@ pub struct Frame {
+     /// the frame its code can have touched and so what leaving it scrubs.
+     /// Zero in every pooled, suspended or imaged frame.
+     pub lean: u8,
++    /// While the frame is parked under a call the register loop entered:
++    /// the register that call's result goes to (the call op's `dst`), so
++    /// the return writes it without looking the op up again. Meaningless
++    /// at any other time.
++    pub ret_dst: u16,
+     /// For functions containing direct `eval`: the object holding sloppy
+     /// eval-introduced `var`s (also pushed as the outermost with-scope, so
+     /// dynamic name ops and nested closures resolve them). `None` elsewhere.
+-- 
+2.43.0
+

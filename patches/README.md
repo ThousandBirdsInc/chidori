@@ -94,6 +94,10 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0085 | Plain tag bytes in `Value`; cloning a handle, number or boolean is one compare and a copy | Instructions −3.85% |
 | 0086 | Cloning a short string value is the same 16-byte copy | Instructions −0.73% |
 | 0087 | Comparing with `null` or `undefined` reads the tag, for `==` as well as `===` | Instructions −1.11% |
+| 0088 | A returning call writes the caller's result register directly and skips the resume lookup | Instructions −0.76% |
+| 0089 | A lean call tests for a trace sink before calling into it | Instructions −0.52% |
+| 0090 | The register loop chains parked callers through their callees | Instructions −1.0% |
+| 0091 | A native function called from the register loop reads its arguments in place | Instructions −1.3% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

@@ -1,0 +1,42 @@
+From 2caa925c2d89fa5f387a1f890cf8960d6a51d473 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 01:22:45 +0000
+Subject: [PATCH] engine: a lean call asks whether a trace sink is installed
+ before calling it
+
+`trace_enter` is an out-of-line call that returns `None` when nobody
+traces, and the lean call entry made it for every call. The entry now
+tests the sink itself and leaves the pooled frame's (already `None`)
+token alone when there is none.
+
+Console benchmark, callgrind (I refs / D1 misses / LLd misses), measured
+on top of the direct result-register write:
+  before  16,775,619,089  139.22M  18.15M
+  after   16,688,182,795  139.76M  18.18M
+-87M instructions (-0.52%).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index bc7519c..7871729 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6265,7 +6265,10 @@ impl Vm {
+                                 }
+                                 // Asked here, so that a run nobody traces
+                                 // makes no call to find that out.
+-                                callee.trace_token = self.trace_enter(bf.proto.get());
++                                // (A pooled frame's token is `None`.)
++                                if self.trace_sink.is_some() {
++                                    callee.trace_token = self.trace_enter(bf.proto.get());
++                                }
+                                 callee.lean = creg.lean;
+                                 set_value_slot(&mut callee.this, this_v);
+                                 callee.func = bf;
+-- 
+2.43.0
+

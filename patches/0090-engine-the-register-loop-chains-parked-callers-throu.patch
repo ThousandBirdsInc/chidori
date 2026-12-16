@@ -1,0 +1,218 @@
+From 7e0c7824815fe1de14aa2e8bc2897ecbfd6a846a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 02:40:09 +0000
+Subject: [PATCH] engine: the register loop chains parked callers through their
+ callees
+
+A script-to-script call parked the caller by pushing it on `Vm::gc_parked`
+(an out-of-line `Vec::push_mut` call per call) and popped it again on
+return, counting it into `gc_running_frames` both ways. The caller now
+hangs off the callee that runs above it (`Frame::caller`): parking is one
+store, returning one take, and the collector reaches the chain from the
+frame it is handed or finds in `gc_parked` (`Frame::trace` walks it in a
+loop). The chained callers are no longer counted as running frames, which
+keeps the safepoint condition as it was, and the loop's own depth counter
+is gone: the frame an activation started with is the one without a caller.
+
+Console benchmark, callgrind (I refs / D1 misses / LLd misses):
+  before  16,613,406,331  137.93M  18.15M
+  after   16,447,016,427  138.24M  18.19M
+-166M instructions (-1.0%). Collections in the run: 8 before and after.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs  | 37 +++++++++++++++++-----------------
+ crates/chidori-js/src/gc.rs    | 21 ++++++++++++++++++-
+ crates/chidori-js/src/image.rs |  1 +
+ crates/chidori-js/src/vm.rs    | 11 +++++++++-
+ 4 files changed, 49 insertions(+), 21 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 7871729..c5005bb 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3741,6 +3741,7 @@ impl Vm {
+                 skip_delegation_throw: false,
+                 lean: 0,
+                 ret_dst: 0,
++                caller: None,
+                 eval_vars: None,
+                 priv_env: None,
+             }),
+@@ -5843,14 +5844,15 @@ impl Vm {
+ 
+     /// One activation of this loop runs a whole chain of register-tier
+     /// calls: a call to a plain function that has a register program does
+-    /// not recurse through Rust. The caller is parked on `gc_parked` (where
+-    /// the collector traces it) with its resume point in `ip`, the callee
+-    /// becomes the current frame, and its return value or uncaught throw is
+-    /// handed back through the same resume prologue an `await` uses.
+-    /// `depth` counts the callers this activation has parked.
++    /// not recurse through Rust. The caller is parked on its callee's
++    /// `Frame::caller` (where the collector reaches it from the running
++    /// frame) with its resume point in `ip`, the callee
++    /// becomes the current frame, and when it leaves its return value goes
++    /// to the register the call names; an uncaught throw is handed back
++    /// through the same resume prologue an `await` uses. The frame this
++    /// activation started with is the one without a caller.
+     fn run_reg_frame_impl<const COUNTING: bool>(&mut self, mut frame: Box<Frame>) -> Flow {
+         use crate::reg::{ROp, RUnary};
+-        let mut depth: usize = 0;
+         let mut poll: u32 = 0;
+         // Registers 0..num_locals are the localized bindings (already sized
+         // by `init_frame`); the rest are the canonical operand slots.
+@@ -5875,24 +5877,21 @@ impl Vm {
+             // Leave the current frame with `$flow`. The outermost frame returns
+             // to Rust; an inner one hands its outcome to the caller parked
+             // beneath it, doing exactly what the recursive call path does on the
+-            // way out (unwind record, trace exit, depth and collector counters).
++            // way out (unwind record, trace exit, call depth).
+             macro_rules! done {
+                 ($flow:expr) => {{
+                     let outcome = $flow;
+-                    if depth == 0 {
++                    let Some(caller) = frame.caller.take() else {
+                         self.recycle_frame(frame);
+                         return outcome;
+-                    }
++                    };
+                     let token = frame.trace_token;
+-                    let caller = self.gc_parked.pop().expect("parked caller frame");
+                     let callee = std::mem::replace(&mut frame, caller);
+                     if callee.lean != 0 {
+                         self.recycle_lean_frame(callee, reg.num_regs as usize);
+                     } else {
+                         self.recycle_frame(callee);
+                     }
+-                    self.gc_running_frames -= 1;
+-                    depth -= 1;
+                     match outcome {
+                         Flow::Return(v) => {
+                             self.trace_exit(token, false);
+@@ -6278,9 +6277,9 @@ impl Vm {
+                                 frame.ip = pc!();
+                                 frame.ret_dst = $dst;
+                                 let caller = std::mem::replace(&mut frame, callee);
+-                                self.gc_parked.push(caller);
+-                                self.gc_running_frames += 1;
+-                                depth += 1;
++                                // The caller hangs off its callee while that runs: a pooled
++                                // or fresh frame has none, so nothing is dropped here.
++                                std::mem::forget(frame.caller.replace(caller));
+                                 resumed = false;
+                                 if self.gc_due.get() && self.gc_block == 0 {
+                                     self.gc_safepoint(&frame);
+@@ -6302,9 +6301,9 @@ impl Vm {
+                                     frame.ip = pc!();
+                                     frame.ret_dst = $dst;
+                                     let caller = std::mem::replace(&mut frame, callee);
+-                                    self.gc_parked.push(caller);
+-                                    self.gc_running_frames += 1;
+-                                    depth += 1;
++                                    // The caller hangs off its callee while that runs: a pooled
++                                    // or fresh frame has none, so nothing is dropped here.
++                                    std::mem::forget(frame.caller.replace(caller));
+                                     resumed = false;
+                                     if self.gc_due.get() && self.gc_block == 0 {
+                                         self.gc_safepoint(&frame);
+@@ -6336,7 +6335,7 @@ impl Vm {
+                     ROp::Mov { dst, src } => wr!(*dst, rd!(*src)),
+                     ROp::Await { src, .. } => {
+                         let v = rd!(*src);
+-                        if depth > 0 {
++                        if frame.caller.is_some() {
+                             // Only an async body awaits, and those are never
+                             // entered in-loop (`peek_plain_bytecode`).
+                             complete!(Completion::Throw(
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index eb56e21..a72b3f8 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -32,7 +32,9 @@
+ //!   that makes a collectable call first *parks* itself in
+ //!   `Vm::gc_parked`; the collector only runs when every running frame is
+ //!   either parked or is the frame asking for the collection
+-//!   (`gc_parked.len() + 1 == gc_running_frames`).
++//!   (`gc_parked.len() + 1 == gc_running_frames`). The register loop runs
++//!   a chain of script calls in one activation: the callers hang off the
++//!   frame it is running (`Frame::caller`) and are traced with it.
+ //! * **Native code.** Rust builtins keep handles in locals the collector
+ //!   cannot see, so anything a native function calls runs with collection
+ //!   blocked (`Vm::gc_block`). The same holds for every call into the
+@@ -1329,7 +1331,22 @@ impl Trace for Completion {
+ }
+ 
+ impl Trace for Frame {
++    /// The frame and the callers chained beneath it (`Frame::caller`),
++    /// walked in a loop: the chain is as deep as the script's calls.
+     fn trace(&self, t: &mut Tracer) {
++        let mut frame = self;
++        loop {
++            frame.trace_own(t);
++            match &frame.caller {
++                Some(caller) => frame = caller,
++                None => break,
++            }
++        }
++    }
++}
++
++impl Frame {
++    fn trace_own(&self, t: &mut Tracer) {
+         let Frame {
+             func,
+             ip: _,
+@@ -1356,6 +1373,8 @@ impl Trace for Frame {
+             skip_delegation_throw: _,
+             lean: _,
+             ret_dst: _,
++            // Traced by `Frame::trace`, which walks the chain.
++            caller: _,
+             eval_vars,
+             priv_env: _,
+         } = self;
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 2e35146..908685f 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -2361,6 +2361,7 @@ impl<'a> Decoder<'a> {
+             skip_delegation_throw: img.skip_delegation_throw,
+             lean: 0,
+             ret_dst: 0,
++            caller: None,
+             eval_vars: match &img.eval_vars {
+                 Some(o) => Some(self.obj(o)?),
+                 None => None,
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 3680459..ec315e2 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -164,6 +164,12 @@ pub struct Frame {
+     /// the return writes it without looking the op up again. Meaningless
+     /// at any other time.
+     pub ret_dst: u16,
++    /// The caller this frame's call parked, while the register loop runs
++    /// the frame as that call's callee: the loop keeps the callers of the
++    /// frame it is running as a chain through this field, where the
++    /// collector reaches them from the running (or `gc_parked`) frame at
++    /// its head. `None` at any other time.
++    pub caller: Option<Box<Frame>>,
+     /// For functions containing direct `eval`: the object holding sloppy
+     /// eval-introduced `var`s (also pushed as the outermost with-scope, so
+     /// dynamic name ops and nested closures resolve them). `None` elsewhere.
+@@ -418,7 +424,10 @@ pub struct Vm {
+     /// microtask drain). Non-zero means VM code, not the embedder, is
+     /// allocating.
+     pub(crate) gc_entry_depth: u32,
+-    /// Interpreter frames currently running on the Rust stack.
++    /// Interpreter frames currently running on the Rust stack, one per
++    /// activation of a frame loop. (The callers a register loop holds on
++    /// its current frame's `Frame::caller` chain are not counted: they
++    /// are reachable from that frame.)
+     pub(crate) gc_running_frames: usize,
+     /// Running frames that parked themselves across a collectable call so
+     /// the collector can trace them. A collection requires every running
+-- 
+2.43.0
+
