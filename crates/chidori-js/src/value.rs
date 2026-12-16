@@ -551,6 +551,22 @@ impl JsString {
             Repr::Rope(_) => CodeUnits::Utf8(self.as_str().encode_utf16()),
         }
     }
+    /// The string's bytes when every code unit is one ASCII byte (so byte
+    /// offsets ARE code-unit offsets), `None` otherwise.
+    pub fn ascii_bytes(&self) -> Option<&[u8]> {
+        match &self.0 {
+            Repr::Inline { meta, buf } if *meta & INLINE_ASCII != 0 => {
+                Some(&buf[..inline_len(*meta)])
+            }
+            Repr::Inline { .. } | Repr::Wtf8(_) => None,
+            // Well-formed UTF-8 has as many code units as bytes exactly
+            // when it is pure ASCII.
+            Repr::Utf8(_) | Repr::Rope(_) => {
+                let bytes = self.wtf8_bytes();
+                (self.len_utf16() == bytes.len()).then_some(bytes)
+            }
+        }
+    }
     /// Collect the UTF-16 code units (the regexp / split boundary).
     pub fn to_utf16_vec(&self) -> Vec<u16> {
         // An inline ASCII string's units are its bytes: no need to validate

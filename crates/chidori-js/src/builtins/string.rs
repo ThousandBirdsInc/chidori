@@ -235,9 +235,21 @@ fn units_of(vm: &mut Vm, v: &Value) -> Result<Vec<u16>, Value> {
     Ok(vm.to_js_string(v)?.to_utf16_vec())
 }
 
+/// The receiver and the search string of a search method as bytes, when both
+/// are primitive strings made of ASCII only: a byte offset is then a code
+/// unit offset, so the search runs on the strings where they are, with no
+/// UTF-16 copy of either. `None` sends the caller to the general path (which
+/// is also where a receiver or an argument that needs coercion goes).
+fn ascii_pair<'a>(this: &'a Value, needle: Option<&'a Value>) -> Option<(&'a [u8], &'a [u8])> {
+    match (this, needle) {
+        (Value::String(s), Some(Value::String(n))) => Some((s.ascii_bytes()?, n.ascii_bytes()?)),
+        _ => None,
+    }
+}
+
 /// First index `>= from` at which `needle` occurs in `hay` (code-unit
 /// subsequence search). An empty needle matches at `min(from, hay.len())`.
-fn find_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+fn find_units<T: PartialEq>(hay: &[T], needle: &[T], from: usize) -> Option<usize> {
     let from = from.min(hay.len());
     if needle.is_empty() {
         return Some(from);
@@ -245,11 +257,15 @@ fn find_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
     if needle.len() > hay.len() {
         return None;
     }
-    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
+    // The first unit is compared on its own: most positions are rejected
+    // by it, without a slice compare.
+    let first = &needle[0];
+    (from..=hay.len() - needle.len())
+        .find(|&i| hay[i] == *first && &hay[i..i + needle.len()] == needle)
 }
 
 /// Largest index `<= last` at which `needle` occurs in `hay`.
-fn rfind_units(hay: &[u16], needle: &[u16], last: usize) -> Option<usize> {
+fn rfind_units<T: PartialEq>(hay: &[T], needle: &[T], last: usize) -> Option<usize> {
     if needle.is_empty() {
         return Some(last.min(hay.len()));
     }
@@ -257,9 +273,10 @@ fn rfind_units(hay: &[u16], needle: &[u16], last: usize) -> Option<usize> {
         return None;
     }
     let max_start = (hay.len() - needle.len()).min(last);
+    let first = &needle[0];
     (0..=max_start)
         .rev()
-        .find(|&i| &hay[i..i + needle.len()] == needle)
+        .find(|&i| hay[i] == *first && &hay[i..i + needle.len()] == needle)
 }
 
 /// The code point at code-unit index `i`, combining a surrogate pair.
@@ -411,6 +428,14 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         }
     });
     vm.define_method(proto, "indexOf", 1, |vm, this, args| {
+        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
+            let pos =
+                to_integer_or_infinity(vm, &arg(args, 1))?.clamp(0.0, s.len() as f64) as usize;
+            return Ok(Value::Number(match find_units(s, needle, pos) {
+                Some(i) => i as f64,
+                None => -1.0,
+            }));
+        }
         let s = units_this(vm, &this)?;
         // Coercion order: ToString(searchString) BEFORE ToInteger(position).
         let needle = units_of(vm, &arg(args, 0))?;
@@ -423,6 +448,19 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         }))
     });
     vm.define_method(proto, "lastIndexOf", 1, |vm, this, args| {
+        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
+            let num_pos = vm.to_number(&arg(args, 1))?;
+            let len = s.len() as f64;
+            let last = if num_pos.is_nan() {
+                len
+            } else {
+                num_pos.trunc().clamp(0.0, len)
+            } as usize;
+            return Ok(Value::Number(match rfind_units(s, needle, last) {
+                Some(i) => i as f64,
+                None => -1.0,
+            }));
+        }
         let s = units_this(vm, &this)?;
         // Coercion order: ToString(searchString) BEFORE ToNumber(position).
         let needle = units_of(vm, &arg(args, 0))?;
@@ -440,6 +478,10 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         }))
     });
     vm.define_method(proto, "includes", 1, |vm, this, args| {
+        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
+            let pos = clamp_pos(vm, &arg(args, 1), s.len())?;
+            return Ok(Value::Bool(find_units(s, needle, pos).is_some()));
+        }
         let s = units_this(vm, &this)?;
         if is_regexp_spec(vm, &arg(args, 0))? {
             return Err(vm.throw_type(
@@ -451,6 +493,12 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         Ok(Value::Bool(find_units(&s, &needle, pos).is_some()))
     });
     vm.define_method(proto, "startsWith", 1, |vm, this, args| {
+        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
+            let pos = clamp_pos(vm, &arg(args, 1), s.len())?;
+            return Ok(Value::Bool(
+                pos + needle.len() <= s.len() && s[pos..pos + needle.len()] == needle[..],
+            ));
+        }
         let s = units_this(vm, &this)?;
         if is_regexp_spec(vm, &arg(args, 0))? {
             return Err(vm.throw_type(
@@ -464,6 +512,19 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         ))
     });
     vm.define_method(proto, "endsWith", 1, |vm, this, args| {
+        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
+            let end = {
+                let p = arg(args, 1);
+                if p.is_undefined() {
+                    s.len()
+                } else {
+                    clamp_pos(vm, &p, s.len())?
+                }
+            };
+            return Ok(Value::Bool(
+                end >= needle.len() && s[end - needle.len()..end] == needle[..],
+            ));
+        }
         let s = units_this(vm, &this)?;
         if is_regexp_spec(vm, &arg(args, 0))? {
             return Err(vm.throw_type(
