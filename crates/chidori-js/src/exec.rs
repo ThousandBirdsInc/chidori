@@ -10285,11 +10285,17 @@ impl Vm {
         consts: &[Const],
         konst: u32,
     ) -> Result<bool, Value> {
-        match (a, &consts[konst as usize]) {
-            (Value::Number(x), Const::Number(k)) => return Ok(cmp_numbers(cmp, *x, *k)),
-            (Value::String(x), Const::String(k)) if cmp.is_equality() => {
-                if let Some(eq) = x.eq_if_inline(k) {
+        // The constant's kind first, then one tag compare of the operand:
+        // matching on the pair decodes the operand's tag before either.
+        match &consts[konst as usize] {
+            Const::String(k) if cmp.is_equality() => {
+                if let Some(eq) = a.inline_string_eq(k) {
                     return Ok(eq != cmp.is_negated());
+                }
+            }
+            Const::Number(k) => {
+                if let Value::Number(x) = a {
+                    return Ok(cmp_numbers(cmp, *x, *k));
                 }
             }
             _ => {}
@@ -11342,30 +11348,18 @@ fn set_value_slot(slot: &mut Value, v: Value) {
     }
 }
 
-/// Reset every register to `undefined`. Anything that is not a string,
-/// symbol or bigint (objects are traced, not counted) is overwritten
-/// without looking further at what it was, so a slot costs one tag compare
-/// and one byte store; the rest go out of line, where a string stored
-/// inline (most of them: it owns nothing either) is overwritten too and
-/// only what is left is released. The inline-string test stays out of the
-/// walk: made there, it cost every slot an instruction. Four slots go per
-/// step: the walk itself was half of what a slot cost when each one was
-/// tested for `undefined` first.
+/// Reset every register to `undefined`. A string, symbol or bigint is
+/// released, out of line (if it owns anything: a string stored inline does
+/// not); anything else (objects are traced, not counted) is overwritten
+/// without looking at what it was, so a slot costs one tag compare and one
+/// byte store. Four slots go per step: the walk itself was half of what a
+/// slot cost when each one was tested for `undefined` first.
 #[inline(always)]
 fn scrub_registers(regs: &mut [Value]) {
-    #[cold]
-    #[inline(never)]
-    fn release(slot: &mut Value) {
-        if slot.is_inline_string() {
-            std::mem::forget(std::mem::replace(slot, Value::Undefined));
-        } else {
-            *slot = Value::Undefined;
-        }
-    }
     #[inline(always)]
     fn scrub(slot: &mut Value) {
-        if slot.is_counted() {
-            release(slot);
+        if slot.may_be_counted() {
+            Value::clear(slot);
         } else {
             std::mem::forget(std::mem::replace(slot, Value::Undefined));
         }

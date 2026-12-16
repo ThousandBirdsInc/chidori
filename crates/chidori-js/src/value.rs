@@ -1008,8 +1008,8 @@ macro_rules! value_enum {
 // unsigned compare of the tag byte each:
 //   - tag < 3: a handle, a number or a boolean. Cloning is a 16-byte copy
 //     ([`Value::clone`]).
-//   - tag < 7: owns no reference count ([`Value::is_counted`] is the
-//     complement, tested on every register write).
+//   - tag < 7: owns no reference count ([`Value::may_be_counted`], tested
+//     on every register write, is the complement).
 // The `jit` layout's tags are the explicit numbers and do not depend on the
 // order.
 value_enum! {
@@ -1059,9 +1059,9 @@ impl std::ops::Deref for Taken {
 impl Drop for Taken {
     #[cfg_attr(not(debug_assertions), inline(always))]
     fn drop(&mut self) {
-        if self.0.is_counted() {
+        if self.0.may_be_counted() {
             let v = std::mem::replace(&mut self.0, std::mem::ManuallyDrop::new(Value::Undefined));
-            drop(std::mem::ManuallyDrop::into_inner(v));
+            Value::discard(std::mem::ManuallyDrop::into_inner(v));
         }
     }
 }
@@ -1093,7 +1093,9 @@ impl Clone for Value {
     /// Objects, numbers and booleans are one 16-byte copy behind one
     /// compare of the tag; `null` is one more compare and a short string
     /// (stored inline) two more, ending in the same copy; only the rest
-    /// take the call.
+    /// take the call. (Answering `undefined` and the two markers here as
+    /// well, in one arm with `null`, makes every clone decode the tag
+    /// first: three instructions more on each, measured.)
     ///
     /// A `match` alone cannot say that: its arms for the three payload
     /// variants compile to the same copy, but stay three arms of a switch
@@ -1213,6 +1215,14 @@ impl Value {
 
     #[inline(never)]
     fn clone_counted(&self) -> Value {
+        // What gets here from the compact layout's `clone` is a heap
+        // string or `undefined`, nearly always.
+        if let Value::String(s) = self {
+            return Value::String(s.clone());
+        }
+        if let Value::Undefined = self {
+            return Value::Undefined;
+        }
         match self {
             Value::String(s) => Value::String(s.clone()),
             Value::Symbol(s) => Value::Symbol(s.clone()),
@@ -1227,18 +1237,67 @@ impl Value {
         }
     }
 
-    /// Whether dropping this value does anything (it owns a reference
-    /// count). Everything else may be overwritten or forgotten freely.
+    /// `Some(self === k)` when this is a string stored inline and so is
+    /// `k`; `None` otherwise. Each side is one compare of a tag byte.
     #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn inline_string_eq(&self, k: &JsString) -> Option<bool> {
+        match (self, &k.0) {
+            (
+                Value::String(JsString(Repr::Inline { meta: a, buf: ab })),
+                Repr::Inline { meta: b, buf: bb },
+            ) => Some(inline_eq(*a, ab, *b, bb)),
+            _ => None,
+        }
+    }
+
+    /// Whether dropping this value does anything (it owns a reference
+    /// count). Everything else may be overwritten or forgotten freely:
+    /// that includes a string stored inline, which is most of the strings
+    /// a program's registers hold (property names, `typeof` results, short
+    /// pieces of text).
     pub fn is_counted(&self) -> bool {
+        match self {
+            Value::String(s) => !matches!(s.0, Repr::Inline { .. }),
+            Value::Symbol(_) | Value::BigInt(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether this is one of the kinds that can own a reference count: a
+    /// string, a symbol or a bigint. One compare of the tag against a
+    /// constant, in place, which is what a register write can afford;
+    /// [`Value::is_counted`] is the exact answer (it also looks at how a
+    /// string is stored, and for that the tag has to be loaded first: one
+    /// more instruction on every write when it is asked inline). Values
+    /// that pass this test go to [`Value::discard`].
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn may_be_counted(&self) -> bool {
         matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_))
     }
 
-    /// Whether this is a string stored inline, which, alone among the
-    /// values [`Value::is_counted`] names, owns nothing.
-    #[cfg_attr(not(debug_assertions), inline(always))]
-    pub fn is_inline_string(&self) -> bool {
-        matches!(self, Value::String(JsString(Repr::Inline { .. })))
+    /// Drop a value that [`Value::may_be_counted`]. Out of line, and one
+    /// compare before the drop glue: a string stored inline, the usual
+    /// case here, owns nothing and returns at once (the glue decodes the
+    /// tag and walks the counted kinds before it gets to that answer).
+    #[inline(never)]
+    pub fn discard(v: Value) {
+        if matches!(v, Value::String(JsString(Repr::Inline { .. }))) {
+            std::mem::forget(v);
+        } else {
+            drop(v);
+        }
+    }
+
+    /// `*slot = Value::Undefined` for a slot that
+    /// [`Value::may_be_counted`]; as [`Value::discard`], with the value
+    /// left where it is.
+    #[inline(never)]
+    pub fn clear(slot: &mut Value) {
+        if matches!(slot, Value::String(JsString(Repr::Inline { .. }))) {
+            std::mem::forget(std::mem::replace(slot, Value::Undefined));
+        } else {
+            *slot = Value::Undefined;
+        }
     }
 
     /// `*slot = v` without the out-of-line drop call when the old value
@@ -1247,8 +1306,8 @@ impl Value {
     pub fn put(slot: &mut Value, v: Value) {
         // Tested in place, before the exchange: the usual case then never
         // copies the old value out at all.
-        if slot.is_counted() {
-            drop(std::mem::replace(slot, v));
+        if slot.may_be_counted() {
+            Value::discard(std::mem::replace(slot, v));
         } else {
             std::mem::forget(std::mem::replace(slot, v));
         }
@@ -3644,7 +3703,16 @@ mod layout_tests {
         ];
         for (v, hint) in &values {
             assert_eq!(v.kind_hint(), *hint, "{v:?}");
-            assert_eq!(v.is_counted(), *hint >= 7, "{v:?}");
+            let inline = matches!(v, Value::String(JsString(Repr::Inline { .. })));
+            assert_eq!(v.may_be_counted(), *hint >= 7, "{v:?}");
+            assert_eq!(v.is_counted(), *hint >= 7 && !inline, "{v:?}");
+            Value::discard(v.clone());
+            let mut slot = v.clone();
+            Value::clear(&mut slot);
+            assert!(matches!(slot, Value::Undefined));
+            let mut slot = v.clone();
+            Value::put(&mut slot, Value::Null);
+            assert!(matches!(slot, Value::Null));
             let c = v.clone();
             assert_eq!(c.kind_hint(), *hint, "{v:?}");
             assert_eq!(format!("{c:?}"), format!("{v:?}"));
