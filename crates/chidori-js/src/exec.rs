@@ -50,6 +50,17 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
     None
 }
 
+/// Peek a call op's callee: the Rust closure when it is a native function.
+#[inline]
+fn peek_native(v: &Value) -> Option<NativeFn> {
+    if let Value::Object(o) = v {
+        if let Internal::Function(FunctionInner::Native(nf)) = &o.borrow().internal {
+            return Some(nf.func.clone());
+        }
+    }
+    None
+}
+
 /// Outcome of one array-HOF batch run ([`Vm::hof_batch`], `jit` feature):
 /// the whole loop completed natively, or it bailed at `index` and the
 /// caller's generic loop resumes there, or the cooperative interrupt
@@ -6311,6 +6322,13 @@ impl Vm {
                                     continue 'frame;
                                 }
                             }
+                        } else if let Some(native) = peek_native(&func_v) {
+                            // A native function reads its arguments where
+                            // they lie, in the canonical registers, which
+                            // are cleared once it is back.
+                            $settle!();
+                            drop(crate::value::Taken::new(func_v));
+                            self.call_native_at(native, this_v, regs, $at as usize, $argc as usize)
                         } else {
                             // Arguments MOVE out of their (dead) canonical slots
                             // into the pooled buffer — same ownership shape as the
@@ -7560,6 +7578,43 @@ impl Vm {
         }
         let _ = reg;
         Ok(())
+    }
+
+    /// The register tier's call of a native function: what
+    /// [`Vm::call_valuevec`] does for one (depth guard, collection blocked
+    /// for the duration), with the arguments passed as the slice of the
+    /// caller's registers they already occupy, `at..at + argc`, instead of
+    /// being moved into a pooled buffer and dropped from there. The
+    /// registers are dead operand slots and are left `undefined`, as the
+    /// move left them. The caller's frame is a local of the register loop:
+    /// nothing the native function runs can reach it.
+    #[inline(never)]
+    fn call_native_at(
+        &mut self,
+        native: NativeFn,
+        this: Value,
+        regs: &mut [Value; REG_WINDOW],
+        at: usize,
+        argc: usize,
+    ) -> Result<Value, Value> {
+        // A zero-argument window's `at` may sit one past the register file.
+        let args: &mut [Value] = if argc == 0 {
+            &mut []
+        } else {
+            &mut regs[at..at + argc]
+        };
+        self.call_depth += 1;
+        let r = if self.call_depth > self.max_call_depth {
+            Err(self.throw_range("Maximum call stack size exceeded"))
+        } else {
+            self.gc_block += 1;
+            let r = native(self, this, args);
+            self.gc_block -= 1;
+            r
+        };
+        self.call_depth -= 1;
+        scrub_registers(args);
+        r
     }
 
     /// The register tier's JS→JS fast call (`ROp::Call` with a plain sync
