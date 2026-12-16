@@ -10093,26 +10093,32 @@ impl Vm {
     }
 
     /// `a <cmp> null` (or `undefined`), identical to [`Vm::cmp_values`]
-    /// against that value. The strict forms only look at the tag.
-    #[inline]
+    /// against that value. The four equality forms only look at the tag:
+    /// strictly equal is "the same one of the two", loosely equal is
+    /// "either of the two" for every kind of value (`loose_equals` coerces
+    /// nothing against `null`/`undefined`: its first arm or its last).
+    #[inline(always)]
     fn cmp_nil(&mut self, cmp: CmpOp, a: &Value, undef: bool) -> Result<bool, Value> {
-        let same = match a {
-            Value::Undefined => undef,
-            Value::Null => !undef,
-            Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Object(_) => false,
-            _ => {
-                let b = if undef { Value::Undefined } else { Value::Null };
-                return self.cmp_values(cmp, a, &b);
-            }
+        let (nil, same) = match a {
+            Value::Undefined => (true, undef),
+            Value::Null => (true, !undef),
+            _ => (false, false),
         };
         match cmp {
             CmpOp::StrictEq => Ok(same),
             CmpOp::StrictNe => Ok(!same),
-            _ => {
-                let b = if undef { Value::Undefined } else { Value::Null };
-                self.cmp_values(cmp, a, &b)
-            }
+            CmpOp::Eq => Ok(nil),
+            CmpOp::Ne => Ok(!nil),
+            CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge => self.cmp_nil_ordered(cmp, a, undef),
         }
+    }
+
+    /// The relational forms of [`Vm::cmp_nil`], which coerce.
+    #[cold]
+    #[inline(never)]
+    fn cmp_nil_ordered(&mut self, cmp: CmpOp, a: &Value, undef: bool) -> Result<bool, Value> {
+        let b = if undef { Value::Undefined } else { Value::Null };
+        self.cmp_values(cmp, a, &b)
     }
 
     pub fn cmp_values(&mut self, cmp: CmpOp, a: &Value, b: &Value) -> Result<bool, Value> {
