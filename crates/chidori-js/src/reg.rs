@@ -1689,13 +1689,12 @@ pub fn regify(
     if num_regs >= TAKE as u32 || num_regs as usize > REG_WINDOW {
         return None;
     }
-    let ic = (0..e.ics).map(|_| IcEntry::new()).collect();
-    debug_assert_eq!(e.code.len(), e.costs.len());
-    debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
-    let kernel_resume: Vec<(u32, u32)> = kernel_resume_ips
+    let mut kernel_resume: Vec<(u32, u32)> = kernel_resume_ips
         .iter()
         .map(|&sip| (sip, rpc_at[sip as usize]))
         .collect();
+    debug_assert_eq!(e.code.len(), e.costs.len());
+    debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
     let direct_args = direct_args(&mut e.code, &kernel_resume);
     let direct_units = direct_args
         .as_deref()
@@ -1704,7 +1703,19 @@ pub fn regify(
     // not count against the function.
     let lean = lean_class(&e.code[direct_args.as_deref().map_or(0, <[u16]>::len)..]);
     // Last: every pass above reads branch targets off the ops themselves.
-    let switches = build_switches(&mut e.code, &e.costs, consts).into_boxed_slice();
+    let mut switches = build_switches(&mut e.code, &e.costs, consts);
+    // After everything that reads the op sequence: it only adds ops after
+    // the argument loads, of kinds already present.
+    let mut rpos = rpos;
+    copy_jump_targets(
+        &mut e.code,
+        &mut e.costs,
+        &mut rpos,
+        &mut kernel_resume,
+        &mut switches,
+    );
+    let ic = (0..e.ics).map(|_| IcEntry::new()).collect();
+    let switches = switches.into_boxed_slice();
     Some(RegProto {
         switches,
         direct_units,
@@ -1768,6 +1779,226 @@ fn lean_class(code: &[ROp]) -> u8 {
         }
     }
     class
+}
+
+/// The most ops (besides the one that ends it) that [`copy_jump_targets`]
+/// copies in place of a jump.
+const COPY_MAX: usize = 4;
+
+/// Where the block a jump lands on ends, when [`copy_jump_targets`] may
+/// copy it: a short straight run of ops that ends in a return, a throw, a
+/// jump or a conditional branch.
+fn copy_block_end(code: &[ROp], start: usize) -> Option<usize> {
+    for (k, op) in code.iter().enumerate().skip(start).take(COPY_MAX + 1) {
+        match op {
+            ROp::Ret { .. }
+            | ROp::RetUndef
+            | ROp::RetCompletion
+            | ROp::Throw { .. }
+            | ROp::ThrowConstAssign
+            | ROp::Jmp { .. }
+            | ROp::BrTrue { .. }
+            | ROp::BrFalse { .. }
+            | ROp::CmpBr { .. }
+            | ROp::CmpBrK { .. }
+            | ROp::CmpBrNil { .. }
+            | ROp::CmpBrCellK { .. }
+            | ROp::TypeofBr { .. } => return Some(k),
+            // Ops tied to where they stand: the handler and completion
+            // machinery, a kernel and its fallback twin, a resume point,
+            // and the argument loads a direct call skips.
+            ROp::LoopKernel { .. }
+            | ROp::PushTryHandler { .. }
+            | ROp::PopTryHandler
+            | ROp::CompletionJump { .. }
+            | ROp::EnterFinally
+            | ROp::EndFinally
+            | ROp::IteratorClose { .. }
+            | ROp::Await { .. }
+            | ROp::Arg { .. }
+            | ROp::RestArgs { .. }
+            | ROp::Arguments { .. }
+            | ROp::ArgsLength { .. }
+            | ROp::ArgsGet { .. }
+            | ROp::Switch { .. }
+            | ROp::BrFalsyKeep { .. }
+            | ROp::BrTruthyKeep { .. }
+            | ROp::BrNotNullishKeep { .. }
+            | ROp::BrNullishUndef { .. } => return None,
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The conditional branch `op` with its sense reversed, or `None` for an op
+/// that is not one.
+fn invert_branch(op: &ROp) -> Option<ROp> {
+    let mut op = op.clone();
+    match &mut op {
+        ROp::BrTrue { src, target } => {
+            op = ROp::BrFalse {
+                src: *src,
+                target: *target,
+            }
+        }
+        ROp::BrFalse { src, target } => {
+            op = ROp::BrTrue {
+                src: *src,
+                target: *target,
+            }
+        }
+        ROp::CmpBr { if_true, .. }
+        | ROp::CmpBrK { if_true, .. }
+        | ROp::CmpBrNil { if_true, .. }
+        | ROp::CmpBrCellK { if_true, .. } => *if_true = !*if_true,
+        ROp::TypeofBr { br_on_eq, .. } => *br_on_eq = !*br_on_eq,
+        _ => return None,
+    }
+    Some(op)
+}
+
+/// Replace each `Jmp` by a copy of the short block it lands on (see
+/// [`copy_block_end`]), so the jump itself no longer runs:
+///
+/// * a jump to a jump goes straight to the second one's target;
+/// * a jump to a block ending in a return, a throw or a jump becomes that
+///   block;
+/// * a jump to a block ending in a conditional branch becomes the block,
+///   whose branch is followed by a `Jmp` to where the original falls
+///   through. At a loop's back-edge the copied branch is reversed when that
+///   keeps the loop going on its taken edge: the loop then runs one branch
+///   per round where it ran a jump and a branch, and the `Jmp` runs only on
+///   the way out. Either way neither path runs more ops than before.
+///
+/// Budget units stay exact: the jump's own units are charged by the first
+/// copied op (nothing observable runs between them), each copied op
+/// charges what its original does, and the added `Jmp` charges nothing.
+/// The copies are ordinary ops: a call or a throw inside one resumes or
+/// reports at the copy, whose source position is the original's, and
+/// try-handlers are pushed and popped by ops, never by code ranges, so a
+/// copy runs under the same handlers as the jump it replaces.
+fn copy_jump_targets(
+    code: &mut Vec<ROp>,
+    costs: &mut Vec<u32>,
+    rpos: &mut Vec<u32>,
+    kernel_resume: &mut [(u32, u32)],
+    switches: &mut [SwitchTable],
+) {
+    let n = code.len();
+    // A jump to a jump takes the second one's target and units (bounded: a
+    // cycle of jumps must not spin here).
+    for i in 0..n {
+        for _ in 0..8 {
+            let ROp::Jmp { target } = &code[i] else { break };
+            let t = *target as usize;
+            match code.get(t) {
+                Some(ROp::Jmp { target: u }) if t != i && *u as usize != t => {
+                    let u = *u;
+                    costs[i] += costs[t];
+                    code[i] = ROp::Jmp { target: u };
+                }
+                _ => break,
+            }
+        }
+    }
+    let has_pos = rpos.len() == n;
+    let mut out: Vec<ROp> = Vec::with_capacity(n + n / 4);
+    let mut out_costs: Vec<u32> = Vec::with_capacity(n + n / 4);
+    let mut out_pos: Vec<u32> = Vec::new();
+    let mut map: Vec<u32> = vec![0; n + 1];
+    let mut changed = false;
+    for i in 0..n {
+        map[i] = out.len() as u32;
+        let copy = match &code[i] {
+            ROp::Jmp { target } if *target as usize != i => {
+                let t = *target as usize;
+                copy_block_end(code, t).map(|b| (t, b))
+            }
+            _ => None,
+        };
+        let Some((t, b)) = copy else {
+            out.push(code[i].clone());
+            out_costs.push(costs[i]);
+            if has_pos {
+                out_pos.push(rpos[i]);
+            }
+            continue;
+        };
+        changed = true;
+        let mut extra_units = costs[i];
+        for k in t..=b {
+            // A copied property or global access shares its original's
+            // inline cache: the same name at the same place in the source
+            // meets the same receivers, and an entry is used only after
+            // its key is verified.
+            out.push(code[k].clone());
+            out_costs.push(costs[k] + std::mem::take(&mut extra_units));
+            if has_pos {
+                out_pos.push(rpos[k]);
+            }
+        }
+        let last = out.len() - 1;
+        if let Some(inverted) = invert_branch(&out[last]) {
+            let taken = rop_target_mut(&mut out[last]).map_or(0, |t| *t);
+            let fall = (b + 1) as u32;
+            // At a back-edge, keep the loop (the code from the jump's target
+            // up to the jump) on the taken edge.
+            let inside = |x: u32| (t..=i).contains(&(x as usize));
+            let reverse = t <= i && !inside(taken) && inside(fall);
+            let rest = if reverse {
+                out[last] = inverted;
+                if let Some(tt) = rop_target_mut(&mut out[last]) {
+                    *tt = fall;
+                }
+                taken
+            } else {
+                fall
+            };
+            out.push(ROp::Jmp { target: rest });
+            out_costs.push(0);
+            if has_pos {
+                out_pos.push(rpos[b]);
+            }
+        }
+    }
+    if !changed {
+        return;
+    }
+    map[n] = out.len() as u32;
+    for op in &mut out {
+        if let ROp::PushTryHandler { catch, finally, .. } = op {
+            if *catch != u32::MAX {
+                *catch = map[*catch as usize];
+            }
+            if *finally != u32::MAX {
+                *finally = map[*finally as usize];
+            }
+            continue;
+        }
+        if let Some(t) = rop_target_mut(op) {
+            *t = map[*t as usize];
+        }
+    }
+    for (_, rpc) in kernel_resume.iter_mut() {
+        *rpc = map[*rpc as usize];
+    }
+    for table in switches.iter_mut() {
+        let arms = table
+            .dense
+            .iter_mut()
+            .chain(table.nums.iter_mut().map(|(_, a)| a))
+            .chain(table.strs.iter_mut().map(|(_, a)| a))
+            .chain(std::iter::once(&mut table.default));
+        for arm in arms {
+            arm.target = map[arm.target as usize];
+        }
+    }
+    *code = out;
+    *costs = out_costs;
+    if has_pos {
+        *rpos = out_pos;
+    }
 }
 
 /// See [`RegProto::direct_args`].

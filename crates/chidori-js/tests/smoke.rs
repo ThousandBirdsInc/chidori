@@ -1259,3 +1259,146 @@ fn tdz_dataflow_through_loops_finally_and_many_locals() {
         "1,2,3"
     );
 }
+
+/// `src` compiled for the stack tier and for the register tier.
+fn both_tiers(src: &str) -> [std::rc::Rc<chidori_js::bytecode::FuncProto>; 2] {
+    [false, true].map(|regs| {
+        std::rc::Rc::new(chidori_js::compiler::compile_script_regs(src, regs).expect("compiles"))
+    })
+}
+
+/// Runs `proto` under an op budget of `budget` (none when `None`): console
+/// lines, the error (empty when none) and the budget left.
+fn run_budgeted(
+    proto: &std::rc::Rc<chidori_js::bytecode::FuncProto>,
+    budget: Option<u64>,
+) -> (Vec<String>, String, Option<u64>) {
+    let mut engine = Engine::new();
+    engine.vm.op_budget = budget;
+    let func = engine.vm.make_closure(proto.clone(), Vec::new());
+    let res = engine.vm.call(
+        chidori_js::Value::Object(func),
+        chidori_js::Value::Undefined,
+        &[],
+    );
+    let _ = engine.vm.run_jobs_until_blocked();
+    let err = match res {
+        Ok(_) => String::new(),
+        Err(e) => engine.vm.error_to_string(&e),
+    };
+    (engine.console().to_vec(), err, engine.vm.op_budget)
+}
+
+/// Every register op of every function in `src` (register tier).
+fn reg_ops(src: &str) -> Vec<chidori_js::reg::ROp> {
+    use chidori_js::bytecode::{Const, FuncProto};
+    fn walk(p: &FuncProto, out: &mut Vec<chidori_js::reg::ROp>) {
+        if let Some(reg) = &p.reg {
+            out.extend(reg.code.iter().cloned());
+        }
+        for c in &p.consts {
+            if let Const::Func(nested) = c {
+                walk(nested, out);
+            }
+        }
+    }
+    let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
+    let mut out = Vec::new();
+    walk(&proto, &mut out);
+    out
+}
+
+/// A jump to a short block is replaced by a copy of the block: loops test
+/// at the bottom, an `if` arm that jumps to a `return` returns, and a jump
+/// to a jump goes straight on. Shapes where the copy must stop short or
+/// stay out (a try-handler, a `finally`, labelled `break`/`continue`, a
+/// generator, a jump landing inside a block, a temporary read twice, a
+/// `switch` run) keep their behaviour on both tiers, under every op budget
+/// too.
+#[test]
+fn jumps_to_short_blocks_are_copied() {
+    let src = r#"
+        function loops(n) {
+            var s = 0, i = 0;
+            while (i < n) { s += i; i++; }
+            for (var j = 0; j < n; j++) { if (j === 2) continue; s += j * 10; }
+            do { s++; } while (s < 50);
+            var o = { a: 1, b: 2, c: 3 }, keys = "";
+            for (var k in o) { if (k === "b") continue; keys += k; }
+            var p = { next: { next: { next: null } } }, depth = 0;
+            while (p.next !== null) { p = p.next; depth++; }
+            return s + ":" + keys + ":" + depth;
+        }
+        function rets(x) { var r; if (x) { r = 1; } else { r = 2; } return r; }
+        function twice(x) { var t = x ? x.v : 0; return t + t; }
+        function labels(n) {
+            var out = [];
+            outer: for (var i = 0; i < n; i++) {
+                inner: for (var j = 0; j < n; j++) {
+                    if (j === 1) continue outer;
+                    if (i === 2) break outer;
+                    out.push(i + "" + j);
+                }
+            }
+            return out.join(",");
+        }
+        function fin(n) {
+            var log = [];
+            for (var i = 0; i < n; i++) {
+                try { if (i === 1) continue; if (i === 3) break; log.push("t" + i); }
+                finally { log.push("f" + i); }
+            }
+            try { for (var j = 0; j < n; j++) { if (j === 2) throw new Error("e" + j); } }
+            catch (e) { log.push(e.message); }
+            return log.join(" ");
+        }
+        function* gen(n) { var i = 0; while (i < n) { yield i; i++; } }
+        function join(a, b) { var x = a ? b ? 1 : 2 : 3; return x; }
+        function sw(x, y) {
+            var r = y ? "y" : "n";
+            switch (x) { case 1: return r + 1; case 2: return r + 2; case "a": return r + "a"; default: return r; }
+        }
+        var g = [];
+        for (var v of gen(4)) g.push(v);
+        console.log(loops(5), loops(0), rets(true), rets(false), twice({ v: 4 }), twice(null));
+        console.log(labels(4), fin(5), g.join(""), join(1, 1), join(1, 0), join(0, 1));
+        console.log(sw(1, 1), sw(2, 0), sw("a", 1), sw(3, 0));
+    "#;
+    let [stack, reg] = both_tiers(src);
+    let out = run_budgeted(&stack, None);
+    assert_eq!(out, run_budgeted(&reg, None));
+    assert_eq!(
+        out.0,
+        [
+            "91:ac:2 50:ac:2 1 2 8 0",
+            "00,10 t0 f0 f1 t2 f2 f3 e2 0123 1 2 3",
+            "y1 n2 ya n",
+        ]
+    );
+    // A loop's back-edge is its conditional branch, not a jump. (A loop
+    // over numbers would be a loop kernel, whose fallback keeps its jump.)
+    let ops = reg_ops(
+        "function f(p) { var d = 0; while (p.next !== null) { p = p.next; d++; } return d; }",
+    );
+    use chidori_js::reg::ROp;
+    let back = |want_jmp: bool| {
+        ops.iter().enumerate().any(|(i, op)| match op {
+            ROp::Jmp { target } => want_jmp && (*target as usize) < i,
+            ROp::CmpBrNil { target, .. } => !want_jmp && (*target as usize) < i,
+            _ => false,
+        })
+    };
+    assert!(back(false) && !back(true), "{ops:?}");
+    // Op budgets stay exact through the copies.
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in 0..=total + 2 {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
