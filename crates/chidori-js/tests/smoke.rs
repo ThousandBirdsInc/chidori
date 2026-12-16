@@ -744,3 +744,38 @@ fn string_keys_looked_up_by_shape() {
     let expected = r##"1110111111111000;1,1,2,undefined,3,3,4,4,seven,seven,got,ro,sym,fn,undefined,[object Object];wwwwwwwwwwxxwwww;5;ro;got;5;5;9;xxxxxxxxxxxxxxxw;5;false;ttd,Ttd,Ttu,TTu,Ttd,;22;onethreetwo;110000/101010/001110/100011;;1;e;3;1;1700"##;
     assert_eq!(run(src), expected);
 }
+
+/// A search for a pattern whose matches all begin with one of a few ASCII
+/// code units starts only where one of them is. Patterns that qualify next
+/// to ones that must not (ignore-case, unicode, negated classes, optional
+/// or zero-width starts, non-ASCII literals), over a subject with
+/// non-ASCII text and a lone surrogate, through `exec`, `replace`,
+/// `search` and `split`, with `lastIndex` and sticky. Expected values are
+/// V8's.
+#[test]
+fn regexp_search_skips_to_a_possible_first_unit() {
+    let src = r##"
+        var out = [];
+        var ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
+        function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return ESC[c]; }); }
+        out.push(esc("plain text"), esc("a<b && c>\"d\""), esc(""), esc("<"), esc("naïve ☃ <snow> 😀&"), esc("\ud83d<\ude00"));
+        // Searches whose matches begin with a known ASCII unit, against patterns
+        // that look alike but do not.
+        var subject = "xx-ab12 Ab_c9 Kelvin k9 été 9٣ a\nb";
+        var pats = [/a/g, /[a-c]+\d/g, /\d+/g, /(?:ab|k)\d/g, /(a)|(k)/g, /a*b/g, /b?9/g, /[^a]9/g, /\bk/g, /(?=k)k9/g, /k/gi, /\d/gu, /[\d\s]/g, /a|é/g, /é/g, /[k-K]/g, /9$/gm, /(?<=b)\d/g, /x{2}-/g, /x{0}a/g, /b{1,}/g, /[a-]b/g];
+        for (var i = 0; i < pats.length; i++) {
+            var re = pats[i], found = [], m;
+            while ((m = re.exec(subject)) !== null) { found.push(m.index + ":" + m[0].replace("\n", "N")); if (m[0] === "") re.lastIndex++; }
+            out.push(found.join(" ") + "|" + subject.replace(re, "#").length + "|" + subject.search(re) + "|" + subject.split(re).length);
+        }
+        // lastIndex, sticky and the empty subject.
+        var g = /b/g; g.lastIndex = 5;
+        out.push(g.test("abcabcabc"), g.lastIndex, g.test("abcabcabc"), g.lastIndex, g.test("abcabcabc"), g.lastIndex);
+        var y = /b/y;
+        out.push(y.test("abc"), (y.lastIndex = 1, y.test("abc")), y.lastIndex, "bbxb".replace(/b/y, "!"), "abb".replace(/b/gy, "!"));
+        out.push(/a/.exec(""), /a/g.test("\ud800"), "aXbXc".split(/X/).join(), "none".match(/[xyz]/), "😀a".search(/a/), "zzzz".replace(/[a-y]+/g, "!"));
+        out.join(";")
+    "##;
+    let expected = r##"plain text;a&lt;b &amp;&amp; c&gt;&quot;d&quot;;;&lt;;naïve ☃ &lt;snow&gt; 😀&amp;;�&lt;�;3:a 31:a|34|3|3;3:ab1 11:c9|31|3|3;5:12 12:9 22:9 28:9|33|5|5;3:ab1 21:k9|31|3|3;3:a 21:k 31:a|34|3|10;3:ab 9:b 33:b|33|3|4;12:9 22:9 28:9|34|12|4;11:c9 21:k9 27: 9|31|11|4;21:k|34|21|2;21:k9|33|21|2;21:k|34|21|2;5:1 6:2 12:9 22:9 28:9|34|5|6;5:1 6:2 7:  12:9 13:  20:  22:9 23:  27:  28:9 30:  32:N|34|5|13;3:a 24:é 26:é 31:a|34|3|5;24:é 26:é|34|24|3;0:x 1:x 14:K 16:l 17:v 19:n 21:k 24:é 25:t 26:é 29:٣|34|0|12;|34|-1|1;5:1|34|5|2;0:xx-|32|0|2;3:a 31:a|34|3|3;4:b 9:b 33:b|34|4|4;3:ab|33|3|2;true;8;false;0;true;2;false;true;2;!bxb;abb;;false;a,b,c;;2;zzzz"##;
+    assert_eq!(run(src), expected);
+}

@@ -1458,6 +1458,55 @@ struct Regex {
     /// One entry per distinct capture-group name, in first-declaration order,
     /// listing every group index that declares it (see [`GroupNames`]).
     group_names: GroupNames,
+    /// When known, the set of code units a match can begin with, as a bit
+    /// per ASCII code unit (see [`first_units`]): a search skips every
+    /// position that holds anything else without starting an attempt there.
+    first: Option<u128>,
+}
+
+/// The code units a match of `node` can begin with, when every match begins
+/// with one ASCII code unit out of a fixed set: bit `u` is set for unit `u`.
+/// `None` when that cannot be said — the node can match the empty string or
+/// assert without consuming, or can begin with a unit outside ASCII.
+///
+/// Only for a pattern without the `i`, `u` and `v` flags, where a literal
+/// and a class item match exactly the code unit they name.
+fn first_units(node: &Node) -> Option<u128> {
+    fn range(lo: u32, hi: u32) -> Option<u128> {
+        if hi >= 128 {
+            return None;
+        }
+        Some((lo..=hi).fold(0, |set, c| set | 1u128 << c))
+    }
+    match node {
+        Node::Char(c) => range(*c, *c),
+        Node::Class {
+            negated: false,
+            items,
+        } => {
+            let mut set = 0u128;
+            for item in items {
+                set |= match item {
+                    ClassItem::Char(c) => range(*c, *c)?,
+                    ClassItem::Range(lo, hi) => range(*lo, *hi)?,
+                    ClassItem::Digit => range('0' as u32, '9' as u32)?,
+                    _ => return None,
+                };
+            }
+            Some(set)
+        }
+        Node::Group { node, .. } => first_units(node),
+        Node::Concat(nodes) => first_units(nodes.first()?),
+        Node::Alt(nodes) if !nodes.is_empty() => {
+            let mut set = 0u128;
+            for n in nodes {
+                set |= first_units(n)?;
+            }
+            Some(set)
+        }
+        Node::Repeat { node, min, .. } if *min >= 1 => first_units(node),
+        _ => None,
+    }
 }
 
 /// Mutable capture state during a match attempt. `slots[i]` holds the span for
@@ -1480,6 +1529,11 @@ impl Regex {
             }
         }
         Ok(Regex {
+            first: if flags.ignore_case || flags.unicode {
+                None
+            } else {
+                first_units(&root)
+            },
             root,
             flags,
             group_count: parser.group_count,
@@ -1502,7 +1556,19 @@ impl Regex {
         // One capture buffer for the whole search, cleared per start
         // position (a failed attempt may leave captures behind).
         let mut caps: Caps = vec![None; self.group_count + 1];
+        // A search (not a sticky match, which is tried at `start` only)
+        // for a pattern whose matches all begin with one of a known set of
+        // ASCII code units starts attempts only where one of them is.
+        let first = if self.flags.sticky { None } else { self.first };
         loop {
+            if let Some(first) = first {
+                let rest = input.get(at..).unwrap_or(&[]);
+                match rest.iter().position(|&u| u < 128 && first >> u & 1 != 0) {
+                    Some(skip) => at += skip,
+                    // No match needs fewer than one code unit.
+                    None => return Ok(None),
+                }
+            }
             if at > input.len() {
                 return Ok(None);
             }
