@@ -814,7 +814,10 @@ fn install_object(vm: &mut Vm) {
         if let (Value::Object(o), Some(Value::String(s))) = (&this, args.first()) {
             let b = o.borrow();
             if matches!(b.internal, Internal::Ordinary) {
-                return Ok(Value::Bool(b.own_contains_key(&crate::value::StrKey(s))));
+                return Ok(Value::Bool(match b.own_shape() {
+                    Some(shape) => vm.find_str(shape, s).is_some(),
+                    None => b.own_contains_key(&crate::value::StrKey(s)),
+                }));
             }
         }
         let key = vm.to_property_key(&arg(args, 0))?;

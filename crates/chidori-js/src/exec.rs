@@ -5073,10 +5073,14 @@ impl Vm {
         if let (Value::Object(o), Value::String(s)) = (obj, key_v) {
             let b = o.borrow();
             if matches!(b.internal, Internal::Ordinary) {
-                if let Some(prop) = b.own_get(&crate::value::StrKey(s)) {
-                    if let PropertyKind::Data { value, .. } = &prop.kind {
-                        return Ok(value.clone());
-                    }
+                let kind = match b.own_shape() {
+                    Some(shape) => self
+                        .find_str(shape, s)
+                        .and_then(|(slot, _)| b.own_kind_at(slot as usize)),
+                    None => b.own_get(&crate::value::StrKey(s)).map(|p| p.kind),
+                };
+                if let Some(PropertyKind::Data { value, .. }) = kind {
+                    return Ok(value.clone());
                 }
             }
         }
@@ -5177,20 +5181,39 @@ impl Vm {
                 if self.keyed_add(&mut b, s, &value) {
                     return Ok(value);
                 }
-                match b.own_get_mut(&crate::value::StrKey(s)) {
-                    Some(prop) => {
-                        if let (true, PropertyKind::Data { value: slot }) =
-                            (prop.writable, prop.kind)
-                        {
-                            *slot = value.clone();
-                            return Ok(value);
+                // A shaped receiver's key is looked up through the VM's
+                // table; `absent` is the key's absence either way.
+                let found = b.own_shape().map(|shape| self.find_str(shape, s));
+                let absent = match found {
+                    Some(Some((slot, flags))) => {
+                        if flags & crate::shape::ATTR_WRITABLE != 0 {
+                            if let Some(PropertyKind::Data { value: cell }) =
+                                b.own_shaped_kind_at_mut(slot as usize)
+                            {
+                                *cell = value.clone();
+                                return Ok(value);
+                            }
                         }
+                        false
                     }
-                    None => {
-                        drop(b);
-                        self.keyed_add_fill(o, s, value.clone(), strict)?;
-                        return Ok(value);
-                    }
+                    Some(None) => true,
+                    None => match b.own_get_mut(&crate::value::StrKey(s)) {
+                        Some(prop) => {
+                            if let (true, PropertyKind::Data { value: slot }) =
+                                (prop.writable, prop.kind)
+                            {
+                                *slot = value.clone();
+                                return Ok(value);
+                            }
+                            false
+                        }
+                        None => true,
+                    },
+                };
+                if absent {
+                    drop(b);
+                    self.keyed_add_fill(o, s, value.clone(), strict)?;
+                    return Ok(value);
                 }
             }
         }

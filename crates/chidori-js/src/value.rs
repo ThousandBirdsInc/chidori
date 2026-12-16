@@ -842,6 +842,42 @@ impl std::hash::Hash for JsString {
 }
 
 impl JsString {
+    /// A word that is equal for two strings that are [`Self::same_stored`]:
+    /// the bytes of an inline string, the address of a plain heap string's
+    /// bytes. `None` for the two rare forms.
+    #[inline(always)]
+    pub(crate) fn stored_word(&self) -> Option<u64> {
+        match &self.0 {
+            Repr::Inline { meta, buf } => {
+                let (lo, hi) = match (buf.split_first_chunk::<8>(), buf.split_last_chunk::<8>()) {
+                    (Some((lo, _)), Some((_, hi))) => {
+                        (u64::from_le_bytes(*lo), u64::from_le_bytes(*hi))
+                    }
+                    // `INLINE_CAP` is at least 8.
+                    _ => (0, 0),
+                };
+                Some(lo ^ hi.rotate_left(29) ^ u64::from(*meta))
+            }
+            Repr::Utf8(h) => Some(Rc::as_ptr(&h.s).cast::<u8>() as usize as u64),
+            _ => None,
+        }
+    }
+
+    /// Whether two strings are the same without reading heap bytes: equal
+    /// inline strings, or two handles on one heap string. Equal strings
+    /// that are stored apart are NOT the same here; it is the test of a
+    /// cache that holds one of the two.
+    #[inline(always)]
+    pub(crate) fn same_stored(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
+                inline_eq(*a, ab, *b, bb)
+            }
+            (Repr::Utf8(a), Repr::Utf8(b)) => Rc::ptr_eq(&a.s, &b.s),
+            _ => false,
+        }
+    }
+
     /// The hash of the string's bytes: equal for equal strings, however
     /// each is stored.
     #[inline]

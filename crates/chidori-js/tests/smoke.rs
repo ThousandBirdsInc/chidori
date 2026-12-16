@@ -681,3 +681,66 @@ fn property_reads_at_a_site_with_many_shapes() {
     let expected = r##"23400;12600;g35/undefined/undefined/undefined/d31/g30/undefined/undefined;0,1,2,3000,4000,6,6,-1,8;base;g0;d1;400;found;found;;"##;
     assert_eq!(run(src), expected);
 }
+
+/// `hasOwnProperty(k)`, `o[k]` and `o[k] = v` with a string key on a plain
+/// object, answered from the VM's table of shape lookups: the same key text
+/// stored inline, on the heap and as a rope; non-ASCII, index-like and
+/// symbol keys; accessors, read-only and frozen properties; objects whose
+/// shape changes between questions; receivers that are not plain objects;
+/// and more keys than the table holds. Expected values are V8's.
+#[test]
+fn string_keys_looked_up_by_shape() {
+    let src = r##"
+        var out = [];
+        var has = Object.prototype.hasOwnProperty;
+        var o = { alpha: 1, beta: 2, "a longer key than fits inline": 3, "é": 4, 7: "seven" };
+        Object.defineProperty(o, "getter", { get: function () { return "got"; }, enumerable: true });
+        Object.defineProperty(o, "fixed", { value: "ro", writable: false, enumerable: false });
+        var sym = Symbol("alpha");
+        o[sym] = "sym";
+        // The same key text stored three ways: a literal, a string built at run
+        // time, and one that went through a rope.
+        var built = ["al", "pha"].join(""), roped = "a longer key " + "than fits " + "inline";
+        var keys = ["alpha", built, "beta", "gamma", "a longer key than fits inline", roped, "é", "é", "7", 7, "getter", "fixed", sym, "toString", "", "__proto__"];
+        var row = "";
+        for (var r = 0; r < 3; r++) {
+            row = "";
+            for (var i = 0; i < keys.length; i++) row += has.call(o, keys[i]) ? "1" : "0";
+        }
+        out.push(row);
+        var reads = [];
+        for (var r = 0; r < 3; r++) { reads = []; for (var i = 0; i < keys.length; i++) reads.push(typeof o[keys[i]] === "function" ? "fn" : String(o[keys[i]])); }
+        out.push(reads.join(","));
+        // Writes through the same keys: plain, read-only, accessor without setter,
+        // absent (appends), and all of it again once the object is frozen.
+        function writeAll(t, v) { "use strict"; var res = ""; for (var i = 0; i < keys.length; i++) { try { t[keys[i]] = v; res += "w"; } catch (e) { res += "x"; } } return res; }
+        out.push(writeAll(o, 5), o.alpha, o.fixed, o.getter, o.gamma, o[""], Object.keys(o).length);
+        Object.freeze(o);
+        out.push(writeAll(o, 6), o.alpha, has.call(o, "delta"));
+        // The answer follows the shape: the same keys asked of objects that gain,
+        // lose and regain a property.
+        var p = { one: 1, two: 2 }, q = { one: 1, two: 2 };
+        var trace = "";
+        function probe() { trace += (has.call(p, "three") ? "T" : "t") + (has.call(q, "three") ? "T" : "t") + (p["two"] === undefined ? "u" : "d") + ","; }
+        probe(); p.three = 3; probe(); delete p.two; probe(); q.three = 3; probe(); p.two = 22; delete q.three; probe();
+        out.push(trace, p["two"], Object.keys(p).join(""));
+        // Receivers the lookup does not apply to.
+        var px = new Proxy({ alpha: 1 }, { has: function () { return false; }, getOwnPropertyDescriptor: function (t, k) { return k === "ghost" ? { value: 1, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k); } });
+        var arr = ["x", , "z"]; arr.alpha = 1;
+        var str = new String("hey");
+        var fn = function () {}; fn.alpha = 1;
+        out.push([px, arr, str, fn].map(function (t) { return ["alpha", "ghost", "0", "1", "length", "name"].map(function (k) { return has.call(t, k) ? 1 : 0; }).join(""); }).join("/"));
+        out.push(arr["1"], arr["alpha"], str["1"], str["length"], fn["alpha"]);
+        // 600 distinct keys on one shape family: more than the table remembers.
+        var big = {}, okCount = 0;
+        for (var i = 0; i < 600; i++) big["key" + i] = i;
+        for (var r = 0; r < 2; r++) for (var i = 0; i < 700; i++) { var k = "key" + i; if (has.call(big, k) === (i < 600) && big[k] === (i < 600 ? i : undefined)) okCount++; }
+        var small = [];
+        for (var i = 0; i < 300; i++) { var s = {}; s["f" + (i % 50)] = i; s["g" + (i % 7)] = -i; small.push(s); }
+        for (var i = 0; i < 300; i++) { if (has.call(small[i], "f" + (i % 50)) && !has.call(small[i], "f" + ((i + 1) % 50)) && small[i]["g" + (i % 7)] === -i) okCount++; }
+        out.push(okCount);
+        out.join(";")
+    "##;
+    let expected = r##"1110111111111000;1,1,2,undefined,3,3,4,4,seven,seven,got,ro,sym,fn,undefined,[object Object];wwwwwwwwwwxxwwww;5;ro;got;5;5;9;xxxxxxxxxxxxxxxw;5;false;ttd,Ttd,Ttu,TTu,Ttd,;22;onethreetwo;110000/101010/001110/100011;;1;e;3;1;1700"##;
+    assert_eq!(run(src), expected);
+}

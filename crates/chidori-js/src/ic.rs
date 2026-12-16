@@ -448,6 +448,96 @@ fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
         & (KEYED_ADDS - 1)
 }
 
+/// A remembered answer to "does an object at `shape` own the string key
+/// `key`, and where": a computed-key read, write or `hasOwnProperty` on a
+/// plain object otherwise walks the shape's keys comparing each one. A
+/// shape's key list never changes, so an answer stays true for as long as
+/// the shape exists, and the entry keeps it (and the key) alive: neither
+/// address can be reused while it is here. One table per VM, indexed by
+/// shape and key ([`Vm::find_str`]).
+pub(crate) struct StrFind {
+    shape: Rc<crate::shape::Shape>,
+    key: JsString,
+    /// Slot and attribute bits as [`pack_found`] packs them.
+    found: u32,
+}
+
+/// Entries in the string-key lookup table (a power of two).
+pub(crate) const STR_FINDS: usize = 512;
+
+/// [`StrFind::found`] for a key the shape does not hold.
+const NOT_FOUND: u32 = u32::MAX;
+
+/// Attribute bits sit above the slot number, as in a shape's own index.
+const FOUND_FLAG_SHIFT: u32 = 24;
+
+#[inline(always)]
+fn pack_found(found: Option<(u32, u8)>) -> u32 {
+    match found {
+        Some((slot, flags)) if slot < 1 << FOUND_FLAG_SHIFT => {
+            slot | u32::from(flags) << FOUND_FLAG_SHIFT
+        }
+        _ => NOT_FOUND,
+    }
+}
+
+#[inline(always)]
+fn unpack_found(found: u32) -> Option<(u32, u8)> {
+    (found != NOT_FOUND).then_some((
+        found & ((1 << FOUND_FLAG_SHIFT) - 1),
+        (found >> FOUND_FLAG_SHIFT) as u8,
+    ))
+}
+
+impl Vm {
+    /// The slot and attribute bits of string key `key` in `shape`, if the
+    /// shape holds it: [`crate::shape::Shape::find`], answered from the
+    /// table when this shape was asked about this very string before.
+    #[inline]
+    pub(crate) fn find_str(
+        &mut self,
+        shape: &Rc<crate::shape::Shape>,
+        key: &JsString,
+    ) -> Option<(u32, u8)> {
+        let Some(word) = key.stored_word() else {
+            return shape
+                .find(&crate::value::StrKey(key))
+                .map(|(slot, _, flags)| (slot, flags));
+        };
+        let mixed = word ^ (Rc::as_ptr(shape) as usize as u64 >> 4);
+        let at = (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & (STR_FINDS - 1);
+        if let Some(e) = &self.str_finds[at] {
+            if Rc::ptr_eq(&e.shape, shape) && e.key.same_stored(key) {
+                return unpack_found(e.found);
+            }
+        }
+        self.find_str_fill(at, shape, key)
+    }
+
+    /// The miss path of [`Vm::find_str`]: walk the shape and remember.
+    #[inline(never)]
+    fn find_str_fill(
+        &mut self,
+        at: usize,
+        shape: &Rc<crate::shape::Shape>,
+        key: &JsString,
+    ) -> Option<(u32, u8)> {
+        let found = shape
+            .find(&crate::value::StrKey(key))
+            .map(|(slot, _, flags)| (slot, flags));
+        let packed = pack_found(found);
+        // A slot number too large to pack is simply not remembered.
+        if found.is_none() || packed != NOT_FOUND {
+            self.str_finds[at] = Some(StrFind {
+                shape: shape.clone(),
+                key: key.clone(),
+                found: packed,
+            });
+        }
+        found
+    }
+}
+
 fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
 }

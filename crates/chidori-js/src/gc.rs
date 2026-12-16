@@ -871,6 +871,8 @@ impl Vm {
             // Shapes, a key and prototype-chain levels: no object is kept
             // alive (a dictionary level is pinned by the epoch).
             keyed_adds: _,
+            // Shapes and string keys.
+            str_finds: _,
             kernel_strs: _,
             json_keys: _,
         } = self;

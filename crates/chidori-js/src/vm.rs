@@ -600,6 +600,9 @@ pub struct Vm {
     /// Cached property-adding writes through a computed string key (see
     /// [`crate::ic::KeyedAdd`]). Empty until the first such write.
     pub(crate) keyed_adds: Vec<Option<crate::ic::KeyedAdd>>,
+    /// Answers to "where does this shape hold this string key" (see
+    /// [`crate::ic::StrFind`]).
+    pub(crate) str_finds: Box<[Option<crate::ic::StrFind>; crate::ic::STR_FINDS]>,
     /// Pinned STRING bases for the active loop-kernel activation (mirrors
     /// `kernel_objs`); cleared after every activation so the pool never
     /// extends a string's lifetime.
@@ -694,6 +697,7 @@ impl Vm {
             forin_pool: Vec::new(),
             forin_hint: std::cell::Cell::new(None),
             keyed_adds: Vec::new(),
+            str_finds: Box::new(std::array::from_fn(|_| None)),
             kernel_strs: Vec::new(),
             json_keys: std::collections::HashMap::default(),
             dummy_bf: Rc::new(BytecodeFunction {
