@@ -1039,3 +1039,61 @@ fn short_circuit_tests_inside_try() {
         "both|after|none|c:true|2|1|f1fff|undefined|finonefinfinggg"
     );
 }
+
+/// `!` of a constant is decided when the function is compiled; it must
+/// agree with ToBoolean for every kind of constant, in value, branch, store
+/// and argument position, and a `!` whose operand arrives from a join is
+/// still computed at run time.
+#[test]
+fn not_of_a_constant() {
+    let src = r#"
+        function f(c) {
+            var t = !0, u = !1, out = [];
+            out.push(t, u, !"", !"a", !null, !void 0, !0.5, !-0, !0n, !1n, !!0, !!"x", !!!1);
+            if (!0) out.push("a"); else out.push("b");
+            if (!1) out.push("c"); else out.push("d");
+            while (!0) { out.push("w"); break; }
+            out.push(typeof !0, !0 === true, !1 === false, (!0) + 1, String(!1));
+            out.push(!(c ? 0 : 1), !(c && 0), !(c || ""), [!0, !1].join("/"));
+            var o = { k: !0 };
+            o.m = !1;
+            out.push(o.k, o.m);
+            return out.join(",");
+        }
+        function g() { return !0; }
+        function h() { return !1; }
+        [f(true), f(false), g(), h(), typeof g()].join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        "true,false,true,false,true,true,false,true,true,false,false,true,false,a,d,w,boolean,true,true,2,false,true,true,false,true/false,true,false|\
+         true,false,true,false,true,true,false,true,true,false,false,true,false,a,d,w,boolean,true,true,2,false,false,true,true,true/false,true,false|\
+         true|false|boolean"
+    );
+}
+
+/// A sloppy function's `this` is rebound in the local that holds it:
+/// `undefined` and `null` become the global object, a primitive is boxed,
+/// an object stays itself; strict functions and arrows are untouched.
+#[test]
+fn sloppy_this_binding() {
+    let src = r#"
+        var G = this;
+        function kind() { return this === G ? "global" : typeof this + ":" + Object.prototype.toString.call(this); }
+        function twice() { var a = this, b = this; return a === b && (this === G || typeof this === "object"); }
+        function strict() { "use strict"; return this === undefined ? "undef" : typeof this; }
+        function viaArrow() { return (() => this === G ? "global" : typeof this)(); }
+        function Ctor(v) { this.v = v; this.self = this; }
+        var o = { kind: kind };
+        var c = new Ctor(7);
+        [kind(), kind.call(null), kind.call(undefined), kind.call(5), kind.call("s"), kind.call(true),
+         kind.call(Symbol.iterator).slice(0, 13), kind.call(10n), o.kind() === "object:[object Object]",
+         twice(), twice.call(1), strict(), strict.call(5), viaArrow(), viaArrow.call(3),
+         c.v, c.self === c, Ctor.call({}, 1) === undefined].join(",")
+    "#;
+    assert_eq!(
+        run(src),
+        "global,global,global,object:[object Number],object:[object String],object:[object Boolean],\
+         object:[objec,object:[object BigInt],true,true,true,undef,number,global,object,7,true,true"
+    );
+}

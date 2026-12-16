@@ -3096,6 +3096,33 @@ impl Emitter<'_> {
     }
 
     fn unary(&mut self, kind: RUnary) {
+        // `!0` and `!1`, the minifier's `true` and `false`: the negation of
+        // a constant is decided here and stays lazy, like the literal it
+        // stands for. Truthiness of a number, string, `null`, `undefined`
+        // or boolean constant runs nothing.
+        if kind == RUnary::Not {
+            let truthy = match self.entries.last() {
+                Some(Entry::True) => Some(true),
+                Some(Entry::False | Entry::Null | Entry::Undef) => Some(false),
+                Some(Entry::K(k)) => match self.consts.get(*k as usize) {
+                    Some(crate::bytecode::Const::Number(n)) => Some(!(*n == 0.0 || n.is_nan())),
+                    Some(crate::bytecode::Const::String(s)) => Some(s.len_utf16() != 0),
+                    Some(crate::bytecode::Const::Bool(b)) => Some(*b),
+                    Some(crate::bytecode::Const::Null | crate::bytecode::Const::Undefined) => {
+                        Some(false)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            };
+            if let Some(truthy) = truthy {
+                self.entries.pop();
+                self.last_def = None;
+                self.entries
+                    .push(if truthy { Entry::False } else { Entry::True });
+                return;
+            }
+        }
         let src = self.pop_reg_take();
         let dst = self.dst();
         self.push_def(ROp::Unary { kind, dst, src });

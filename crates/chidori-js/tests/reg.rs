@@ -269,6 +269,12 @@ const CORPUS: &[&str] = &[
     // A flush before the fused branch (a lazy operand below it), and a
     // join between the typeof and the compare (must NOT fuse).
     "function g() { return 'number'; } function fl(a, v) { return [a, 'string' === typeof v ? 1 : 2, typeof v !== 'string' ? 3 : 4].join(''); } function jn(c, x) { if ((c ? g() : typeof x) === 'number') return 1; if ('number' === (c ? typeof x : g())) return 2; return 0; } console.log(fl('a', 's'), fl('b', 1), jn(true, 's'), jn(false, 's'), jn(false, 1), jn(true, 1));",
+    // `!` of a constant (the minifier's `!0`/`!1`) in every position, and a
+    // `!` whose operand comes from a join.
+    "function f(c) { var t = !0, u = !1; var r = [t, u, !'', !'a', !null, !void 0, !0.5, !0n, !!0, !(c ? 0 : 1), !(c && 0)]; if (!0) r.push('a'); if (!1) r.push('b'); r.push(typeof !0, !0 === true, (!0) + 1); return r.join(','); } console.log(f(true), f(false)); function g() { return !0; } function h(o) { o.k = !1; return o.k; } console.log(g(), h({}));",
+    // Sloppy `this` rebinding in the prologue: global, boxed primitive,
+    // object; a strict function and an arrow leave it alone.
+    "var G = this; function k() { return this === G ? 'g' : typeof this + Object.prototype.toString.call(this); } function s() { 'use strict'; return typeof this; } function a() { return (() => typeof this)(); } function C(v) { this.v = v; } console.log(k(), k.call(null), k.call(5), k.call('s'), k.call({}), s(), s.call(5), a.call(3), new C(4).v);",
     // A literal OUTSIDE the eight names stays a generic (false) compare.
     "const w = (v) => typeof v === 'Number' || typeof v === 'numbre'; console.log(w(1), w('Number'));",
     // typeof result flowing into a NON-branch consumer (no fusion: stored,
