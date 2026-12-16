@@ -33,8 +33,8 @@
 use std::rc::Rc;
 
 use crate::bytecode::{
-    ChainIc, ChainLevel, IcEntry, IcExt, ProtoLevels, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS,
-    IC_WAYS, NO_DICT_EPOCH,
+    ChainIc, ChainLevel, ChainRest, IcEntry, IcExt, ProtoLevels, SetIc, SetIcKind, IC_MAX_DEPTH,
+    IC_MAX_FILLS, IC_WAYS, NO_DICT_EPOCH,
 };
 use crate::value::{
     dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
@@ -140,8 +140,14 @@ pub(crate) fn chain_lookup(start: &JsObject, ext: &mut IcExt) -> ChainHit {
         ChainHit::Miss => {}
         hit => return hit,
     }
+    later_entries(start, &sb, ext, epoch)
+}
+
+/// [`chain_lookup`] over the entries after the first.
+#[inline]
+fn later_entries(start: &JsObject, sb: &ObjectData, ext: &mut IcExt, epoch: u64) -> ChainHit {
     for (i, e) in ext.chain.iter().enumerate() {
-        match entry_lookup(e, start, &sb, epoch) {
+        match entry_lookup(e, start, sb, epoch) {
             ChainHit::Miss => {}
             hit => {
                 match i.checked_sub(1) {
@@ -157,6 +163,72 @@ pub(crate) fn chain_lookup(start: &JsObject, ext: &mut IcExt) -> ChainHit {
         }
     }
     ChainHit::Miss
+}
+
+/// [`chain_lookup`] for a register-tier read of object `o`, when the answer
+/// is a plain value. `None` decides nothing — no entry answers, or one does
+/// with a getter to call — and the caller takes [`Vm::ic_get_prop`].
+///
+/// The first entry is checked in place for the forms it nearly always has at
+/// a site that settled on these entries: a value on the receiver itself (a
+/// further receiver shape), or one level up (a method read off the prototype
+/// of instances that have own fields), or the key's recorded absence from a
+/// chain that short. The checks are [`entry_lookup`]'s.
+#[inline(never)]
+pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
+    let mut ext = ic.ext_reorder()?;
+    let b = o.borrow();
+    {
+        let e = ext.chain0.as_ref()?;
+        if level_ok(&e.first, o, &b) && !(e.has_dict && e.epoch != dict_epoch()) {
+            match &e.rest {
+                ChainRest::None => return slot_value(&b, e.slot),
+                ChainRest::One(level) => {
+                    if let Some(p) = b.proto {
+                        let pb = p.borrow();
+                        if level_ok(level, &p, &pb) {
+                            return slot_value(&pb, e.slot);
+                        }
+                    }
+                }
+                ChainRest::Many(_) => match entry_lookup(e, o, &b, dict_epoch()) {
+                    ChainHit::Miss => {}
+                    hit => return hit_value(hit),
+                },
+            }
+        }
+    }
+    if ext.chain.is_empty() {
+        return None;
+    }
+    later_entry_value(o, &b, &mut ext)
+}
+
+/// The entries after the first, for [`first_entry_value`].
+#[inline(never)]
+fn later_entry_value(o: &JsObject, b: &ObjectData, ext: &mut IcExt) -> Option<Value> {
+    hit_value(later_entries(o, b, ext, dict_epoch()))
+}
+
+#[inline(always)]
+fn hit_value(hit: ChainHit) -> Option<Value> {
+    match hit {
+        ChainHit::Value(v) => Some(v),
+        ChainHit::Getter(_) | ChainHit::Miss => None,
+    }
+}
+
+/// [`read_slot`] for [`first_entry_value`]: the data value at `slot` of the
+/// last level, or `undefined` for a recorded absence.
+#[inline(always)]
+fn slot_value(b: &ObjectData, slot: u32) -> Option<Value> {
+    if slot == ChainIc::ABSENT {
+        return b.proto.is_none().then_some(Value::Undefined);
+    }
+    match b.own_kind_at(slot as usize)? {
+        PropertyKind::Data { value, .. } => Some(value.clone()),
+        PropertyKind::Accessor(_) => None,
+    }
 }
 
 /// Whether entry `e` answers a lookup starting at `start` (borrowed as

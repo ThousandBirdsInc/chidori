@@ -6746,7 +6746,14 @@ impl Vm {
                         let taken;
                         let obj_ref: &Value = rref!(*obj, taken);
                         let site = reg.ic.get(*ic as usize);
-                        let v = match site.and_then(|ic| ic_own_hit(obj_ref, ic)) {
+                        // The guard above already found that the site's own
+                        // cached shape does not answer; its first polymorphic
+                        // entry is asked next, before the general path.
+                        let first = match (obj_ref, site) {
+                            (Value::Object(o), Some(ic)) => crate::ic::first_entry_value(o, ic),
+                            _ => None,
+                        };
+                        let v = match first {
                             Some(v) => v,
                             None => match &consts[*name as usize] {
                                 Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
@@ -11314,26 +11321,10 @@ impl Value {
     }
 }
 
-/// The commonest outcome of a cached named read, small enough to sit inline
+/// The commonest outcome of a cached named write, small enough to sit inline
 /// in the register loop: an ordinary object whose shape is the one the site
-/// last saw, holding a data property at the cached slot. Exactly the first
-/// hit [`Vm::ic_get_prop`] would take; `None` sends the read there.
-#[inline(always)]
-fn ic_own_hit(obj: &Value, ic: &crate::bytecode::IcEntry) -> Option<Value> {
-    let Value::Object(o) = obj else { return None };
-    let b = o.borrow();
-    if !matches!(b.internal, Internal::Ordinary) || !b.own_shape().is_some_and(|s| ic.own_is(s)) {
-        return None;
-    }
-    match b.own_kind_at(ic.own_slot.get() as usize)? {
-        PropertyKind::Data { value, .. } => Some(value.clone()),
-        _ => None,
-    }
-}
-
-/// The write counterpart of [`ic_own_hit`]: an ordinary object of the cached
-/// shape with a writable data property at the cached slot takes the value in
-/// place. Exactly the first hit [`Vm::ic_set_prop`] would take (see there
+/// last saw, with a writable data property at the cached slot, takes the
+/// value in place. Exactly the first hit [`Vm::ic_set_prop`] would take (see there
 /// for why the shape match covers the writable check); `false` sends the
 /// write there.
 #[inline(always)]
