@@ -2008,6 +2008,24 @@ impl Emitter<'_> {
                 self.push_op(ROp::RequireCoercible { src });
             }
             BindThisSloppy => {
+                // The sloppy-function prologue `this; BindThisSloppy;
+                // StoreLocal(l)`: `this` is loaded into the local and
+                // rebound there, with no temp to move out of afterwards.
+                // Nothing reads the local between the two ops. The store's
+                // unit rides to the next charged op, as an elided store's
+                // does.
+                if let (Some(Entry::This), Some(StoreLocal(l))) =
+                    (self.entries.last(), code.get(ip as usize + 1))
+                {
+                    let l = *l as u16;
+                    if !is_label(ip + 1) && !self.entries.contains(&Entry::Local(l)) {
+                        self.entries.pop();
+                        self.push_op(ROp::This { dst: l });
+                        self.push_op(ROp::BindThisSloppy { reg: l });
+                        self.anchor_units = Some(1);
+                        return Some((true, 2));
+                    }
+                }
                 // Rebind in place: materialize to canonical, mutate there.
                 let pos = self.entries.len() - 1;
                 self.canonicalize(pos);
