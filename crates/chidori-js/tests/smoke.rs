@@ -779,3 +779,50 @@ fn regexp_search_skips_to_a_possible_first_unit() {
     let expected = r##"plain text;a&lt;b &amp;&amp; c&gt;&quot;d&quot;;;&lt;;naïve ☃ &lt;snow&gt; 😀&amp;;�&lt;�;3:a 31:a|34|3|3;3:ab1 11:c9|31|3|3;5:12 12:9 22:9 28:9|33|5|5;3:ab1 21:k9|31|3|3;3:a 21:k 31:a|34|3|10;3:ab 9:b 33:b|33|3|4;12:9 22:9 28:9|34|12|4;11:c9 21:k9 27: 9|31|11|4;21:k|34|21|2;21:k9|33|21|2;21:k|34|21|2;5:1 6:2 12:9 22:9 28:9|34|5|6;5:1 6:2 7:  12:9 13:  20:  22:9 23:  27:  28:9 30:  32:N|34|5|13;3:a 24:é 26:é 31:a|34|3|5;24:é 26:é|34|24|3;0:x 1:x 14:K 16:l 17:v 19:n 21:k 24:é 25:t 26:é 29:٣|34|0|12;|34|-1|1;5:1|34|5|2;0:xx-|32|0|2;3:a 31:a|34|3|3;4:b 9:b 33:b|34|4|4;3:ab|33|3|2;true;8;false;0;true;2;false;true;2;!bxb;abb;;false;a,b,c;;2;zzzz"##;
     assert_eq!(run(src), expected);
 }
+
+/// A built-in called from compiled code reads its arguments where the
+/// caller left them and the caller releases them afterwards: every kind of
+/// argument (inline and heap strings, symbols, bigints, objects), no
+/// arguments at all, a built-in that throws, and the call-depth limit
+/// reached inside a built-in call. Expected values are V8's.
+#[test]
+fn native_calls_read_arguments_in_place() {
+    let src = r##"
+        var out = [];
+        // Built-ins called with every kind of argument the caller's registers can
+        // hold, and with none: the arguments are read in place and then released.
+        var long = "a string that is too long to be stored inline", sym = Symbol("s"), big = 12345678901234567890n;
+        function kinds() {
+            var o = { k: 1 }, short = "ab", r = [];
+            r.push(String(short), String(long).length, String(sym.description), String(big), String(o), String(null), String());
+            r.push(Math.max(1, 2.5, -0), Math.max(), [long, short].indexOf(long), Object.is(big, big), Array.isArray());
+            r.push(short.concat(long, 1, null).length, [].concat(o, [short], long).length, Object.prototype.hasOwnProperty.call(o, "k"));
+            return r.join(",") + "|" + short + "|" + long.length + "|" + o.k;
+        }
+        out.push(kinds(), kinds() === kinds());
+        // A built-in that throws leaves the caller able to go on.
+        function thrower(n) { try { return null.x; } catch (e) { try { return Object.defineProperty(n, long, {}); } catch (e2) { return e2 instanceof TypeError; } } }
+        out.push(thrower(1), thrower("s"));
+        // The call-depth limit reached inside a built-in call: a RangeError that
+        // can be caught, at whatever depth, after which calls work as before.
+        function deepCall(n) { return deepCall.call(null, n + 1) + 1; }
+        function deepMap(n) { return [n].map(deepMap)[0]; }
+        function deepApply(n) { return Math.max.apply(null, [n, deepApply(n + 1)]); }
+        [deepCall, deepMap, deepApply].forEach(function (f) {
+            var caught = "none";
+            try { f(0); } catch (e) { caught = e instanceof RangeError ? "RangeError" : String(e); }
+            out.push(caught, kinds().length, Math.max.call(null, 3, 4), [1, 2, 3].map(function (x) { return x * 2; }).join(""));
+        });
+        out.join(";")
+    "##;
+    let expected = r##"ab,45,s,12345678901234567890,[object Object],null,,2.5,-Infinity,0,true,false,52,3,true|ab|45|1;true;true;true;RangeError;95;4;246;RangeError;95;4;246;RangeError;95;4;246"##;
+    // The deepest of these recursions needs more stack than a test thread has;
+    // the main thread's is what the depth limit is set for.
+    let got = std::thread::Builder::new()
+        .stack_size(16 << 20)
+        .spawn(move || run(src))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, expected);
+}

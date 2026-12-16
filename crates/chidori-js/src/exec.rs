@@ -7739,6 +7739,10 @@ impl Vm {
     /// registers are dead operand slots and are left `undefined`, as the
     /// move left them. The caller's frame is a local of the register loop:
     /// nothing the native function runs can reach it.
+    ///
+    /// The depth guard's failure is a separate function, so that this one
+    /// has a single result, written once where the caller reads it, and not
+    /// two that meet in a temporary and are copied out after the scrub.
     #[inline(never)]
     fn call_native_at(
         &mut self,
@@ -7754,18 +7758,37 @@ impl Vm {
         } else {
             &mut regs[at..at + argc]
         };
+        if self.call_depth >= self.max_call_depth {
+            return self.native_call_too_deep(args);
+        }
         self.call_depth += 1;
-        let r = if self.call_depth > self.max_call_depth {
-            Err(self.throw_range("Maximum call stack size exceeded"))
-        } else {
-            self.gc_block += 1;
-            let r = native(self, this, args);
-            self.gc_block -= 1;
-            r
-        };
+        self.gc_block += 1;
+        let r = native(self, this, args);
+        self.gc_block -= 1;
+        self.call_depth -= 1;
+        // A call has a few arguments at most: one at a time, without the
+        // four-at-a-time walk a whole register file is scrubbed with.
+        for slot in args.iter_mut() {
+            if slot.may_be_counted() {
+                Value::clear(slot);
+            } else {
+                std::mem::forget(std::mem::replace(slot, Value::Undefined));
+            }
+        }
+        r
+    }
+
+    /// [`Vm::call_native_at`] at the call-depth limit: the RangeError, made
+    /// at the depth the call would have run at, with the argument registers
+    /// scrubbed all the same.
+    #[cold]
+    #[inline(never)]
+    fn native_call_too_deep(&mut self, args: &mut [Value]) -> Result<Value, Value> {
+        self.call_depth += 1;
+        let e = self.throw_range("Maximum call stack size exceeded");
         self.call_depth -= 1;
         scrub_registers(args);
-        r
+        Err(e)
     }
 
     /// The register tier's JS→JS fast call (`ROp::Call` with a plain sync
