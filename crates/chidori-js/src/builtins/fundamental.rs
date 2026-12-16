@@ -1110,10 +1110,23 @@ fn install_object(vm: &mut Vm) {
             // Copy every enumerable own key (string and symbol), invoking
             // getters on the source and setters on the target. Proxy-aware.
             for k in vm.enumerable_own_keys_dyn(&so)? {
-                let val = vm.get_prop(&Value::Object(so), &k)?;
                 // Object.assign uses Set(target, key, value, true): a failed
                 // write (read-only / non-extensible target) throws a TypeError.
-                vm.set_prop_strict(&Value::Object(target), &k, val)?;
+                match k {
+                    // `target[name] = source[name]` in strict code is the
+                    // same [[Get]] and [[Set]], and goes through the
+                    // computed-key paths: one probe of a plain source, and
+                    // the cached shape step for a key the target gains.
+                    PropertyKey::Str(name) => {
+                        let name = Value::String(name);
+                        let val = vm.elem_get(&Value::Object(so), &name)?;
+                        vm.elem_set(&Value::Object(target), &name, val, true)?;
+                    }
+                    PropertyKey::Sym(_) => {
+                        let val = vm.get_prop(&Value::Object(so), &k)?;
+                        vm.set_prop_strict(&Value::Object(target), &k, val)?;
+                    }
+                }
             }
         }
         Ok(Value::Object(target))

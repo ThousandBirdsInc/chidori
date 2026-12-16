@@ -2382,6 +2382,21 @@ impl Vm {
         o: &JsObject,
         excluded: &[PropertyKey],
     ) -> Result<Vec<PropertyKey>, Value> {
+        {
+            // As in `enumerable_own_string_keys`: an ordinary object with
+            // every property enumerable and a key plan has exactly the
+            // plan's keys, in its order.
+            let b = o.borrow();
+            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
+                if let Some(plan) = b.own_shape().and_then(|s| s.forin_plan()) {
+                    return Ok(plan
+                        .iter()
+                        .filter(|k| !excluded.contains(k))
+                        .cloned()
+                        .collect());
+                }
+            }
+        }
         let keys = self.own_property_keys(o)?;
         let is_proxy = matches!(o.borrow().internal, Internal::Proxy(_));
         let mut out = Vec::new();
@@ -2458,6 +2473,25 @@ impl Vm {
 
     /// Enumerable own string keys (for `Object.keys`, `for-in` own portion).
     pub fn enumerable_own_string_keys(&self, obj: &JsObject) -> Vec<JsString> {
+        {
+            // An ordinary object whose shape has a key plan (string keys
+            // only, none an index, so slot order is key order) and whose
+            // properties are all enumerable: the plan is the answer. The
+            // general path below builds the full key list, sorts out index
+            // keys, and looks every key up again for its attributes.
+            let b = obj.borrow();
+            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
+                if let Some(plan) = b.own_shape().and_then(|s| s.forin_plan()) {
+                    let mut out = Vec::with_capacity(plan.len());
+                    for k in plan.iter() {
+                        if let PropertyKey::Str(s) = k {
+                            out.push(s.clone());
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
         let keys = self.own_keys(obj);
         let b = obj.borrow();
         let mut out = Vec::new();
