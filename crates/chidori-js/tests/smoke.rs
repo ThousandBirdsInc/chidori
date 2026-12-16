@@ -816,10 +816,11 @@ fn native_calls_read_arguments_in_place() {
         out.join(";")
     "##;
     let expected = r##"ab,45,s,12345678901234567890,[object Object],null,,2.5,-Infinity,0,true,false,52,3,true|ab|45|1;true;true;true;RangeError;95;4;246;RangeError;95;4;246;RangeError;95;4;246"##;
-    // The deepest of these recursions needs more stack than a test thread has;
-    // the main thread's is what the depth limit is set for.
+    // The recursions go to the call-depth limit, which is set for a main
+    // thread's stack in an optimised build; an unoptimised build's frames
+    // are several times larger (as in `jit_matches_interpreter`).
     let got = std::thread::Builder::new()
-        .stack_size(16 << 20)
+        .stack_size(256 << 20)
         .spawn(move || run(src))
         .unwrap()
         .join()
