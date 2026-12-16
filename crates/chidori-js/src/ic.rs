@@ -395,6 +395,22 @@ pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bo
     }
 }
 
+/// A named write to a plain object (already mutably borrowed as `b`) whose
+/// shape is the site's monomorphic one but which has no property at the
+/// site's slot: the site recorded a write that ADDS the property to objects
+/// of that shape (see [`Vm::set_add_fill`]), and its write entries say
+/// whether this one still may. Called from the register loop's in-place
+/// write, so the add a constructor makes on every object it initialises is
+/// done without entering [`Vm::ic_set_prop`]. `true` means the write was
+/// performed; `false` that nothing was done.
+#[inline(never)]
+pub(crate) fn mono_add(b: &mut ObjectData, ic: &IcEntry, value: &Value) -> bool {
+    match ic.poly() {
+        Some(cold) => set_lookup(b, cold, value),
+        None => false,
+    }
+}
+
 /// The write entry after the first that applies, for [`set_lookup`].
 #[inline(never)]
 fn later_set_entry<'a>(
@@ -783,6 +799,14 @@ impl Vm {
             };
             for level in &chain {
                 level.borrow_mut().watch_chain_level();
+            }
+            // A site that has cached nothing else takes the starting shape
+            // as its monomorphic one, with no slot (`IcEntry::ADDS`): the
+            // register loop's in-place write finds the shape but no property
+            // to overwrite, and goes to [`mono_add`] instead (see there).
+            if ic.own_id.get() == 0 {
+                ic.own_slot.set(IcEntry::ADDS);
+                ic.set_own_shape(Some(from.clone()));
             }
             push_set(
                 ic,

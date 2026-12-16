@@ -1466,3 +1466,74 @@ fn this_functions_take_direct_arguments() {
         );
     }
 }
+
+/// Writes that ADD a property (a constructor initialising `this`), once the
+/// site has cached the transition: every way the cached add must give way to
+/// the ordinary `[[Set]]`.
+#[test]
+fn cached_property_adds_respect_the_object_and_its_chain() {
+    let src = r#"
+        var log = [];
+        function P(a, b) { this.a = a; this.b = b; this[1] = a; }
+        // Warm the sites on plain receivers.
+        for (var i = 0; i < 50; i++) new P(i, i + 1);
+        var plain = new P(1, 2);
+        log.push(Object.keys(plain).join(",") + ":" + plain.a + plain.b + plain[1]);
+
+        // A non-extensible receiver at the cached starting shape: in strict
+        // code the add throws, in sloppy code it is ignored.
+        function SP(o, v) { "use strict"; o.a = v; }
+        function LP(o, v) { o.a = v; }
+        for (var i = 0; i < 50; i++) { SP({}, i); LP({}, i); }
+        var f = Object.preventExtensions({});
+        try { SP(f, 1); log.push("no throw"); } catch (e) { log.push(e instanceof TypeError); }
+        LP(f, 1);
+        log.push("a" in f);
+        var fr = Object.freeze({});
+        LP(fr, 2);
+        log.push(Object.keys(fr).length);
+
+        // A setter that appears up the prototype chain after the site cached
+        // its add: the setter runs and no own property is made.
+        var seen = [];
+        Object.defineProperty(P.prototype, "b", {
+            set: function (v) { seen.push(v); }, configurable: true });
+        var q = new P(7, 8);
+        log.push(q.hasOwnProperty("b") + ":" + seen.join(","));
+        delete P.prototype.b;
+        var q2 = new P(3, 4);
+        log.push(q2.hasOwnProperty("b") + ":" + q2.b);
+
+        // A read-only property inherited from a new prototype.
+        function C() { this.x = 1; }
+        for (var i = 0; i < 50; i++) new C();
+        var ro = Object.create(Object.defineProperty({}, "x", { value: 9, writable: false }));
+        C.call(ro);
+        log.push(ro.hasOwnProperty("x") + ":" + ro.x);
+
+        // A Proxy receiver at the same site sees its trap.
+        var trapped = [];
+        var px = new Proxy({}, { set: function (t, k, v) { trapped.push(k); t[k] = v; return true; } });
+        C.call(px);
+        log.push(trapped.join(",") + ":" + px.x);
+
+        // A symbol and an integer-like key added by the same kind of site.
+        var s = Symbol("s");
+        function K(v) { this[s] = v; this["2"] = v; this.n = v; }
+        for (var i = 0; i < 50; i++) new K(i);
+        var k = new K(5);
+        log.push(k[s] + ":" + k[2] + ":" + Object.keys(k).join(","));
+
+        // A site that first adds the property and then overwrites it on
+        // objects that already have it keeps both working.
+        function setX(o, v) { o.x = v; }
+        var objs = [];
+        for (var i = 0; i < 50; i++) { var o = {}; setX(o, i); setX(o, i * 2); objs.push(o.x); }
+        log.push(objs[49]);
+        log.join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        "1,a,b:121|true|false|0|false:8|true:4|false:9|x:1|5:5:2,n|98"
+    );
+}

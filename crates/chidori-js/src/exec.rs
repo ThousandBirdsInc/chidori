@@ -4995,8 +4995,11 @@ impl Vm {
                     }
                     let key = PropertyKey::Str(name.clone());
                     let new_shape = b.own_shape().cloned();
-                    let mono_taken =
-                        ic.own_id.get() != 0 && new_shape.as_ref().is_some_and(|s| !ic.own_is(s));
+                    // A shape the site only adds the property to gives way
+                    // to one it overwrites the property of.
+                    let mono_taken = ic.own_id.get() != 0
+                        && ic.own_slot.get() != crate::bytecode::IcEntry::ADDS
+                        && new_shape.as_ref().is_some_and(|s| !ic.own_is(s));
                     let mut absent = true;
                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
                         absent = false;
@@ -11702,6 +11705,8 @@ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bo
             Value::put(slot, value.clone());
             true
         }
-        _ => false,
+        Some(PropertyKind::Accessor(_)) => false,
+        // The site adds the property to objects of this shape.
+        None => crate::ic::mono_add(&mut b, ic, value),
     }
 }

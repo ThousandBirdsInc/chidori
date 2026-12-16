@@ -451,6 +451,11 @@ impl Default for IcEntry {
 }
 
 impl IcEntry {
+    /// [`IcEntry::own_slot`] of a write site whose monomorphic shape is one
+    /// it ADDS the property to (`crate::ic::mono_add`): no object has a slot
+    /// this high, so the in-place overwrite never takes it.
+    pub const ADDS: u32 = u32::MAX - 1;
+
     /// A fresh, empty entry.
     #[inline]
     pub fn new() -> IcEntry {
