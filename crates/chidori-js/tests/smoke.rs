@@ -826,3 +826,54 @@ fn native_calls_read_arguments_in_place() {
         .unwrap();
     assert_eq!(got, expected);
 }
+
+#[test]
+fn regexp_replace_checks_the_prototype_and_reuses_the_last_regex() {
+    let src = r##"
+        var out = [];
+        // The same source under different flags, alternating: each is its own regex.
+        var src = "a.c";
+        for (var i = 0; i < 3; i++) {
+            out.push("A1C abc a\nc".replace(new RegExp(src), "x"), "A1C abc a\nc".replace(new RegExp(src, "i"), "x"));
+            out.push("A1C abc a\nc".replace(new RegExp(src, "gs"), "x"), "a.c".replace(new RegExp("a\\.c"), "y"));
+        }
+        // Two patterns alternating, one with named groups, in one loop.
+        for (var j = 0; j < 3; j++) {
+            out.push("2024-05".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>"), "2024-05".replace(/(\d+)-(\d+)/, "$2/$1"));
+        }
+        // replace on a regex whose prototype members are replaced one at a time
+        // must see each replacement, and see it undone.
+        var P = RegExp.prototype, re = /b/g, calls = [];
+        out.push("abcb".replace(re, "-"));
+        var exec = P.exec;
+        P.exec = function (s) { calls.push("exec"); return exec.call(this, s); };
+        out.push("abcb".replace(re, "+"), calls.length);
+        P.exec = exec; calls.length = 0;
+        out.push("abcb".replace(re, "="), calls.length);
+        var gd = Object.getOwnPropertyDescriptor(P, "global");
+        Object.defineProperty(P, "global", { get: function () { calls.push("global"); return false; }, configurable: true });
+        out.push("abcb".replace(re, "*"), calls.length > 0);
+        Object.defineProperty(P, "global", gd); calls.length = 0;
+        // replace reads `flags` to learn whether the regex is global (ES2023).
+        var fd = Object.getOwnPropertyDescriptor(P, "flags");
+        Object.defineProperty(P, "flags", { get: function () { calls.push("flags"); return ""; }, configurable: true });
+        out.push("abcb".replace(re, "#"), calls.join());
+        Object.defineProperty(P, "flags", fd); calls.length = 0;
+        // Same value put back with other attributes: still the built-in behaviour.
+        Object.defineProperty(P, "exec", { value: exec, writable: false, enumerable: true, configurable: true });
+        out.push("abcb".replace(re, "!"), calls.length);
+        Object.defineProperty(P, "exec", { value: exec, writable: true, enumerable: false, configurable: true });
+        // An own property on the regex itself.
+        var own = /b/g; own.exec = function () { calls.push("own"); return null; };
+        out.push("abcb".replace(own, "?"), calls.join());
+        out.join(";")
+    "##;
+    let expected = r##"A1C x a
+c;x abc a
+c;A1C x x;y;A1C x a
+c;x abc a
+c;A1C x x;y;A1C x a
+c;x abc a
+c;A1C x x;y;05/2024;05/2024;05/2024;05/2024;05/2024;05/2024;a-c-;a+c+;3;a=c=;0;a*cb;true;abc#;flags;a!c!;0;abcb;own"##;
+    assert_eq!(run(src), expected);
+}

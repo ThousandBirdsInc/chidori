@@ -97,6 +97,30 @@ pub fn regex_exec(
 /// (hash + equality), success-only (errors are deterministic and cheap to
 /// recompute), and bounded by clearing wholesale at a cap.
 fn compile_cached(pattern: &str, flags: &str) -> Result<std::rc::Rc<Regex>, String> {
+    thread_local! {
+        // The regex asked for last. One `replace` asks twice (the group
+        // names, then the match), and a loop asks for the same one every
+        // time round: two short compares instead of hashing the pattern.
+        static LAST: std::cell::RefCell<Option<std::rc::Rc<Regex>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    let last = LAST.with(|last| {
+        last.borrow()
+            .as_ref()
+            .filter(|re| *re.pattern == *pattern && *re.flag_text == *flags)
+            .cloned()
+    });
+    if let Some(re) = last {
+        return Ok(re);
+    }
+    let re = compile_cached_slow(pattern, flags)?;
+    LAST.with(|last| *last.borrow_mut() = Some(re.clone()));
+    Ok(re)
+}
+
+/// [`compile_cached`] past its one-entry front: the keyed cache, then the
+/// compiler.
+fn compile_cached_slow(pattern: &str, flags: &str) -> Result<std::rc::Rc<Regex>, String> {
     const CACHE_CAP: usize = 128;
     thread_local! {
         // pattern → the compiled regex for each flag string seen with it.
@@ -1452,6 +1476,9 @@ fn is_syntax_char(c: char) -> bool {
 // =========================================================================
 
 struct Regex {
+    /// The pattern and flag strings this was compiled from.
+    pattern: Box<str>,
+    flag_text: Box<str>,
     root: Node,
     flags: Flags,
     group_count: usize,
@@ -1515,6 +1542,7 @@ type Caps = Vec<Option<(usize, usize)>>;
 
 impl Regex {
     fn compile(pattern: &str, flags: &str) -> Result<Regex, String> {
+        let flag_text = flags;
         let flags = Flags::parse(flags)?;
         let chars: Vec<char> = pattern.chars().collect();
         let mut parser = Parser::new(&chars, flags.unicode);
@@ -1529,6 +1557,8 @@ impl Regex {
             }
         }
         Ok(Regex {
+            pattern: pattern.into(),
+            flag_text: flag_text.into(),
             first: if flags.ignore_case || flags.unicode {
                 None
             } else {

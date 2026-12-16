@@ -210,8 +210,13 @@ fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
 /// are accessors and it is their getter. A member that changed kind does not
 /// count, even if it holds the same function.
 fn prop_target(prop: PropRef<'_>, pin_index: usize) -> Option<JsObject> {
+    kind_target(prop.kind, pin_index)
+}
+
+/// [`prop_target`] from the property's kind alone, which is all it reads.
+fn kind_target(kind: &PropertyKind, pin_index: usize) -> Option<JsObject> {
     let accessor = pin_index != 0 && pin_index != PRISTINE_KEYS.len();
-    match prop.kind {
+    match kind {
         PropertyKind::Data {
             value: Value::Object(f),
             ..
@@ -253,12 +258,14 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
         return None;
     }
     // Same shape as at install: every pinned key still sits at its slot, so
-    // only the values (and their data/accessor kind) need comparing.
+    // only the values (and their data/accessor kind) need comparing. The
+    // attributes are not read: finding them for a prototype whose members
+    // are not plain assignments is a walk of the shape per member.
     if let Some((shape, slots)) = &vm.realm.regexp_pristine_shape {
         let b = proto.borrow();
         if b.own_shape().is_some_and(|s| Rc::ptr_eq(s, shape)) {
             for (i, (slot, want)) in slots.iter().zip(pinned).enumerate() {
-                if !prop_target(b.own_prop_at(*slot as usize)?, i)?.same(want) {
+                if !kind_target(b.own_kind_at(*slot as usize)?, i)?.same(want) {
                     return None;
                 }
             }
