@@ -11306,17 +11306,25 @@ fn set_value_slot(slot: &mut Value, v: Value) {
     }
 }
 
-/// Reset every register to `undefined`. A string, symbol or bigint is
-/// released, out of line; anything else (objects are traced, not counted)
-/// is overwritten without looking at what it was, so a slot costs one tag
-/// compare and one byte store. Four slots go per step: the walk itself was
-/// half of what a slot cost when each one was tested for `undefined` first.
+/// Reset every register to `undefined`. Anything that is not a string,
+/// symbol or bigint (objects are traced, not counted) is overwritten
+/// without looking further at what it was, so a slot costs one tag compare
+/// and one byte store; the rest go out of line, where a string stored
+/// inline (most of them: it owns nothing either) is overwritten too and
+/// only what is left is released. The inline-string test stays out of the
+/// walk: made there, it cost every slot an instruction. Four slots go per
+/// step: the walk itself was half of what a slot cost when each one was
+/// tested for `undefined` first.
 #[inline(always)]
 fn scrub_registers(regs: &mut [Value]) {
     #[cold]
     #[inline(never)]
     fn release(slot: &mut Value) {
-        *slot = Value::Undefined;
+        if slot.is_inline_string() {
+            std::mem::forget(std::mem::replace(slot, Value::Undefined));
+        } else {
+            *slot = Value::Undefined;
+        }
     }
     #[inline(always)]
     fn scrub(slot: &mut Value) {

@@ -1087,6 +1087,13 @@ impl Value {
         matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_))
     }
 
+    /// Whether this is a string stored inline, which, alone among the
+    /// values [`Value::is_counted`] names, owns nothing.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn is_inline_string(&self) -> bool {
+        matches!(self, Value::String(JsString(Repr::Inline { .. })))
+    }
+
     /// `*slot = v` without the out-of-line drop call when the old value
     /// owns nothing.
     #[cfg_attr(not(debug_assertions), inline(always))]
