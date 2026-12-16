@@ -897,3 +897,145 @@ fn typeof_branch_fusion_stops_at_a_join() {
     "#;
     assert_eq!(run(src), "1,0,1,1,1,0,0,0,s,s,n,n,1,0");
 }
+
+/// `&&`, `||` and `!` in a test jump straight to the branch the test would
+/// take. Every operand is evaluated at most once, in order, and exactly as
+/// far as short-circuiting allows; where the VALUE of the expression is
+/// used, it is still the operand's own value.
+#[test]
+fn short_circuit_tests_jump_to_their_branch() {
+    let src = r#"
+        var log = [];
+        function v(tag, x) { log.push(tag); return x; }
+        var vals = [0, 1, "", "a", null, undefined, NaN, {}, [], -0, 0n, 1n];
+        var out = [];
+        function row(a, b, c) {
+            var r = "";
+            if (v("a", a) && v("b", b)) r += "1"; else r += "0";
+            if (v("a", a) || v("b", b)) r += "1"; else r += "0";
+            if ((v("a", a) && v("b", b)) || v("c", c)) r += "1"; else r += "0";
+            if ((v("a", a) || v("b", b)) && v("c", c)) r += "1"; else r += "0";
+            if (!(v("a", a) && v("b", b))) r += "1"; else r += "0";
+            if (!v("a", a) || !v("b", b)) r += "1"; else r += "0";
+            if (!!v("a", a) && !v("b", b)) r += "1"; else r += "0";
+            if (v("a", a) && v("b", b) && v("c", c)) r += "1"; else r += "0";
+            if (v("a", a) || v("b", b) || v("c", c)) r += "1"; else r += "0";
+            r += (v("a", a) && v("b", b)) ? "t" : "f";
+            r += (v("a", a) || v("b", b)) ? "t" : "f";
+            var n = 0;
+            while (v("a", a) && v("b", b) && n < 2) n++;
+            do { n++; } while (n < 5 && (v("a", a) || v("b", b)));
+            for (var i = 0; v("a", a) && !v("b", b) && i < 2; i++) n += 10;
+            r += n;
+            v("a", a) && v("s", 1);
+            v("a", a) || v("s", 1);
+            v("a", a) && v("b", b) || v("s", 1);
+            return r;
+        }
+        for (var i = 0; i < vals.length; i++) {
+            out.push(row(vals[i], vals[(i * 5 + 3) % vals.length], vals[(i * 7 + 1) % vals.length]) + ":" + log.join(""));
+            log.length = 0;
+        }
+        out.join("\n")
+    "#;
+    // The same program with every test spelled out one operand at a time.
+    let reference = r#"
+        var log = [];
+        function v(tag, x) { log.push(tag); return x; }
+        var vals = [0, 1, "", "a", null, undefined, NaN, {}, [], -0, 0n, 1n];
+        var out = [];
+        function T(x) { return x ? true : false; }
+        function and(a, b) { var x = v("a", a); if (T(x)) { var y = v("b", b); return y; } return x; }
+        function or(a, b) { var x = v("a", a); if (T(x)) { return x; } var y = v("b", b); return y; }
+        function row(a, b, c) {
+            var r = "", t;
+            t = T(and(a, b)); if (t) r += "1"; else r += "0";
+            t = T(or(a, b)); if (t) r += "1"; else r += "0";
+            t = T(and(a, b)); if (!t) { t = T(v("c", c)); } if (t) r += "1"; else r += "0";
+            t = T(or(a, b)); if (t) { t = T(v("c", c)); } if (t) r += "1"; else r += "0";
+            t = T(and(a, b)); if (t) r += "0"; else r += "1";
+            t = T(v("a", a)); if (t) { t = T(v("b", b)); } if (t) r += "0"; else r += "1";
+            t = T(v("a", a)); if (t) { t = T(v("b", b)); t = !t; } if (t) r += "1"; else r += "0";
+            t = T(and(a, b)); if (t) { t = T(v("c", c)); } if (t) r += "1"; else r += "0";
+            t = T(or(a, b)); if (!t) { t = T(v("c", c)); } if (t) r += "1"; else r += "0";
+            t = T(and(a, b)); if (t) r += "t"; else r += "f";
+            t = T(or(a, b)); if (t) r += "t"; else r += "f";
+            var n = 0;
+            for (;;) { t = T(and(a, b)); if (t) { t = n < 2; } if (!t) break; n++; }
+            for (;;) { n++; t = n < 5; if (t) { t = T(or(a, b)); } if (!t) break; }
+            for (var i = 0; ; i++) { t = T(v("a", a)); if (t) { t = !T(v("b", b)); } if (t) { t = i < 2; } if (!t) break; n += 10; }
+            r += n;
+            t = T(v("a", a)); if (t) { v("s", 1); }
+            t = T(v("a", a)); if (!t) { v("s", 1); }
+            t = T(and(a, b)); if (!t) { v("s", 1); }
+            return r;
+        }
+        for (var i = 0; i < vals.length; i++) {
+            out.push(row(vals[i], vals[(i * 5 + 3) % vals.length], vals[(i * 7 + 1) % vals.length]) + ":" + log.join(""));
+            log.length = 0;
+        }
+        out.join("\n")
+    "#;
+    let got = run(src);
+    assert!(!got.starts_with("ERR"), "{got}");
+    assert_eq!(got, run(reference));
+    assert!(got.starts_with("011111001ft5:aabacabca"), "{got}");
+}
+
+/// Where the value of `&&`/`||` is used rather than tested, it is the
+/// operand's own value, not a boolean, and a `??` after it sees it.
+#[test]
+fn short_circuit_values_survive() {
+    let src = r#"
+        function f(a, b) {
+            var x = a && b, y = a || b;
+            var z = (a && b) ?? "nn", w = (a || b) ?? "nn";
+            function id(v) { return v; }
+            return [x, y, z, w, id(a && b), id(a || b), [a && b][0], (a && b) === a, typeof (a || b)]
+                .map(function (v) { return v === undefined ? "u" : Object.is(v, -0) ? "-0" : String(v); }).join(",");
+        }
+        function g(a, b) { return a && b; }
+        function h(a, b) { return a || b; }
+        [f(0, 1), f("", null), f(null, 0), f(undefined, undefined), f(-0, "x"), f("p", ""), f(NaN, 2), f(3, NaN),
+         String(g(0, 1)), String(g(1, null)), String(h("", undefined)), String(h(0, "")) === ""].join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        "0,1,0,1,0,1,0,true,number|,null,,nn,,null,,true,object|null,0,nn,0,null,0,null,true,number|\
+         u,u,nn,nn,u,u,u,true,undefined|-0,x,-0,x,-0,x,-0,true,string|,p,,p,,p,,false,string|\
+         NaN,2,NaN,2,NaN,2,NaN,false,number|NaN,3,NaN,3,NaN,3,NaN,false,number|0|null|undefined|true"
+    );
+}
+
+/// Threaded jumps around handlers: a test inside `try` still runs `finally`
+/// on every path, a jump that lands on a `return` returns through it, and a
+/// `break` out of a guarded loop lands where it did.
+#[test]
+fn short_circuit_tests_inside_try() {
+    let src = r#"
+        var log = [];
+        function f(a, b) {
+            try {
+                if (a && b) return "both";
+                if (a || b) { log.push("one"); } else { return "none"; }
+            } catch (e) { return "caught"; } finally { log.push("fin"); }
+            return "after";
+        }
+        function g(a, o) {
+            try { if (a && o.x) return 1; return 2; } catch (e) { return "c:" + (e instanceof TypeError); } finally { log.push("g"); }
+        }
+        function h(n) {
+            var s = "";
+            for (var i = 0; i < n; i++) {
+                try { if (i > 1 && i % 2) break; if (!i || i === 2) continue; s += i; } finally { s += "f"; }
+            }
+            return s;
+        }
+        function k(a) { if (a) { return; } else { return; } }
+        [f(1, 1), f(1, 0), f(0, 0), g(1, null), g(0, null), g(1, { x: 1 }), h(5), String(k(1)), log.join("")].join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        "both|after|none|c:true|2|1|f1fff|undefined|finonefinfinggg"
+    );
+}

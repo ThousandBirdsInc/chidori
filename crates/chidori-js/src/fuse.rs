@@ -204,6 +204,10 @@ fn try_fuse(a: &Op, b: &Op) -> Option<Op> {
                 kind,
             })
         }
+        // `if (!x)`: the negation only flips which way the branch goes
+        // (`Not` is ToBoolean and a flip: nothing runs, nothing throws).
+        (Op::Not, Op::JumpIfFalse(t)) => Some(Op::JumpIfTrue(*t)),
+        (Op::Not, Op::JumpIfTrue(t)) => Some(Op::JumpIfFalse(*t)),
         // Compare-and-branch: the loop-test idiom and its bottom-tested mirror.
         (_, Op::JumpIfFalse(t)) => cmp_of(a).map(|cmp| Op::CmpBranchFalse { cmp, target: *t }),
         (_, Op::JumpIfTrue(t)) => cmp_of(a).map(|cmp| Op::CmpBranchTrue { cmp, target: *t }),
@@ -267,11 +271,85 @@ fn try_fuse_window(code: &[Op], i: usize, is_target: &[bool]) -> Option<(Op, usi
 /// table ([`crate::bytecode::FuncProto::pos`]), remapped alongside the ops so
 /// it stays index-parallel.
 pub fn fuse_code_fixpoint(mut code: Vec<Op>, mut pos: Vec<u32>) -> (Vec<Op>, Vec<u32>) {
-    loop {
-        let before = code.len();
-        (code, pos) = fuse_code(code, pos);
-        if code.len() == before {
-            return (code, pos);
+    // Threading first: a short-circuit jump that becomes a plain conditional
+    // jump stops targeting the branch it used to land on, which frees that
+    // branch (and its own) to fuse with the compare before it. One more
+    // round after fusion catches what fusion exposed (a `Not ; JumpIfFalse`
+    // landing site that became a single branch). Two rounds, not a
+    // fixpoint: threading rewrites in place and so does not bound itself
+    // the way a shrinking pass does.
+    for _ in 0..2 {
+        thread_jumps(&mut code);
+        loop {
+            let before = code.len();
+            (code, pos) = fuse_code(code, pos);
+            if code.len() == before {
+                break;
+            }
+        }
+    }
+    (code, pos)
+}
+
+/// Jump threading: a jump whose destination is itself a jump whose outcome is
+/// already known goes straight to where that one would send it. Ops are
+/// rewritten in place, so no index moves.
+///
+/// * `Jump` to a `Jump` takes the second one's target; `Jump` to a `Return`
+///   or `ReturnUndefined` becomes that return (the operand stack and the
+///   handler stack are the same at both ends of a jump).
+/// * A conditional jump to a `Jump` takes its target.
+/// * `a && b` in a test: `JumpIfFalsyPeek(L)` arrives at `L` with a falsy
+///   value still on the stack. If `L` is another `JumpIfFalsyPeek`, that one
+///   is taken too. If `L` is `JumpIfFalse(T)`, it pops the value and goes to
+///   `T`, which is exactly `JumpIfFalse(T)` in the first place (both pop on
+///   the fall-through path). If `L` is `JumpIfTrue` or `JumpIfTruthyPeek`,
+///   it pops the value and falls through, which is `JumpIfFalse(L + 1)`;
+///   so does a `Pop` (`a && b();` as a statement, whose value nobody reads).
+///   `a || b` is the mirror image.
+///
+/// Truthiness is read from a value on the operand stack and has no effect,
+/// so testing it once instead of twice cannot be observed. The ops skipped
+/// are skipped on both tiers, which are built from this one stream.
+pub fn thread_jumps(code: &mut [Op]) {
+    for i in 0..code.len() {
+        // Bounded: a cycle of jumps (`for (;;);`) must not spin here.
+        for _ in 0..8 {
+            let at = |t: u32| code.get(t as usize);
+            let through = |t: u32| match at(t) {
+                Some(Op::Jump(u)) if *u != t => Some(*u),
+                _ => None,
+            };
+            let new = match &code[i] {
+                Op::Jump(t) => match at(*t) {
+                    Some(Op::Return) => Some(Op::Return),
+                    Some(Op::ReturnUndefined) => Some(Op::ReturnUndefined),
+                    _ => through(*t).map(Op::Jump),
+                },
+                Op::JumpIfFalse(t) => through(*t).map(Op::JumpIfFalse),
+                Op::JumpIfTrue(t) => through(*t).map(Op::JumpIfTrue),
+                Op::JumpIfFalsyPeek(t) => match at(*t) {
+                    Some(Op::JumpIfFalsyPeek(u)) if *u != *t => Some(Op::JumpIfFalsyPeek(*u)),
+                    Some(Op::JumpIfFalse(u)) => Some(Op::JumpIfFalse(*u)),
+                    Some(Op::JumpIfTrue(_) | Op::JumpIfTruthyPeek(_) | Op::Pop) => {
+                        Some(Op::JumpIfFalse(*t + 1))
+                    }
+                    _ => through(*t).map(Op::JumpIfFalsyPeek),
+                },
+                Op::JumpIfTruthyPeek(t) => match at(*t) {
+                    Some(Op::JumpIfTruthyPeek(u)) if *u != *t => Some(Op::JumpIfTruthyPeek(*u)),
+                    Some(Op::JumpIfTrue(u)) => Some(Op::JumpIfTrue(*u)),
+                    Some(Op::JumpIfFalse(_) | Op::JumpIfFalsyPeek(_) | Op::Pop) => {
+                        Some(Op::JumpIfTrue(*t + 1))
+                    }
+                    _ => through(*t).map(Op::JumpIfTruthyPeek),
+                },
+                _ => None,
+            };
+            match new {
+                Some(op) => code[i] = op,
+                None => break,
+            }
         }
     }
 }
@@ -404,6 +482,149 @@ mod tests {
         assert!(!out.iter().any(|op| matches!(op, Op::CmpBranchFalse { .. })));
         assert!(matches!(out[1], Op::JumpIfFalse(3)));
         assert!(matches!(out[2], Op::Jump(1)));
+    }
+
+    /// `a && b` as a test: the short-circuit jump goes where the test's own
+    /// branch would send it, and both compares then fuse with their branch.
+    #[test]
+    fn threads_short_circuit_into_the_test_branch() {
+        // if (a < b && c < d) X;
+        // 0:Lt 1:FalsyPeek(3) 2:Lt 3:JumpIfFalse(5) 4:Nop 5:Return
+        let code = vec![
+            Op::Lt,
+            Op::JumpIfFalsyPeek(3),
+            Op::Lt,
+            Op::JumpIfFalse(5),
+            Op::Nop,
+            Op::Return,
+        ];
+        let pos = vec![0; code.len()];
+        let (out, _) = fuse_code_fixpoint(code, pos);
+        assert_eq!(out.len(), 4, "{out:?}");
+        assert!(matches!(
+            out[0],
+            Op::CmpBranchFalse {
+                cmp: CmpOp::Lt,
+                target: 3
+            }
+        ));
+        assert!(matches!(
+            out[1],
+            Op::CmpBranchFalse {
+                cmp: CmpOp::Lt,
+                target: 3
+            }
+        ));
+    }
+
+    /// Each threading rule, on its own. Ops are rewritten in place.
+    #[test]
+    fn threading_rules() {
+        let thread = |mut code: Vec<Op>| {
+            thread_jumps(&mut code);
+            code
+        };
+        // A chain of `&&` lands on the last link's branch.
+        let out = thread(vec![
+            Op::JumpIfFalsyPeek(2),
+            Op::Nop,
+            Op::JumpIfFalsyPeek(4),
+            Op::Nop,
+            Op::JumpIfFalse(6),
+            Op::Nop,
+            Op::Return,
+        ]);
+        assert!(matches!(out[0], Op::JumpIfFalse(6)), "{out:?}");
+        assert!(matches!(out[2], Op::JumpIfFalse(6)), "{out:?}");
+        // `(a && b) || c` and `do {} while (a && b)`: the falsy value is
+        // dropped by the op it lands on, which then falls through.
+        let out = thread(vec![
+            Op::JumpIfFalsyPeek(2),
+            Op::Nop,
+            Op::JumpIfTruthyPeek(4),
+            Op::Nop,
+            Op::JumpIfTrue(0),
+            Op::Return,
+        ]);
+        assert!(matches!(out[0], Op::JumpIfFalse(3)), "{out:?}");
+        assert!(matches!(out[2], Op::JumpIfTrue(0)), "{out:?}");
+        // `a || b();` as a statement: the value is popped either way.
+        let out = thread(vec![Op::JumpIfTruthyPeek(2), Op::Nop, Op::Pop, Op::Return]);
+        assert!(matches!(out[0], Op::JumpIfTrue(3)), "{out:?}");
+        // The value is still wanted at the landing site: nothing changes.
+        let out = thread(vec![
+            Op::JumpIfFalsyPeek(2),
+            Op::Nop,
+            Op::Return,
+            Op::JumpIfTruthyPeek(5),
+            Op::Nop,
+            Op::JumpIfNullishPeek(0),
+        ]);
+        assert!(matches!(out[0], Op::JumpIfFalsyPeek(2)), "{out:?}");
+        assert!(matches!(out[3], Op::JumpIfTruthyPeek(5)), "{out:?}");
+        // Jumps to jumps, and a jump to a return.
+        let out = thread(vec![
+            Op::Jump(2),
+            Op::JumpIfTrue(2),
+            Op::Jump(4),
+            Op::Jump(5),
+            Op::Jump(6),
+            Op::ReturnUndefined,
+            Op::Return,
+        ]);
+        assert!(matches!(out[0], Op::Return), "{out:?}");
+        assert!(matches!(out[1], Op::JumpIfTrue(6)), "{out:?}");
+        assert!(matches!(out[3], Op::ReturnUndefined), "{out:?}");
+        // Cycles of jumps terminate and stay cycles.
+        let out = thread(vec![
+            Op::Jump(0),
+            Op::Jump(2),
+            Op::Jump(1),
+            Op::JumpIfFalse(1),
+        ]);
+        assert!(matches!(out[0], Op::Jump(0)), "{out:?}");
+        assert!(matches!(out[1], Op::Jump(1 | 2)), "{out:?}");
+        assert!(matches!(out[3], Op::JumpIfFalse(1 | 2)), "{out:?}");
+        // Handler and completion targets are left alone.
+        let out = thread(vec![
+            Op::PushTryHandler {
+                catch: 2,
+                finally: u32::MAX,
+            },
+            Op::CompletionJump {
+                target: 2,
+                boundary: 0,
+            },
+            Op::Jump(3),
+            Op::Return,
+        ]);
+        assert!(
+            matches!(out[0], Op::PushTryHandler { catch: 2, .. }),
+            "{out:?}"
+        );
+        assert!(
+            matches!(out[1], Op::CompletionJump { target: 2, .. }),
+            "{out:?}"
+        );
+    }
+
+    /// `if (!x)` branches the other way instead of negating first, unless
+    /// something jumps to the branch itself.
+    #[test]
+    fn not_folds_into_the_branch() {
+        let code = vec![Op::Not, Op::JumpIfFalse(3), Op::Nop, Op::Return];
+        let (out, _) = fuse_code(code, vec![0; 4]);
+        assert_eq!(out.len(), 3);
+        assert!(matches!(out[0], Op::JumpIfTrue(2)), "{out:?}");
+        let code = vec![Op::Not, Op::Not, Op::JumpIfTrue(4), Op::Nop, Op::Return];
+        let (out, _) = fuse_code_fixpoint(code, vec![0; 5]);
+        assert_eq!(out.len(), 3);
+        assert!(matches!(out[0], Op::JumpIfTrue(2)), "{out:?}");
+        // 1 is a jump target: the pair stays.
+        let code = vec![Op::Not, Op::JumpIfFalse(3), Op::JumpIfTrue(1), Op::Return];
+        let (out, _) = fuse_code(code, vec![0; 4]);
+        assert_eq!(out.len(), 4);
+        assert!(matches!(out[0], Op::Not), "{out:?}");
     }
 
     /// `boundary` of `CompletionJump` is a handler DEPTH, not an ip, and must
