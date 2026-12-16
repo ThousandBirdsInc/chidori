@@ -1,0 +1,127 @@
+From 70fb0e1d9920fe314d0823ec1b909f610d52aacb Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 05:41:49 +0000
+Subject: [PATCH] engine: a call from native code looks at its callee once, and
+ `new` reads the constructor's own prototype in place
+
+Vm::call borrowed the callee to ask whether it was callable and whether
+it was a proxy, then call_object borrowed it again to find out what kind
+of function it was. One look now answers all of it, and a native or
+bytecode function is called from there, under the same depth guard and
+collection block; bound functions and proxies go where they went. 458k
+calls per benchmark run (array callbacks, Function.prototype.call,
+accessors), 27M instructions.
+
+[[Construct]] of a bytecode function fetched `prototype` through the
+general lookup, building the key string first. A function's own
+`prototype` data property is now read where it lies; an accessor, a
+proxy or a function without one still takes the general lookup. 127k
+constructs per run, 18M instructions.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   14,228,585,041 -> 14,180,566,507  (-0.34%)
+  D1 miss     126,641,396 ->    128,421,321  (+1.41%)
+  LLd miss     17,428,151 ->     17,416,056  (-0.07%)
+With the previous commit, against the same baseline: I refs -1.10%,
+D1 -0.22%, LLd +0.06%.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 71 ++++++++++++++++++++++++++++-------
+ 1 file changed, 58 insertions(+), 13 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 9f7e67e..968ee1c 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -223,19 +223,48 @@ impl Vm {
+         }
+         if let Value::Object(o) = &func {
+             let o = *o;
+-            let (callable, is_proxy) = {
+-                let b = o.borrow();
+-                (b.is_callable(), matches!(b.internal, Internal::Proxy(_)))
++            // One look at the callee says what it is and takes what running
++            // it needs; a native or bytecode function is then called from
++            // here, under the same depth guard and collection block
++            // `call_object` applies.
++            enum Disp {
++                Native(NativeFn),
++                Bytecode(Rc<BytecodeFunction>),
++                Bound,
++                Proxy(bool),
++                NotCallable,
++            }
++            let disp = match &o.borrow().internal {
++                Internal::Function(FunctionInner::Native(nf)) => Disp::Native(nf.func.clone()),
++                Internal::Function(FunctionInner::Bytecode(bf)) => Disp::Bytecode(bf.clone()),
++                Internal::Function(FunctionInner::Bound(_)) => Disp::Bound,
++                // A callable Proxy ([[Call]] forwards to the apply trap /
++                // target).
++                Internal::Proxy(p) => Disp::Proxy(p.callable),
++                _ => Disp::NotCallable,
+             };
+-            // A callable Proxy ([[Call]] forwards to the apply trap / target);
+-            // checked before the ordinary function path, since a proxy now
+-            // reports `is_callable` via its captured flag.
+-            if is_proxy {
+-                if callable {
+-                    return self.proxy_call(&o, this, args);
++            match disp {
++                Disp::Native(_) | Disp::Bytecode(_) => {
++                    self.call_depth += 1;
++                    if self.call_depth > self.max_call_depth {
++                        self.call_depth -= 1;
++                        return Err(self.throw_range("Maximum call stack size exceeded"));
++                    }
++                    self.gc_block += 1;
++                    let r = match disp {
++                        Disp::Native(f) => f(self, this, args),
++                        Disp::Bytecode(bf) => {
++                            self.call_bytecode(&o, bf, this, args, Value::Undefined, false)
++                        }
++                        _ => unreachable!(),
++                    };
++                    self.gc_block -= 1;
++                    self.call_depth -= 1;
++                    return r;
+                 }
+-            } else if callable {
+-                return self.call_object(&o, this, args, Value::Undefined);
++                Disp::Bound => return self.call_object(&o, this, args, Value::Undefined),
++                Disp::Proxy(true) => return self.proxy_call(&o, this, args),
++                Disp::Proxy(false) | Disp::NotCallable => {}
+             }
+         }
+         let desc = self.describe(&func);
+@@ -4072,8 +4101,24 @@ impl Vm {
+                     Value::Object(o) => *o,
+                     _ => *cobj,
+                 };
+-                let proto_val =
+-                    self.get_prop(&Value::Object(nt_obj), &PropertyKey::str("prototype"))?;
++                // A function's own `prototype` data property is read where
++                // it lies; anything else (an accessor, a proxy, a function
++                // without one) is the general lookup's.
++                let own = {
++                    let b = nt_obj.borrow();
++                    match &b.internal {
++                        Internal::Function(_) => b
++                            .own_get(&crate::value::StrKeyRef("prototype"))
++                            .and_then(|p| p.value().cloned()),
++                        _ => None,
++                    }
++                };
++                let proto_val = match own {
++                    Some(v) => v,
++                    None => {
++                        self.get_prop(&Value::Object(nt_obj), &PropertyKey::str("prototype"))?
++                    }
++                };
+                 let proto = match proto_val {
+                     Value::Object(o) => Some(o),
+                     // GetPrototypeFromConstructor step 4: a non-object
+-- 
+2.43.0
+

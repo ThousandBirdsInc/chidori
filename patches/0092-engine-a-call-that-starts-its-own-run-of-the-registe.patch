@@ -1,0 +1,173 @@
+From 5fe573e947768e79b7160eb86acd16b39757200c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 05:41:41 +0000
+Subject: [PATCH] engine: a call that starts its own run of the register loop
+ takes the lean entry
+
+A callback from a native array method, a sort comparator, a constructor
+called by `new`, an accessor, the target of Function.prototype.call: each
+starts a fresh activation of the register loop, and each built its frame
+the long way. The arguments were copied into a pooled buffer, every field
+of the frame initialised, the buffer swapped in; on the way out every
+field was tested and cleared again (recycle_frame and init_frame: 264
+and 127 instructions a call, averaged over the benchmark).
+
+The lean entry the loop uses for its own calls now serves these too
+(Vm::lean_frame): a pooled frame gets the arguments straight in the
+parameter registers (or in its argument buffer), its class, `this` and
+`new.target`, with the skipped argument loads charged to the op budget
+exactly as the loop's entry charges them. When such a frame leaves,
+recycle_frame hands it to recycle_lean_frame, after clearing `new.target`,
+the one thing more it may hold. A function the loop would not enter lean
+(cells, `arguments`, an inherited `with` or private-name scope, a budget
+that cannot cover the argument loads, an empty pool) takes the ordinary
+entry as before. Of the benchmark's 520k such activations 503k qualify.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   14,337,911,642 -> 14,228,585,041  (-0.76%)
+  D1 miss     128,700,004 ->    126,641,396  (-1.60%)
+  LLd miss     17,405,958 ->     17,428,151  (+0.13%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 91 +++++++++++++++++++++++++++++++++--
+ 1 file changed, 87 insertions(+), 4 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 219c0e3..9f7e67e 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -418,7 +418,16 @@ impl Vm {
+             }
+         }
+         let uses_arguments = bf.proto.uses_arguments;
+-        let mut frame = self.make_frame_owned(bf, this, args, new_target);
++        let mut frame = match self.lean_frame(&bf, &args) {
++            Some(mut frame) => {
++                self.recycle_value_vec(args);
++                set_value_slot(&mut frame.this, this);
++                set_value_slot(&mut frame.new_target, new_target);
++                frame.func = bf;
++                frame
++            }
++            None => self.make_frame_owned(bf, this, args, new_target),
++        };
+         // `func_obj` has exactly one consumer — the `arguments` object's
+         // `callee` — so the per-call `Rc` round-trip is skipped for the
+         // overwhelming majority of functions that never materialize it.
+@@ -3309,12 +3318,24 @@ impl Vm {
+             }
+         }
+         let uses_arguments = bf.proto.uses_arguments;
+-        let mut frame = self.make_frame(bf, this, args, new_target);
++        let mut frame = match self.lean_frame(&bf, args) {
++            Some(mut frame) => {
++                set_value_slot(&mut frame.this, this);
++                set_value_slot(&mut frame.new_target, new_target);
++                frame.func = bf;
++                frame
++            }
++            None => self.make_frame(bf, this, args, new_target),
++        };
+         // See `call_bytecode_vec`: `func_obj` only feeds `arguments.callee`.
+         if uses_arguments {
+             frame.func_obj = Some(*func_obj);
+         }
+-        let token = self.trace_enter(&frame.func.proto);
++        let token = if self.trace_sink.is_some() {
++            self.trace_enter(&frame.func.proto)
++        } else {
++            None
++        };
+         frame.trace_token = token;
+         if kind.is_async() {
+             // start_async owns the exit/suspend bookkeeping for this token.
+@@ -3525,6 +3546,13 @@ impl Vm {
+                 None => (p.num_locals as usize, false),
+             }
+         };
++        // A frame that entered lean and was not called from the register
++        // loop (`Vm::lean_frame`): `new.target` is the one thing more it
++        // may hold.
++        if frame.lean != 0 {
++            clear_value_slot(&mut frame.new_target);
++            return self.recycle_lean_frame(frame, used);
++        }
+         let pool_len = if reg_tier {
+             self.frame_pool.len()
+         } else {
+@@ -3683,6 +3711,53 @@ impl Vm {
+         }
+     }
+ 
++    /// The lean entry (`RegProto::lean`) for a call that starts its own
++    /// activation of the register loop: a callback from a native function,
++    /// an accessor, `new`, `Function.prototype.call`. As where the loop
++    /// enters a callee itself, a pooled frame is given only the arguments
++    /// (bound straight to the parameter registers when the function allows
++    /// it, with the skipped argument loads charged to the budget here) and
++    /// its class; the caller sets `this`, `new.target` and the function.
++    /// `None` when the function, the budget or an empty pool wants the
++    /// ordinary entry.
++    #[inline]
++    fn lean_frame(&mut self, bf: &Rc<BytecodeFunction>, args: &[Value]) -> Option<Box<Frame>> {
++        let creg = bf.proto.get().reg.as_ref()?;
++        if creg.lean == crate::reg::LEAN_NONE
++            || !bf.captured_with.is_empty()
++            || bf.captured_priv_env.is_some()
++            || self.frame_pool.is_empty()
++        {
++            return None;
++        }
++        let direct = creg.direct_args.as_deref();
++        if let (Some(budget), Some(_)) = (self.op_budget.as_mut(), direct) {
++            let units = u64::from(creg.direct_units);
++            if *budget < units {
++                return None;
++            }
++            *budget -= units;
++        }
++        let mut f = self.frame_pool.pop()?;
++        if f.locals.len() < REG_WINDOW {
++            f.locals.resize(REG_WINDOW, Value::Undefined);
++        }
++        match direct {
++            Some(dsts) => {
++                for (dst, v) in dsts.iter().zip(args) {
++                    Value::put(&mut f.locals[*dst as usize & (REG_WINDOW - 1)], v.clone());
++                }
++                f.ip = dsts.len();
++            }
++            None => {
++                f.args.extend_from_slice(args);
++                f.ip = 0;
++            }
++        }
++        f.lean = creg.lean;
++        Some(f)
++    }
++
+     pub fn make_frame(
+         &mut self,
+         bf: Rc<BytecodeFunction>,
+@@ -4012,7 +4087,15 @@ impl Vm {
+                 };
+                 let this_obj = self.alloc_ordinary(proto);
+                 let this = Value::Object(this_obj);
+-                let frame = self.make_frame(bf, this.clone(), args, new_target.clone());
++                let frame = match self.lean_frame(&bf, args) {
++                    Some(mut frame) => {
++                        set_value_slot(&mut frame.this, this.clone());
++                        set_value_slot(&mut frame.new_target, new_target.clone());
++                        frame.func = bf;
++                        frame
++                    }
++                    None => self.make_frame(bf, this.clone(), args, new_target.clone()),
++                };
+                 match self.run_frame(frame) {
+                     Flow::Return(v) => {
+                         if matches!(v, Value::Object(_)) {
+-- 
+2.43.0
+

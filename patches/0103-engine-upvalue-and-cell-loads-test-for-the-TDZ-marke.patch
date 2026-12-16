@@ -1,0 +1,148 @@
+From 1187bef7c687aadaca5b9b94966caca34e78191f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 05:21:18 +0000
+Subject: [PATCH] engine: upvalue and cell loads test for the TDZ marker in the
+ cell, and cell stores skip the drop glue
+
+LoadUpvalue and LoadCell cloned the cell's value onto the stack, tested
+the copy for the uninitialized marker, then moved it into the register.
+The marker is now looked for in the cell, before the copy, so the value
+goes from the cell to the register without the stop. Stores into a cell
+(StoreCell, StoreUpvalue, the pooled cell's refill and reset, the
+checked and stable-cell forms) go through Value::put, which does not
+call the drop glue for an old value that owns nothing.
+
+Measured alone before the register-write change this was -0.16%, under
+the bar; on top of it:
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   13,932,777,403 -> 13,857,477,665  (-0.54%)
+  D1 miss     125,502,148 ->    126,541,023  (+0.83%)
+  LLd miss     17,421,673 ->     17,450,795  (+0.17%)
+(-62M of the -75M is inside the register loop, whose code layout moves
+by more than that between builds; drop_glue::<Value> itself: -12.6M.)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 39 +++++++++++++++++++++--------------
+ 1 file changed, 24 insertions(+), 15 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index f33fb3a..b87e3de 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3722,7 +3722,7 @@ impl Vm {
+     pub(crate) fn take_cell(&mut self, v: Value) -> Rc<RefCell<Value>> {
+         match self.cell_pool.pop() {
+             Some(c) => {
+-                *c.borrow_mut() = v;
++                Value::put(&mut c.borrow_mut(), v);
+                 c
+             }
+             None => Rc::new(RefCell::new(v)),
+@@ -3735,7 +3735,7 @@ impl Vm {
+     /// in so the pool never extends a value's lifetime.
+     pub(crate) fn recycle_cell(&mut self, c: Rc<RefCell<Value>>) {
+         if Rc::strong_count(&c) == 1 && self.cell_pool.len() < Self::VALUE_VEC_POOL_CAP {
+-            *c.borrow_mut() = Value::Undefined;
++            Value::put(&mut c.borrow_mut(), Value::Undefined);
+             self.cell_pool.push(c);
+         }
+     }
+@@ -6542,22 +6542,28 @@ impl Vm {
+                         wr!(*local, r);
+                     }
+                     ROp::LoadCell { dst, cell } => {
+-                        let v = frame.cells[*cell as usize].borrow().clone();
+-                        if matches!(v, Value::Uninitialized) {
++                        // The TDZ marker is looked for in the cell, before
++                        // the copy: the value then goes from the cell to the
++                        // register without a stop on the stack to be tested.
++                        let slot = frame.cells[*cell as usize].borrow();
++                        if matches!(*slot, Value::Uninitialized) {
++                            drop(slot);
+                             tdz_throw!();
+                         }
+-                        wr!(*dst, v);
++                        Value::put(&mut regs[*dst as usize & RM], slot.clone());
+                     }
+                     ROp::StoreCell { cell, src } => {
+                         let v = rd!(*src);
+-                        *frame.cells[*cell as usize].borrow_mut() = v;
++                        Value::put(&mut frame.cells[*cell as usize].borrow_mut(), v);
+                     }
+                     ROp::LoadUpvalue { dst, idx } => {
+-                        let v = frame.func.upvalues[*idx as usize].borrow().clone();
+-                        if matches!(v, Value::Uninitialized) {
++                        // As `LoadCell`: test in the cell, then copy.
++                        let slot = frame.func.upvalues[*idx as usize].borrow();
++                        if matches!(*slot, Value::Uninitialized) {
++                            drop(slot);
+                             tdz_throw!();
+                         }
+-                        wr!(*dst, v);
++                        Value::put(&mut regs[*dst as usize & RM], slot.clone());
+                     }
+                     ROp::LoadGlobal { dst, name, ic } => {
+                         let name = Self::const_name_proto(proto, *name);
+@@ -7424,7 +7430,7 @@ impl Vm {
+                 // A module's top-level cells are STABLE: mutate in place so a
+                 // pre-wired import binding keeps pointing at the live cell.
+                 if proto.stable_flags[*cell as usize] {
+-                    *frame.cells[*cell as usize].borrow_mut() = v;
++                    Value::put(&mut frame.cells[*cell as usize].borrow_mut(), v);
+                 } else {
+                     let fresh = self.take_cell(v);
+                     let old = std::mem::replace(&mut frame.cells[*cell as usize], fresh);
+@@ -7433,7 +7439,10 @@ impl Vm {
+             }
+             ROp::InitCellTdz { cell } => {
+                 if proto.stable_flags[*cell as usize] {
+-                    *frame.cells[*cell as usize].borrow_mut() = Value::Uninitialized;
++                    Value::put(
++                        &mut frame.cells[*cell as usize].borrow_mut(),
++                        Value::Uninitialized,
++                    );
+                 } else {
+                     let fresh = self.take_cell(Value::Uninitialized);
+                     let old = std::mem::replace(&mut frame.cells[*cell as usize], fresh);
+@@ -7447,7 +7456,7 @@ impl Vm {
+                 }
+                 let n = self.to_numeric(&v)?;
+                 let r = self.unary_arith(n, if *dec { UnaryKind::Dec } else { UnaryKind::Inc })?;
+-                *frame.cells[*cell as usize].borrow_mut() = r;
++                Value::put(&mut frame.cells[*cell as usize].borrow_mut(), r);
+             }
+             ROp::LoadCellInit { src, dest } => {
+                 let v = frame.cells[*src as usize].borrow().clone();
+@@ -7455,7 +7464,7 @@ impl Vm {
+                     return Err(self.throw_reference("Cannot access binding before initialization"));
+                 }
+                 if proto.stable_flags[*dest as usize] {
+-                    *frame.cells[*dest as usize].borrow_mut() = v;
++                    Value::put(&mut frame.cells[*dest as usize].borrow_mut(), v);
+                 } else {
+                     let fresh = self.take_cell(v);
+                     let old = std::mem::replace(&mut frame.cells[*dest as usize], fresh);
+@@ -7464,7 +7473,7 @@ impl Vm {
+             }
+             ROp::StoreUpvalue { idx, src } => {
+                 let v = rd!(*src);
+-                *frame.func.upvalues[*idx as usize].borrow_mut() = v;
++                Value::put(&mut frame.func.upvalues[*idx as usize].borrow_mut(), v);
+             }
+             ROp::StoreUpvalueChecked { idx, src } => {
+                 let v = rd!(*src);
+@@ -7473,7 +7482,7 @@ impl Vm {
+                     drop(slot);
+                     return Err(self.throw_reference("Cannot access binding before initialization"));
+                 }
+-                *slot = v;
++                Value::put(&mut slot, v);
+             }
+             ROp::StoreGlobal { name, src } => {
+                 let v = rd!(*src);
+-- 
+2.43.0
+

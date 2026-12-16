@@ -98,6 +98,18 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0089 | A lean call tests for a trace sink before calling into it | Instructions −0.52% |
 | 0090 | The register loop chains parked callers through their callees | Instructions −1.0% |
 | 0091 | A native function called from the register loop reads its arguments in place | Instructions −1.3% |
+| 0092 | A call that starts its own run of the register loop takes the lean entry | Instructions −0.76% |
+| 0093 | A call from native code looks at its callee once; `new` reads the constructor's own `prototype` in place | Instructions −0.34% |
+| 0094 | Scrubbing a frame overwrites a short string instead of releasing it | Instructions −0.40% |
+| 0095 | A cached property add checks its prototype chain by identity and epoch | Instructions −0.99%, D1 misses −6.2% |
+| 0096 | Allocating into a free heap slot releases one shape reference, not a whole object | Instructions about −0.5% |
+| 0097 | String searches over ASCII strings run on the bytes in place | Instructions about −0.5% |
+| 0098 | `Array.prototype.join` reads dense elements where they sit | Instructions about −0.5% |
+| 0099 | A function that reads `arguments[i]` keeps its argument list | Fix: 12 Test262 cases regressed by 0092 |
+| 0100 | Truthiness, equality and typeof test a value's kind by range, not through a jump table | Instructions −1.27% |
+| 0101 | A register write lets go of an inline string without the drop glue | Instructions −0.88% |
+| 0102 | Test that `indexOf` over ASCII strings agrees with the general search | Test only |
+| 0103 | Upvalue and cell loads test for the TDZ marker in the cell; cell stores skip the drop glue | Instructions −0.54% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

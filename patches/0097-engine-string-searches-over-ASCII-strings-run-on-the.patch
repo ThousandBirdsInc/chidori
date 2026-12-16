@@ -1,0 +1,192 @@
+From 666b93cd9f02618e2ee4fd04a35b8a2b0b8fe0ff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 05:17:41 +0000
+Subject: [PATCH] engine: string searches over ASCII strings run on the bytes
+ in place
+
+indexOf, lastIndexOf, includes, startsWith and endsWith copied the receiver
+and the search string into two UTF-16 vectors on every call. When both are
+primitive strings of ASCII only, a byte offset is a code-unit offset, so the
+search now runs on the strings where they are; anything else takes the
+general path as before. The scan also compares the first unit by itself
+before comparing a slice, which rejects most positions without a call.
+
+Console benchmark (141,829 searches): by function, the UTF-16 copies and
+their allocations (to_utf16_vec, malloc, free, units_this/units_of,
+jsstr_this) -68M, slice compares -15M, the search itself +6M: about -75M
+I refs (-0.53%). Measured together with the neighbouring commits: I refs
+14,200.8M -> 13,963.9M, D1 120.68M -> 120.45M, LLd 17.32M -> 17.38M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/string.rs | 69 ++++++++++++++++++++++--
+ crates/chidori-js/src/value.rs           | 16 ++++++
+ 2 files changed, 81 insertions(+), 4 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/string.rs b/crates/chidori-js/src/builtins/string.rs
+index 2dd92ca..75ad61d 100644
+--- a/crates/chidori-js/src/builtins/string.rs
++++ b/crates/chidori-js/src/builtins/string.rs
+@@ -235,9 +235,21 @@ fn units_of(vm: &mut Vm, v: &Value) -> Result<Vec<u16>, Value> {
+     Ok(vm.to_js_string(v)?.to_utf16_vec())
+ }
+ 
++/// The receiver and the search string of a search method as bytes, when both
++/// are primitive strings made of ASCII only: a byte offset is then a code
++/// unit offset, so the search runs on the strings where they are, with no
++/// UTF-16 copy of either. `None` sends the caller to the general path (which
++/// is also where a receiver or an argument that needs coercion goes).
++fn ascii_pair<'a>(this: &'a Value, needle: Option<&'a Value>) -> Option<(&'a [u8], &'a [u8])> {
++    match (this, needle) {
++        (Value::String(s), Some(Value::String(n))) => Some((s.ascii_bytes()?, n.ascii_bytes()?)),
++        _ => None,
++    }
++}
++
+ /// First index `>= from` at which `needle` occurs in `hay` (code-unit
+ /// subsequence search). An empty needle matches at `min(from, hay.len())`.
+-fn find_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
++fn find_units<T: PartialEq>(hay: &[T], needle: &[T], from: usize) -> Option<usize> {
+     let from = from.min(hay.len());
+     if needle.is_empty() {
+         return Some(from);
+@@ -245,11 +257,15 @@ fn find_units(hay: &[u16], needle: &[u16], from: usize) -> Option<usize> {
+     if needle.len() > hay.len() {
+         return None;
+     }
+-    (from..=hay.len() - needle.len()).find(|&i| &hay[i..i + needle.len()] == needle)
++    // The first unit is compared on its own: most positions are rejected
++    // by it, without a slice compare.
++    let first = &needle[0];
++    (from..=hay.len() - needle.len())
++        .find(|&i| hay[i] == *first && &hay[i..i + needle.len()] == needle)
+ }
+ 
+ /// Largest index `<= last` at which `needle` occurs in `hay`.
+-fn rfind_units(hay: &[u16], needle: &[u16], last: usize) -> Option<usize> {
++fn rfind_units<T: PartialEq>(hay: &[T], needle: &[T], last: usize) -> Option<usize> {
+     if needle.is_empty() {
+         return Some(last.min(hay.len()));
+     }
+@@ -257,9 +273,10 @@ fn rfind_units(hay: &[u16], needle: &[u16], last: usize) -> Option<usize> {
+         return None;
+     }
+     let max_start = (hay.len() - needle.len()).min(last);
++    let first = &needle[0];
+     (0..=max_start)
+         .rev()
+-        .find(|&i| &hay[i..i + needle.len()] == needle)
++        .find(|&i| hay[i] == *first && &hay[i..i + needle.len()] == needle)
+ }
+ 
+ /// The code point at code-unit index `i`, combining a surrogate pair.
+@@ -411,6 +428,14 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         }
+     });
+     vm.define_method(proto, "indexOf", 1, |vm, this, args| {
++        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
++            let pos =
++                to_integer_or_infinity(vm, &arg(args, 1))?.clamp(0.0, s.len() as f64) as usize;
++            return Ok(Value::Number(match find_units(s, needle, pos) {
++                Some(i) => i as f64,
++                None => -1.0,
++            }));
++        }
+         let s = units_this(vm, &this)?;
+         // Coercion order: ToString(searchString) BEFORE ToInteger(position).
+         let needle = units_of(vm, &arg(args, 0))?;
+@@ -423,6 +448,19 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         }))
+     });
+     vm.define_method(proto, "lastIndexOf", 1, |vm, this, args| {
++        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
++            let num_pos = vm.to_number(&arg(args, 1))?;
++            let len = s.len() as f64;
++            let last = if num_pos.is_nan() {
++                len
++            } else {
++                num_pos.trunc().clamp(0.0, len)
++            } as usize;
++            return Ok(Value::Number(match rfind_units(s, needle, last) {
++                Some(i) => i as f64,
++                None => -1.0,
++            }));
++        }
+         let s = units_this(vm, &this)?;
+         // Coercion order: ToString(searchString) BEFORE ToNumber(position).
+         let needle = units_of(vm, &arg(args, 0))?;
+@@ -440,6 +478,10 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         }))
+     });
+     vm.define_method(proto, "includes", 1, |vm, this, args| {
++        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
++            let pos = clamp_pos(vm, &arg(args, 1), s.len())?;
++            return Ok(Value::Bool(find_units(s, needle, pos).is_some()));
++        }
+         let s = units_this(vm, &this)?;
+         if is_regexp_spec(vm, &arg(args, 0))? {
+             return Err(vm.throw_type(
+@@ -451,6 +493,12 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         Ok(Value::Bool(find_units(&s, &needle, pos).is_some()))
+     });
+     vm.define_method(proto, "startsWith", 1, |vm, this, args| {
++        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
++            let pos = clamp_pos(vm, &arg(args, 1), s.len())?;
++            return Ok(Value::Bool(
++                pos + needle.len() <= s.len() && s[pos..pos + needle.len()] == needle[..],
++            ));
++        }
+         let s = units_this(vm, &this)?;
+         if is_regexp_spec(vm, &arg(args, 0))? {
+             return Err(vm.throw_type(
+@@ -464,6 +512,19 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         ))
+     });
+     vm.define_method(proto, "endsWith", 1, |vm, this, args| {
++        if let Some((s, needle)) = ascii_pair(&this, args.first()) {
++            let end = {
++                let p = arg(args, 1);
++                if p.is_undefined() {
++                    s.len()
++                } else {
++                    clamp_pos(vm, &p, s.len())?
++                }
++            };
++            return Ok(Value::Bool(
++                end >= needle.len() && s[end - needle.len()..end] == needle[..],
++            ));
++        }
+         let s = units_this(vm, &this)?;
+         if is_regexp_spec(vm, &arg(args, 0))? {
+             return Err(vm.throw_type(
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 32c6135..2780ad7 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -551,6 +551,22 @@ impl JsString {
+             Repr::Rope(_) => CodeUnits::Utf8(self.as_str().encode_utf16()),
+         }
+     }
++    /// The string's bytes when every code unit is one ASCII byte (so byte
++    /// offsets ARE code-unit offsets), `None` otherwise.
++    pub fn ascii_bytes(&self) -> Option<&[u8]> {
++        match &self.0 {
++            Repr::Inline { meta, buf } if *meta & INLINE_ASCII != 0 => {
++                Some(&buf[..inline_len(*meta)])
++            }
++            Repr::Inline { .. } | Repr::Wtf8(_) => None,
++            // Well-formed UTF-8 has as many code units as bytes exactly
++            // when it is pure ASCII.
++            Repr::Utf8(_) | Repr::Rope(_) => {
++                let bytes = self.wtf8_bytes();
++                (self.len_utf16() == bytes.len()).then_some(bytes)
++            }
++        }
++    }
+     /// Collect the UTF-16 code units (the regexp / split boundary).
+     pub fn to_utf16_vec(&self) -> Vec<u16> {
+         // An inline ASCII string's units are its bytes: no need to validate
+-- 
+2.43.0
+

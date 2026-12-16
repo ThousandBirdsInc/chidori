@@ -1,0 +1,69 @@
+From 5a03d6650abfa3d724db4dd853d4fa6cd93951ec Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 07:31:22 +0000
+Subject: [PATCH] engine: a function that reads arguments[i] keeps its argument
+ list
+
+The direct-argument plan moves a call's arguments straight into the
+parameter registers and leaves the frame's argument list empty. It was
+refused for a function that builds the arguments object, asks its
+length or has a rest parameter, but not for one whose only use is an
+indexed read, which is served from that same list. Calls from built-ins
+now take the lean entry, where the plan applies once a pooled frame is
+at hand, so such a callback read undefined on its second call. Twelve
+Test262 cases caught it (Array callbacks, String.prototype.replace,
+Function.prototype.bind). The plan now refuses indexed reads too.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs     |  3 ++-
+ crates/chidori-js/tests/smoke.rs | 21 +++++++++++++++++++++
+ 2 files changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 8b62fa0..fda3684 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1582,7 +1582,8 @@ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u1
+             ROp::Arg { .. }
+             | ROp::RestArgs { .. }
+             | ROp::Arguments { .. }
+-            | ROp::ArgsLength { .. } => return None,
++            | ROp::ArgsLength { .. }
++            | ROp::ArgsGet { .. } => return None,
+             _ => {}
+         }
+     }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 366b2f7..1d94bd3 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -444,3 +444,24 @@ fn optional_call_on_member_short_circuits() {
+         "undefined"
+     );
+ }
++
++/// A function that reads `arguments[i]` and nothing else of `arguments`
++/// still needs the whole argument list when a built-in calls it again
++/// with a frame from the pool.
++#[test]
++fn indexed_arguments_read_in_a_repeated_callback() {
++    assert_eq!(
++        run(
++            "'use strict'; function cb(v, i) { return typeof arguments[2]; } \
++             const out = []; [9, 12, 13].forEach(function (v, i, a) { out.push(cb(v, i, a)); }); \
++             [9, 12].some(function (v, i) { out.push(typeof arguments[2]); return false; }); \
++             out.join()"
++        ),
++        "object,object,object,object,object"
++    );
++    assert_eq!(
++        run("'use strict'; 'abc12 def34'.replace(/([a-z]+)([0-9]+)/, \
++             function () { return arguments[2] + arguments[1]; })"),
++        "12abc def34"
++    );
++}
+-- 
+2.43.0
+

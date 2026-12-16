@@ -1,0 +1,70 @@
+From 0c9da50c3975df2fe3ad26cbefc6b26a468f0967 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 05:17:41 +0000
+Subject: [PATCH] engine: Array.prototype.join reads dense elements where they
+ sit
+
+join fetched every element through the generic [[Get]]: an index turned
+into a property key string, parsed back into an index, and looked up along
+the general path. An element held in the array's dense storage, of an array
+with no reified properties, is now read directly (the array is looked at
+afresh for each element, since converting one to a string can run code),
+and a string element is appended without going through ToString. Holes,
+array-likes and arrays with reified properties take the generic path.
+
+Console benchmark (two joins over 190,553 elements): by function,
+get_from_object -24M, PropertyKey::array_index -17M, JsString::from_index
+-16M, to_js_string -7M, Shape::find -6M, get_prop -5M, elem_key -4M, the
+join itself +5M: about -75M I refs (-0.53%). Measured together with the
+two preceding commits: I refs 14,200.8M -> 13,963.9M (-1.67%), D1 120.68M
+-> 120.45M, LLd 17.32M -> 17.38M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/array.rs | 27 ++++++++++++++++++++++---
+ 1 file changed, 24 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/array.rs b/crates/chidori-js/src/builtins/array.rs
+index 1eaecc3..2ab37ab 100644
+--- a/crates/chidori-js/src/builtins/array.rs
++++ b/crates/chidori-js/src/builtins/array.rs
+@@ -687,11 +687,32 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             if k > 0.0 {
+                 r.push_str(&sep);
+             }
+-            let element = vm.get_prop(&ov, &elem_key(k))?;
++            // An element that sits in an array's dense storage is read there
++            // (its [[Get]] is exactly that value: nothing can shadow it while
++            // the array has no reified properties). The array is looked at
++            // afresh for every element — converting one to a string can run
++            // code that changes it. Holes and everything else take the
++            // generic [[Get]].
++            let dense = {
++                let b = o.borrow();
++                match &b.internal {
++                    Internal::Array(arr) if b.own_is_empty() => match arr.get(k as usize) {
++                        Some(v) if !matches!(v, Value::Hole) => Some(v.clone()),
++                        _ => None,
++                    },
++                    _ => None,
++                }
++            };
++            let element = match dense {
++                Some(v) => v,
++                None => vm.get_prop(&ov, &elem_key(k))?,
++            };
+             // null/undefined (and holes, which Get reads as undefined unless the
+             // prototype supplies a value) stringify to the empty string.
+-            if !element.is_nullish() {
+-                r.push_str(vm.to_js_string(&element)?.as_str());
++            match &element {
++                Value::String(s) => r.push_str(s.as_str()),
++                v if v.is_nullish() => {}
++                v => r.push_str(vm.to_js_string(v)?.as_str()),
+             }
+             k += 1.0;
+         }
+-- 
+2.43.0
+

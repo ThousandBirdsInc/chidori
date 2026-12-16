@@ -1,0 +1,88 @@
+From d7cea063dcd015e75540d8e9bbd09756a7b036b3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 05:41:53 +0000
+Subject: [PATCH] engine: scrubbing a frame overwrites a short string instead
+ of releasing it
+
+A returning frame's registers are reset to `undefined`; a string, symbol
+or bigint goes out of line to be released. Of the 5.75M values a
+benchmark run sends that way, 4.88M (85%) are strings stored inline,
+which own nothing: each paid the call, then the drop glue's switch on the
+value's kind and on the string's form, to release nothing. The
+out-of-line step now tests for the inline form first and overwrites it
+(Value::is_inline_string); only the remaining 0.87M are released.
+
+The test is made out of line and not in the walk over the registers:
+made there it cost every slot an instruction (the tag is loaded into a
+register to be compared twice): +67M instructions in recycle_lean_frame
+against the 93M saved in the release path.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   14,180,566,507 -> 14,124,482,053  (-0.40%)
+  D1 miss     128,421,321 ->    127,848,003  (-0.45%)
+  LLd miss     17,416,056 ->     17,398,812  (-0.10%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs  | 20 ++++++++++++++------
+ crates/chidori-js/src/value.rs |  7 +++++++
+ 2 files changed, 21 insertions(+), 6 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 968ee1c..db9e748 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -11306,17 +11306,25 @@ fn set_value_slot(slot: &mut Value, v: Value) {
+     }
+ }
+ 
+-/// Reset every register to `undefined`. A string, symbol or bigint is
+-/// released, out of line; anything else (objects are traced, not counted)
+-/// is overwritten without looking at what it was, so a slot costs one tag
+-/// compare and one byte store. Four slots go per step: the walk itself was
+-/// half of what a slot cost when each one was tested for `undefined` first.
++/// Reset every register to `undefined`. Anything that is not a string,
++/// symbol or bigint (objects are traced, not counted) is overwritten
++/// without looking further at what it was, so a slot costs one tag compare
++/// and one byte store; the rest go out of line, where a string stored
++/// inline (most of them: it owns nothing either) is overwritten too and
++/// only what is left is released. The inline-string test stays out of the
++/// walk: made there, it cost every slot an instruction. Four slots go per
++/// step: the walk itself was half of what a slot cost when each one was
++/// tested for `undefined` first.
+ #[inline(always)]
+ fn scrub_registers(regs: &mut [Value]) {
+     #[cold]
+     #[inline(never)]
+     fn release(slot: &mut Value) {
+-        *slot = Value::Undefined;
++        if slot.is_inline_string() {
++            std::mem::forget(std::mem::replace(slot, Value::Undefined));
++        } else {
++            *slot = Value::Undefined;
++        }
+     }
+     #[inline(always)]
+     fn scrub(slot: &mut Value) {
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index fb43ae7..8b1bd9a 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1087,6 +1087,13 @@ impl Value {
+         matches!(self, Value::String(_) | Value::Symbol(_) | Value::BigInt(_))
+     }
+ 
++    /// Whether this is a string stored inline, which, alone among the
++    /// values [`Value::is_counted`] names, owns nothing.
++    #[cfg_attr(not(debug_assertions), inline(always))]
++    pub fn is_inline_string(&self) -> bool {
++        matches!(self, Value::String(JsString(Repr::Inline { .. })))
++    }
++
+     /// `*slot = v` without the out-of-line drop call when the old value
+     /// owns nothing.
+     #[cfg_attr(not(debug_assertions), inline(always))]
+-- 
+2.43.0
+
