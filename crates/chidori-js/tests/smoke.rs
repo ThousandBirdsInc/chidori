@@ -1182,3 +1182,80 @@ fn compare_runs_decided_by_table() {
     .join("|");
     assert_eq!(run(src), expected);
 }
+
+#[test]
+fn scope_lookup_finds_innermost_and_latest_binding() {
+    // Redeclared vars and functions resolve to one binding; the later
+    // function declaration wins.
+    assert_eq!(
+        run("var a = 1; var a; function f() { return 1 } function f() { return 2 } a + ':' + f()"),
+        "1:2"
+    );
+    // Block shadowing, catch parameters and a nested closure that writes
+    // an outer binding after the closure was made.
+    let src = r#"
+        let out = [];
+        let x = 'outer';
+        {
+            let x = 'block';
+            out.push(x);
+            try { throw 'caught' } catch (x) { out.push(x) }
+            out.push(x);
+        }
+        out.push(x);
+        function mk() { let n = 0; const get = () => n; const set = v => { n = v }; return [get, set] }
+        const [get, set] = mk();
+        set(7); out.push(get());
+        const fns = [];
+        for (let i = 0; i < 3; i++) { fns.push(() => i) }
+        out.push(fns.map(f => f()).join(''));
+        out.join(',')
+    "#;
+    assert_eq!(run(src), "block,caught,block,outer,7,012");
+    // eval and with see the right binding.
+    assert_eq!(
+        run("function g() { var v = 1; eval('var v = 2'); return v } g()"),
+        "2"
+    );
+    assert_eq!(
+        run("var o = { y: 'obj' }; var y = 'var'; var r; with (o) { r = y } r + y"),
+        "objvar"
+    );
+}
+
+#[test]
+fn tdz_dataflow_through_loops_finally_and_many_locals() {
+    // Access before init inside a loop body still throws on the first trip.
+    assert_eq!(
+        run("let r = 'none'; try { for (let i = 0; i < 2; i++) { if (i == 0) { try { q } catch (e) { r = e.name } } let q = i } } catch (e) { r = 'outer' } r"),
+        "ReferenceError"
+    );
+    // A back edge must not let a later initialisation cover an earlier use.
+    assert_eq!(
+        run("function f() { let s = ''; for (let k = 0; k < 2; k++) { try { s += z } catch (e) { s += 'T' } let z = k; s += z } return s } f()"),
+        "T0T1"
+    );
+    // Finally paths.
+    assert_eq!(
+        run("function f() { let s = ''; try { s += 'a'; return s } finally { s += 'b' } } f()"),
+        "a"
+    );
+    assert_eq!(
+        run("function f() { try { return w } catch (e) { return e.name } finally { } let w = 1 } f()"),
+        "ReferenceError"
+    );
+    // More than 64 locals exercises the spilled bit words.
+    let mut src = String::from("function f() {");
+    for i in 0..80 {
+        src.push_str(&format!("let v{i} = {i};"));
+    }
+    src.push_str(
+        "let r = ''; try { r += w } catch (e) { r += e.name } let w = v79 + v3; return r + w } f()",
+    );
+    assert_eq!(run(&src), "ReferenceError82");
+    // Generators resumed later keep their bindings.
+    assert_eq!(
+        run("function* g() { let a = 1; yield a; let b = a + 1; yield b; return a + b } const it = g(); [it.next().value, it.next().value, it.next().value].join()"),
+        "1,2,3"
+    );
+}
