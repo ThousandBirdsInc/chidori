@@ -288,6 +288,38 @@ fn protos_match<'a>(
     cur.is_none()
 }
 
+/// [`protos_match`] for the inline form of an add entry's levels (`None`
+/// only after every `Some`), written out level by level: it runs on every
+/// cached property add.
+#[inline(always)]
+fn protos_match_few(
+    first: Option<&JsObject>,
+    l0: &Option<ChainLevel>,
+    l1: &Option<ChainLevel>,
+) -> bool {
+    let Some(l0) = l0 else {
+        return first.is_none();
+    };
+    let Some(p0) = first else {
+        return false;
+    };
+    let second = {
+        let b = p0.borrow();
+        if !level_ok(l0, p0, &b) {
+            return false;
+        }
+        b.proto
+    };
+    let Some(l1) = l1 else {
+        return second.is_none();
+    };
+    let Some(p1) = second else {
+        return false;
+    };
+    let b = p1.borrow();
+    level_ok(l1, &p1, &b) && b.proto.is_none()
+}
+
 /// Whether write entry `e` applies to a receiver at `shape` whose prototype
 /// is `proto`.
 #[inline(always)]
@@ -300,7 +332,7 @@ fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<&JsObj
         SetIcKind::Add { epoch, protos, .. } => {
             (*epoch == NO_DICT_EPOCH || *epoch == dict_epoch())
                 && match protos {
-                    ProtoLevels::Few(l) => protos_match(proto, l.iter().flatten()),
+                    ProtoLevels::Few([l0, l1]) => protos_match_few(proto, l0, l1),
                     ProtoLevels::Many(l) => protos_match(proto, l.iter()),
                 }
         }

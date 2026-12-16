@@ -1989,8 +1989,25 @@ impl ObjectData {
 
     /// Append a slot to a shaped object (the caller moves the shape).
     /// `reach` is the property count to size a new buffer for.
-    #[inline]
+    ///
+    /// Four appends in five find a buffer with room (every one after an
+    /// object's second property, until it is full), and that case is done
+    /// in the caller: a length check and a 16-byte store.
+    #[inline(always)]
     fn push_slot(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
+        if let PropStorage::Shaped { slots, .. } = &mut self.props {
+            if !self.one_inline && slots.len() < slots.capacity() {
+                slots.push(kind);
+                return;
+            }
+        }
+        self.push_slot_slow(kind, reach, sized);
+    }
+
+    /// [`Self::push_slot`] for the first two properties and for a full
+    /// buffer.
+    #[inline(never)]
+    fn push_slot_slow(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
         let PropStorage::Shaped { slots, .. } = &mut self.props else {
             return;
         };
