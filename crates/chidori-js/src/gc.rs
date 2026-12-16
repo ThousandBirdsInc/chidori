@@ -770,20 +770,28 @@ impl Vm {
     /// thread's pool. Runs when the VM is disposed or dropped.
     pub(crate) fn release_heap(&mut self) {
         let mut lists = std::mem::take(&mut *self.gc_lists.borrow_mut());
-        let mut dead: Vec<ObjectData> = Vec::with_capacity(lists.objects.len());
-        for o in lists.objects.drain(..) {
-            match o.0.cell.try_borrow_mut() {
-                Ok(mut b) => {
-                    dead.push(std::mem::replace(&mut *b, ObjectData::dead()));
-                    o.0.heap.set(HEAP_FREE);
-                    lists.free.push(o.0);
-                }
-                // A borrow leaked past the VM's life: abandon the slot
-                // rather than reuse it under the borrower.
-                Err(_) => o.0.heap.set(HEAP_UNOWNED),
+        // In two steps, as in a collection: every slot is flagged free
+        // before the first destructor runs, and each object is then dropped
+        // where it sits (moving them all out first took a copy of the
+        // whole heap).
+        lists.objects.retain(|o| match o.0.cell.try_borrow_mut() {
+            Ok(_) => {
+                o.0.heap.set(HEAP_FREE);
+                true
+            }
+            // A borrow leaked past the VM's life: abandon the slot
+            // rather than reuse it under the borrower.
+            Err(_) => {
+                o.0.heap.set(HEAP_UNOWNED);
+                false
+            }
+        });
+        for o in &lists.objects {
+            if let Ok(mut b) = o.0.cell.try_borrow_mut() {
+                *b = ObjectData::dead();
             }
         }
-        drop(dead);
+        lists.free.extend(lists.objects.drain(..).map(|o| o.0));
         // Compiled code outlives a VM in the per-thread source caches, and its
         // inline caches may name dictionary-mode objects of this heap.
         crate::value::bump_dict_epoch();
