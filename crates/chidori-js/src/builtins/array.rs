@@ -687,11 +687,32 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             if k > 0.0 {
                 r.push_str(&sep);
             }
-            let element = vm.get_prop(&ov, &elem_key(k))?;
+            // An element that sits in an array's dense storage is read there
+            // (its [[Get]] is exactly that value: nothing can shadow it while
+            // the array has no reified properties). The array is looked at
+            // afresh for every element — converting one to a string can run
+            // code that changes it. Holes and everything else take the
+            // generic [[Get]].
+            let dense = {
+                let b = o.borrow();
+                match &b.internal {
+                    Internal::Array(arr) if b.own_is_empty() => match arr.get(k as usize) {
+                        Some(v) if !matches!(v, Value::Hole) => Some(v.clone()),
+                        _ => None,
+                    },
+                    _ => None,
+                }
+            };
+            let element = match dense {
+                Some(v) => v,
+                None => vm.get_prop(&ov, &elem_key(k))?,
+            };
             // null/undefined (and holes, which Get reads as undefined unless the
             // prototype supplies a value) stringify to the empty string.
-            if !element.is_nullish() {
-                r.push_str(vm.to_js_string(&element)?.as_str());
+            match &element {
+                Value::String(s) => r.push_str(s.as_str()),
+                v if v.is_nullish() => {}
+                v => r.push_str(vm.to_js_string(v)?.as_str()),
             }
             k += 1.0;
         }
