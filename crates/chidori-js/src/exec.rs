@@ -418,7 +418,16 @@ impl Vm {
             }
         }
         let uses_arguments = bf.proto.uses_arguments;
-        let mut frame = self.make_frame_owned(bf, this, args, new_target);
+        let mut frame = match self.lean_frame(&bf, &args) {
+            Some(mut frame) => {
+                self.recycle_value_vec(args);
+                set_value_slot(&mut frame.this, this);
+                set_value_slot(&mut frame.new_target, new_target);
+                frame.func = bf;
+                frame
+            }
+            None => self.make_frame_owned(bf, this, args, new_target),
+        };
         // `func_obj` has exactly one consumer — the `arguments` object's
         // `callee` — so the per-call `Rc` round-trip is skipped for the
         // overwhelming majority of functions that never materialize it.
@@ -3309,12 +3318,24 @@ impl Vm {
             }
         }
         let uses_arguments = bf.proto.uses_arguments;
-        let mut frame = self.make_frame(bf, this, args, new_target);
+        let mut frame = match self.lean_frame(&bf, args) {
+            Some(mut frame) => {
+                set_value_slot(&mut frame.this, this);
+                set_value_slot(&mut frame.new_target, new_target);
+                frame.func = bf;
+                frame
+            }
+            None => self.make_frame(bf, this, args, new_target),
+        };
         // See `call_bytecode_vec`: `func_obj` only feeds `arguments.callee`.
         if uses_arguments {
             frame.func_obj = Some(*func_obj);
         }
-        let token = self.trace_enter(&frame.func.proto);
+        let token = if self.trace_sink.is_some() {
+            self.trace_enter(&frame.func.proto)
+        } else {
+            None
+        };
         frame.trace_token = token;
         if kind.is_async() {
             // start_async owns the exit/suspend bookkeeping for this token.
@@ -3525,6 +3546,13 @@ impl Vm {
                 None => (p.num_locals as usize, false),
             }
         };
+        // A frame that entered lean and was not called from the register
+        // loop (`Vm::lean_frame`): `new.target` is the one thing more it
+        // may hold.
+        if frame.lean != 0 {
+            clear_value_slot(&mut frame.new_target);
+            return self.recycle_lean_frame(frame, used);
+        }
         let pool_len = if reg_tier {
             self.frame_pool.len()
         } else {
@@ -3681,6 +3709,53 @@ impl Vm {
             *c.borrow_mut() = Value::Undefined;
             self.cell_pool.push(c);
         }
+    }
+
+    /// The lean entry (`RegProto::lean`) for a call that starts its own
+    /// activation of the register loop: a callback from a native function,
+    /// an accessor, `new`, `Function.prototype.call`. As where the loop
+    /// enters a callee itself, a pooled frame is given only the arguments
+    /// (bound straight to the parameter registers when the function allows
+    /// it, with the skipped argument loads charged to the budget here) and
+    /// its class; the caller sets `this`, `new.target` and the function.
+    /// `None` when the function, the budget or an empty pool wants the
+    /// ordinary entry.
+    #[inline]
+    fn lean_frame(&mut self, bf: &Rc<BytecodeFunction>, args: &[Value]) -> Option<Box<Frame>> {
+        let creg = bf.proto.get().reg.as_ref()?;
+        if creg.lean == crate::reg::LEAN_NONE
+            || !bf.captured_with.is_empty()
+            || bf.captured_priv_env.is_some()
+            || self.frame_pool.is_empty()
+        {
+            return None;
+        }
+        let direct = creg.direct_args.as_deref();
+        if let (Some(budget), Some(_)) = (self.op_budget.as_mut(), direct) {
+            let units = u64::from(creg.direct_units);
+            if *budget < units {
+                return None;
+            }
+            *budget -= units;
+        }
+        let mut f = self.frame_pool.pop()?;
+        if f.locals.len() < REG_WINDOW {
+            f.locals.resize(REG_WINDOW, Value::Undefined);
+        }
+        match direct {
+            Some(dsts) => {
+                for (dst, v) in dsts.iter().zip(args) {
+                    Value::put(&mut f.locals[*dst as usize & (REG_WINDOW - 1)], v.clone());
+                }
+                f.ip = dsts.len();
+            }
+            None => {
+                f.args.extend_from_slice(args);
+                f.ip = 0;
+            }
+        }
+        f.lean = creg.lean;
+        Some(f)
     }
 
     pub fn make_frame(
@@ -4012,7 +4087,15 @@ impl Vm {
                 };
                 let this_obj = self.alloc_ordinary(proto);
                 let this = Value::Object(this_obj);
-                let frame = self.make_frame(bf, this.clone(), args, new_target.clone());
+                let frame = match self.lean_frame(&bf, args) {
+                    Some(mut frame) => {
+                        set_value_slot(&mut frame.this, this.clone());
+                        set_value_slot(&mut frame.new_target, new_target.clone());
+                        frame.func = bf;
+                        frame
+                    }
+                    None => self.make_frame(bf, this.clone(), args, new_target.clone()),
+                };
                 match self.run_frame(frame) {
                     Flow::Return(v) => {
                         if matches!(v, Value::Object(_)) {
