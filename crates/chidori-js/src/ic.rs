@@ -224,15 +224,19 @@ fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -
 /// further receiver shape), or one level up (a method read off the prototype
 /// of instances that have own fields), or the key's recorded absence from a
 /// chain that short. The checks are [`entry_lookup`]'s.
+///
+/// A site that reads `length` off arrays (see [`IcEntry::ARRAY_LENGTH`]) is
+/// answered here as well, from an array that has no reified own properties.
 #[inline(never)]
 pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
+    if ic.own_slot.get() == IcEntry::ARRAY_LENGTH {
+        return array_length(o);
+    }
     let cold = ic.poly()?;
     let b = o.borrow();
-    {
-        let first = cold.chain0.borrow();
-        if let Some(v) = entry_value(first.as_ref()?, o, &b) {
-            return Some(v);
-        }
+    let v = entry_value(cold.chain0.borrow().as_ref()?, o, &b);
+    if v.is_some() {
+        return v;
     }
     later_entry_value(o, &b, cold)
 }
@@ -256,6 +260,17 @@ fn entry_value(e: &ChainIc, o: &JsObject, b: &ObjectData) -> Option<Value> {
         }
     }
     None
+}
+
+/// `o.length` for an array `o` whose length is its dense storage's (it has
+/// no reified own properties), for [`first_entry_value`].
+#[inline(never)]
+fn array_length(o: &JsObject) -> Option<Value> {
+    let b = o.borrow();
+    match &b.internal {
+        Internal::Array(a) if b.own_is_empty() => Some(Value::Number(a.len() as f64)),
+        _ => None,
+    }
 }
 
 /// The entries after the first, for [`first_entry_value`]. At a site that
@@ -289,7 +304,7 @@ fn slot_value(b: &ObjectData, slot: u32) -> Option<Value> {
     if slot == ChainIc::ABSENT {
         return b.proto.is_none().then_some(Value::Undefined);
     }
-    match b.own_kind_at(slot as usize)? {
+    match b.own_kind_at_inline(slot as usize)? {
         PropertyKind::Data { value, .. } => Some(value.clone()),
         PropertyKind::Accessor(_) => None,
     }

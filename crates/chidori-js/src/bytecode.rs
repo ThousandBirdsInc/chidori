@@ -456,6 +456,11 @@ impl IcEntry {
     /// this high, so the in-place overwrite never takes it.
     pub const ADDS: u32 = u32::MAX - 1;
 
+    /// [`IcEntry::own_slot`] of a read site, with no monomorphic shape, that
+    /// reads `length` off arrays (`crate::ic::first_entry_value` answers
+    /// those from the array itself).
+    pub const ARRAY_LENGTH: u32 = u32::MAX - 2;
+
     /// A fresh, empty entry.
     #[inline]
     pub fn new() -> IcEntry {

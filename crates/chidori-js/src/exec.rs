@@ -4789,6 +4789,11 @@ impl Vm {
                 // only live in `props`, which is empty here).
                 if is_arr && b.own_is_empty() && name.is_str("length") {
                     if let Internal::Array(a) = &b.internal {
+                        // The register loop's next visit answers it before
+                        // coming here (see `IcEntry::ARRAY_LENGTH`).
+                        if ic.own_id.get() == 0 {
+                            ic.own_slot.set(crate::bytecode::IcEntry::ARRAY_LENGTH);
+                        }
                         return Ok(Value::Number(a.len() as f64));
                     }
                 }

@@ -2945,6 +2945,21 @@ impl ObjectData {
         }
     }
 
+    /// [`Self::own_kind_at`], always inlined: for the cache paths that read
+    /// a slot off an object other than the receiver (a prototype), where the
+    /// call would otherwise stay out of line.
+    #[inline(always)]
+    pub fn own_kind_at_inline(&self, i: usize) -> Option<&PropertyKind> {
+        match &self.props {
+            PropStorage::Shaped { slots, .. } => match slots.get(i) {
+                Some(k) => Some(k),
+                None if i == 0 && self.one_inline => Some(&self.slot0),
+                None => None,
+            },
+            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
+        }
+    }
+
     /// Mutable variant of [`Self::own_kind_at`] for a SHAPED object (`None`
     /// in dictionary mode). The caller must already know the slot is
     /// writable — a cache that recorded a writable data property under the

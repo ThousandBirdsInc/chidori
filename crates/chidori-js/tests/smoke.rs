@@ -1537,3 +1537,34 @@ fn cached_property_adds_respect_the_object_and_its_chain() {
         "1,a,b:121|true|false|0|false:8|true:4|false:9|x:1|5:5:2,n|98"
     );
 }
+
+/// A read site that has settled on `length` of arrays, and every receiver
+/// that must not be answered from an array's dense storage.
+#[test]
+fn cached_array_length_reads_see_every_receiver() {
+    let src = r#"
+        function len(a) { return a.length; }
+        var out = [];
+        for (var i = 0; i < 50; i++) len([1, 2, i]);
+        out.push(len([]), len([1, 2, 3, 4]));
+        var holes = [1, , 3]; holes.length = 7;
+        out.push(len(holes));
+        var extra = [1, 2]; extra.foo = 1;
+        out.push(len(extra));
+        var frozen = Object.freeze([1, 2, 3]);
+        out.push(len(frozen));
+        var ro = [1, 2]; Object.defineProperty(ro, "length", { writable: false });
+        out.push(len(ro));
+        out.push(len({ length: 42 }), len("abcd"), len(function (a, b) {}));
+        out.push(len(new Proxy([1, 2, 3], { get: function (t, k) { return k === "length" ? 99 : t[k]; } })));
+        class MyArr extends Array {}
+        var m = new MyArr(); m.push(1, 2, 3, 4, 5);
+        out.push(len(m));
+        var withProto = [1];
+        Object.setPrototypeOf(withProto, Object.create(Array.prototype, { length: { get: function () { return -1; } } }));
+        out.push(len(withProto));
+        out.push(len([9, 8]));
+        out.join(",")
+    "#;
+    assert_eq!(run(src), "0,4,7,2,3,2,42,4,2,99,5,1,2");
+}
