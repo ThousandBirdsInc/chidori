@@ -1582,7 +1582,8 @@ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u1
             ROp::Arg { .. }
             | ROp::RestArgs { .. }
             | ROp::Arguments { .. }
-            | ROp::ArgsLength { .. } => return None,
+            | ROp::ArgsLength { .. }
+            | ROp::ArgsGet { .. } => return None,
             _ => {}
         }
     }

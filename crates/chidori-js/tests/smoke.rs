@@ -444,3 +444,24 @@ fn optional_call_on_member_short_circuits() {
         "undefined"
     );
 }
+
+/// A function that reads `arguments[i]` and nothing else of `arguments`
+/// still needs the whole argument list when a built-in calls it again
+/// with a frame from the pool.
+#[test]
+fn indexed_arguments_read_in_a_repeated_callback() {
+    assert_eq!(
+        run(
+            "'use strict'; function cb(v, i) { return typeof arguments[2]; } \
+             const out = []; [9, 12, 13].forEach(function (v, i, a) { out.push(cb(v, i, a)); }); \
+             [9, 12].some(function (v, i) { out.push(typeof arguments[2]); return false; }); \
+             out.join()"
+        ),
+        "object,object,object,object,object"
+    );
+    assert_eq!(
+        run("'use strict'; 'abc12 def34'.replace(/([a-z]+)([0-9]+)/, \
+             function () { return arguments[2] + arguments[1]; })"),
+        "12abc def34"
+    );
+}
