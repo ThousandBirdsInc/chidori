@@ -6205,6 +6205,8 @@ impl Vm {
                 let Some(op) = ops.next() else {
                     unreachable!("a register program ends in a return")
                 };
+                #[cfg(feature = "reg-histogram")]
+                crate::regstats::record(op, &proto.name, pc!() - 1);
                 // Take-aware operand read: the translator tags a source index
                 // with `reg::TAKE` when the op consumes a dying stack temp —
                 // the value MOVES out (no `Rc` round-trip) and the dead slot

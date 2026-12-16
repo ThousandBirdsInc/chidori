@@ -19,6 +19,12 @@ path = "src/lib.rs"
 # nothing. Enable for analysis only: `cargo run --example opstats --features
 # op-histogram`. See docs/interpreter-optimization.md (Phase 0).
 op-histogram = []
+# The same for the register tier: counts every op the register loop executes,
+# by site and by adjacent pair (`src/regstats.rs`). OFF by default, and then
+# its one call site in the loop is `#[cfg]`-removed. Analysis only:
+# `cargo run --release --example run --features reg-histogram -- file.js`
+# prints the report to stderr (`CHIDORI_REG_DUMP=<file>` writes every site and site pair).
+reg-histogram = []
 # Opt-in mimalloc global allocator for the `run` example binary — an
 # allocator EXPERIMENT knob, not a recommendation. OFF by default, twice
 # over: (a) it's a C library (vendored and built by libmimalloc-sys), and the

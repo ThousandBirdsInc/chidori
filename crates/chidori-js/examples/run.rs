@@ -38,6 +38,8 @@ fn main() {
             e.vm.gc_tracked_live()
         );
     }
+    #[cfg(feature = "reg-histogram")]
+    chidori_js::regstats::report(25);
     match result {
         Ok(v) => {
             for l in e.console() {

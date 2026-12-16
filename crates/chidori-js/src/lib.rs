@@ -59,6 +59,10 @@ pub mod proxy;
 pub mod realm;
 pub mod reg;
 pub mod regexp;
+/// Dynamic register-op frequency instrumentation; present only with the
+/// `reg-histogram` feature.
+#[cfg(feature = "reg-histogram")]
+pub mod regstats;
 pub mod replay;
 pub mod shape;
 pub mod threads;
