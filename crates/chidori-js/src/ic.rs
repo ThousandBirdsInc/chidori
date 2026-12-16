@@ -33,8 +33,8 @@
 use std::rc::Rc;
 
 use crate::bytecode::{
-    ChainIc, ChainLevel, ChainRest, IcCold, IcEntry, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS,
-    IC_WAYS,
+    ChainIc, ChainLevel, ChainRest, IcCold, IcEntry, SetIc, SetIcKind, IC_HINTS, IC_MAX_DEPTH,
+    IC_MAX_FILLS, IC_WAYS,
 };
 use crate::value::{
     dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
@@ -126,7 +126,9 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
 /// The entries are searched in order, and one that answers moves a place
 /// toward the front: a site that sees many receiver shapes (a field read on
 /// every kind of tree node, say) still sees a few of them most of the time,
-/// and those end up being the first ones compared.
+/// and those end up being the first ones compared. A site whose answers
+/// come from deep in the list stops moving them and remembers where each
+/// receiver's entry is instead (see [`later_entries`]).
 #[inline]
 pub(crate) fn chain_lookup(start: &JsObject, ic: &IcEntry) -> ChainHit {
     let Some(cold) = ic.poly() else {
@@ -149,19 +151,60 @@ pub(crate) fn chain_lookup(start: &JsObject, ic: &IcEntry) -> ChainHit {
     later_entries(start, &sb, cold, epoch)
 }
 
+/// The [`crate::bytecode::IcHints`] slot of a receiver: a hash of what an
+/// entry's first level compares (the address of the receiver's shape, or of
+/// the receiver itself in dictionary mode) and of its prototype's address.
+/// The prototype is there because a shape is a key list and says nothing of
+/// the chain behind it: instances of thirty classes that assign the same
+/// fields share one shape, and at a method read each has its own entry.
+#[inline(always)]
+fn hint_slot(start: &JsObject, sb: &ObjectData) -> usize {
+    let pin = match sb.own_shape() {
+        Some(s) => Rc::as_ptr(s) as usize,
+        None => start.ptr_id(),
+    };
+    let proto = sb.proto.map_or(0, |p| p.ptr_id());
+    let mixed = (pin as u64 >> 4) ^ (proto as u64).rotate_left(21);
+    (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (IC_HINTS - 1)
+}
+
+/// A list position past which an answer is worth a hint table.
+const HINT_FROM: usize = 3;
+
 /// [`chain_lookup`] over the entries after the first.
+///
+/// The entry that answered this receiver last time is tried first (see
+/// [`crate::bytecode::IcHints`]); only when it does not answer are the
+/// entries compared in order.
 #[inline]
 fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -> ChainHit {
     let mut chain = cold.chain.borrow_mut();
+    let hints = cold.hints.get();
+    let slot = hint_slot(start, sb);
+    if let Some(e) = hints.and_then(|t| chain.get(t[slot].get() as usize)) {
+        match entry_lookup(e, start, sb, epoch) {
+            ChainHit::Miss => {}
+            hit => return hit,
+        }
+    }
     for (i, e) in chain.iter().enumerate() {
         match entry_lookup(e, start, sb, epoch) {
             ChainHit::Miss => {}
             hit => {
-                match i.checked_sub(1) {
-                    Some(prev) => chain.swap(prev, i),
-                    None => {
-                        if let Some(first) = &mut *cold.chain0.borrow_mut() {
-                            std::mem::swap(first, &mut chain[0]);
+                // With a hint table the entries stay where they are and the
+                // receiver's hint is pointed at this one. Without one, the
+                // entry moves a place toward the front.
+                if let Some(t) = hints {
+                    t[slot].set(i as u8);
+                } else if i >= HINT_FROM {
+                    cold.hints.get_or_init()[slot].set(i as u8);
+                } else {
+                    match i.checked_sub(1) {
+                        Some(prev) => chain.swap(prev, i),
+                        None => {
+                            if let Some(first) = &mut *cold.chain0.borrow_mut() {
+                                std::mem::swap(first, &mut chain[0]);
+                            }
                         }
                     }
                 }
@@ -187,31 +230,47 @@ pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
     let b = o.borrow();
     {
         let first = cold.chain0.borrow();
-        let e = first.as_ref()?;
-        if level_ok(&e.first, o, &b) && !(e.has_dict && e.epoch != dict_epoch()) {
-            match &e.rest {
-                ChainRest::None => return slot_value(&b, e.slot),
-                ChainRest::One(level) => {
-                    if let Some(p) = b.proto {
-                        let pb = p.borrow();
-                        if level_ok(level, &p, &pb) {
-                            return slot_value(&pb, e.slot);
-                        }
-                    }
-                }
-                ChainRest::Many(_) => match entry_lookup(e, o, &b, dict_epoch()) {
-                    ChainHit::Miss => {}
-                    hit => return hit_value(hit),
-                },
-            }
+        if let Some(v) = entry_value(first.as_ref()?, o, &b) {
+            return Some(v);
         }
     }
     later_entry_value(o, &b, cold)
 }
 
-/// The entries after the first, for [`first_entry_value`].
+/// The plain value entry `e` answers a read of `o` (borrowed as `b`) with,
+/// if it does: [`entry_lookup`] with the two short forms checked in place.
+#[inline(always)]
+fn entry_value(e: &ChainIc, o: &JsObject, b: &ObjectData) -> Option<Value> {
+    if level_ok(&e.first, o, b) && !(e.has_dict && e.epoch != dict_epoch()) {
+        match &e.rest {
+            ChainRest::None => return slot_value(b, e.slot),
+            ChainRest::One(level) => {
+                if let Some(p) = b.proto {
+                    let pb = p.borrow();
+                    if level_ok(level, &p, &pb) {
+                        return slot_value(&pb, e.slot);
+                    }
+                }
+            }
+            ChainRest::Many(_) => return hit_value(entry_lookup(e, o, b, dict_epoch())),
+        }
+    }
+    None
+}
+
+/// The entries after the first, for [`first_entry_value`]. At a site that
+/// keeps hints the entry this receiver was answered from last time is read
+/// directly, as the first entry is; anything else is [`later_entries`]'.
 #[inline(never)]
 fn later_entry_value(o: &JsObject, b: &ObjectData, cold: &IcCold) -> Option<Value> {
+    if let Some(hints) = cold.hints.get() {
+        let chain = cold.chain.borrow();
+        if let Some(e) = chain.get(hints[hint_slot(o, b)].get() as usize) {
+            if let Some(v) = entry_value(e, o, b) {
+                return Some(v);
+            }
+        }
+    }
     hit_value(later_entries(o, b, cold, dict_epoch()))
 }
 
@@ -430,6 +489,13 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
             *chain0 = Some(entry);
         } else if chain.len() + 1 < IC_WAYS {
             chain.push(entry);
+        } else if cold.hints.get().is_some() {
+            // Full, and the entries no longer move (see `later_entries`):
+            // they are replaced in turn, so that no receiver is the one
+            // that always loses its entry.
+            let v = cold.victim.get() as usize % chain.len();
+            cold.victim.set(cold.victim.get().wrapping_add(1));
+            chain[v] = entry;
         } else if let Some(last) = chain.last_mut() {
             // Full: hits move entries toward the front, so the last one is
             // the one that has gone longest without answering.

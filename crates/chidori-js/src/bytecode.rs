@@ -374,10 +374,13 @@ pub struct IcCold {
     pub sets: std::cell::RefCell<SetExt>,
     /// Read-side entries after the first.
     pub chain: std::cell::RefCell<Vec<ChainIc>>,
+    /// Where in `chain` each receiver was last found (see [`IcHints`]).
+    pub hints: IcHints,
     /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
     /// site is megamorphic and stops caching.
     pub fills: std::cell::Cell<u16>,
-    /// Next write entry to replace once the list is full.
+    /// Next entry to replace once the list is full: a write entry, or at a
+    /// read site that keeps hints, a read entry.
     pub victim: std::cell::Cell<u8>,
     /// As [`IcEntry::own_id`], for `proto_shape`.
     proto_id: std::cell::Cell<usize>,
@@ -388,6 +391,38 @@ pub struct IcCold {
     own_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
     /// As `own_shape`, for the prototype holder's `proto_slot`.
     proto_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
+}
+
+/// Slots in a site's [`IcHints`] (a power of two).
+pub const IC_HINTS: usize = 256;
+
+/// For a site with several read entries after the first: the position in
+/// [`IcCold::chain`] at which a receiver was last answered, indexed by a
+/// hash of what pins the receiver (its shape, or itself in dictionary
+/// mode). A site that reads one field off thirty kinds of object would
+/// otherwise compare its way through half the list on every read.
+///
+/// A hint only says where to look first. The entry found there is checked
+/// in full like any other, and a hint that is stale, out of range or shared
+/// by two receivers just sends the lookup through the list in order. The
+/// table is allocated the first time an answer is found past the first few
+/// list entries, so a site with a short list never has one.
+#[derive(Default)]
+pub struct IcHints(std::cell::OnceCell<Box<[std::cell::Cell<u8>; IC_HINTS]>>);
+
+impl IcHints {
+    /// The table, if the site has one.
+    #[inline(always)]
+    pub fn get(&self) -> Option<&[std::cell::Cell<u8>; IC_HINTS]> {
+        self.0.get().map(|t| &**t)
+    }
+    /// The table, allocated on first use.
+    #[cold]
+    #[inline(never)]
+    pub fn get_or_init(&self) -> &[std::cell::Cell<u8>; IC_HINTS] {
+        self.0
+            .get_or_init(|| Box::new(std::array::from_fn(|_| std::cell::Cell::new(0))))
+    }
 }
 
 /// The write-side entries of a site: further receiver shapes for in-place
@@ -590,6 +625,9 @@ pub enum SetIcKind {
 const _: () = assert!(std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() == 64);
 const _: () = assert!(std::mem::size_of::<std::cell::RefCell<SetExt>>() == 64);
 const _: () = assert!(std::mem::offset_of!(IcCold, sets) == 64);
+// The hint table's pointer fits in what the alignment padded the record to
+// already.
+const _: () = assert!(std::mem::size_of::<IcCold>() == 256);
 
 impl FuncProto {
     /// Source position (byte offset) recorded for the op at `ip`, or `None`

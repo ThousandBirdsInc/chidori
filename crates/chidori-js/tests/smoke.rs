@@ -611,3 +611,73 @@ fn keyed_writes_that_add_a_property() {
     let expected = r##"6302400;ac;set b 2;ab;9;{"a":1};{"a":7};abc;{"a":2,"b":4,"c":6};5;n;false;é|ключ-длинный-ключ;0;0;set b 2,late 9"##;
     assert_eq!(run(src), expected);
 }
+
+/// One property read site answering for dozens of receivers: many shapes,
+/// one shape under many prototypes (data properties, getters and absent
+/// keys), and entries that stop being true (a method replaced or shadowed,
+/// a prototype swapped, a key deleted, a key appearing on
+/// `Object.prototype`). Expected values are V8's.
+#[test]
+fn property_reads_at_a_site_with_many_shapes() {
+    let src = r##"
+        var out = [];
+        // One read site, forty receiver shapes, visited over and over.
+        function readX(o) { return o.x; }
+        var objs = [];
+        for (var i = 0; i < 40; i++) {
+            var o = {};
+            for (var j = 0; j < i % 8; j++) o["pad" + i + "_" + j] = j;
+            o.x = i;
+            if (i % 3 === 0) o["tail" + i] = 1;
+            objs.push(o);
+        }
+        var sum = 0;
+        for (var r = 0; r < 30; r++) for (var i = 0; i < objs.length; i++) sum += readX(objs[(i * 7 + r) % 40]);
+        out.push(sum);
+        // One shape, many prototypes: the method read is answered per prototype.
+        function Base() {}
+        var classes = [];
+        for (var i = 0; i < 36; i++) {
+            (function (i) {
+                function C() { this.a = 1; this.b = 2; }
+                C.prototype = Object.create(Base.prototype);
+                C.prototype.who = function () { return i; };
+                if (i % 5 === 0) Object.defineProperty(C.prototype, "kind", { get: function () { return "g" + i; } });
+                else if (i % 5 === 1) C.prototype.kind = "d" + i;
+                classes.push(C);
+            })(i);
+        }
+        function who(o) { return o.who(); }
+        function kind(o) { return o.kind; }
+        var insts = classes.map(function (C) { return new C(); });
+        var acc = 0, kinds = "";
+        for (var r = 0; r < 20; r++) for (var i = 0; i < insts.length; i++) acc += who(insts[(i * 5 + r) % 36]);
+        for (var r = 0; r < 3; r++) for (var i = 0; i < insts.length; i++) kinds = kind(insts[i]) + "," + (r === 2 ? kinds : "");
+        out.push(acc, kinds.split(",").slice(0, 8).join("/"));
+        // Changes behind a remembered entry: a method replaced, a property that
+        // starts shadowing, a prototype swapped, a key deleted.
+        classes[3].prototype.who = function () { return 3000; };
+        insts[4].who = function () { return 4000; };
+        Object.setPrototypeOf(insts[5], classes[6].prototype);
+        delete classes[7].prototype.who;
+        Base.prototype.who = function () { return -1; };
+        var after = [];
+        for (var i = 0; i < 9; i++) after.push(who(insts[i]));
+        out.push(after.join());
+        Base.prototype.kind = "base";
+        out.push(kind(insts[2]), kind(insts[0]), kind(insts[1]));
+        // Dictionary-mode receivers and a key that is absent everywhere.
+        function readMissing(o) { return o.missing; }
+        var dicts = [];
+        for (var i = 0; i < 12; i++) { var d = { a: 1, b: 2, c: 3 }; delete d.b; d["n" + i] = i; dicts.push(d); }
+        var missing = 0;
+        for (var r = 0; r < 5; r++) for (var i = 0; i < 40; i++) { if (readMissing(objs[i]) === undefined) missing++; if (readMissing(dicts[i % 12]) === undefined) missing++; }
+        Object.prototype.missing = "found";
+        out.push(missing, readMissing(objs[9]), readMissing(dicts[3]), readX(dicts[0]));
+        delete Object.prototype.missing;
+        out.push(readMissing(objs[9]));
+        out.join(";")
+    "##;
+    let expected = r##"23400;12600;g35/undefined/undefined/undefined/d31/g30/undefined/undefined;0,1,2,3000,4000,6,6,-1,8;base;g0;d1;400;found;found;;"##;
+    assert_eq!(run(src), expected);
+}
