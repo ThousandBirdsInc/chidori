@@ -32,7 +32,9 @@
 //!   that makes a collectable call first *parks* itself in
 //!   `Vm::gc_parked`; the collector only runs when every running frame is
 //!   either parked or is the frame asking for the collection
-//!   (`gc_parked.len() + 1 == gc_running_frames`).
+//!   (`gc_parked.len() + 1 == gc_running_frames`). The register loop runs
+//!   a chain of script calls in one activation: the callers hang off the
+//!   frame it is running (`Frame::caller`) and are traced with it.
 //! * **Native code.** Rust builtins keep handles in locals the collector
 //!   cannot see, so anything a native function calls runs with collection
 //!   blocked (`Vm::gc_block`). The same holds for every call into the
@@ -1329,7 +1331,22 @@ impl Trace for Completion {
 }
 
 impl Trace for Frame {
+    /// The frame and the callers chained beneath it (`Frame::caller`),
+    /// walked in a loop: the chain is as deep as the script's calls.
     fn trace(&self, t: &mut Tracer) {
+        let mut frame = self;
+        loop {
+            frame.trace_own(t);
+            match &frame.caller {
+                Some(caller) => frame = caller,
+                None => break,
+            }
+        }
+    }
+}
+
+impl Frame {
+    fn trace_own(&self, t: &mut Tracer) {
         let Frame {
             func,
             ip: _,
@@ -1356,6 +1373,8 @@ impl Trace for Frame {
             skip_delegation_throw: _,
             lean: _,
             ret_dst: _,
+            // Traced by `Frame::trace`, which walks the chain.
+            caller: _,
             eval_vars,
             priv_env: _,
         } = self;

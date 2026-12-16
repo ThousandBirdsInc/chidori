@@ -164,6 +164,12 @@ pub struct Frame {
     /// the return writes it without looking the op up again. Meaningless
     /// at any other time.
     pub ret_dst: u16,
+    /// The caller this frame's call parked, while the register loop runs
+    /// the frame as that call's callee: the loop keeps the callers of the
+    /// frame it is running as a chain through this field, where the
+    /// collector reaches them from the running (or `gc_parked`) frame at
+    /// its head. `None` at any other time.
+    pub caller: Option<Box<Frame>>,
     /// For functions containing direct `eval`: the object holding sloppy
     /// eval-introduced `var`s (also pushed as the outermost with-scope, so
     /// dynamic name ops and nested closures resolve them). `None` elsewhere.
@@ -418,7 +424,10 @@ pub struct Vm {
     /// microtask drain). Non-zero means VM code, not the embedder, is
     /// allocating.
     pub(crate) gc_entry_depth: u32,
-    /// Interpreter frames currently running on the Rust stack.
+    /// Interpreter frames currently running on the Rust stack, one per
+    /// activation of a frame loop. (The callers a register loop holds on
+    /// its current frame's `Frame::caller` chain are not counted: they
+    /// are reachable from that frame.)
     pub(crate) gc_running_frames: usize,
     /// Running frames that parked themselves across a collectable call so
     /// the collector can trace them. A collection requires every running

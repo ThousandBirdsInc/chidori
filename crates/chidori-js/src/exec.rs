@@ -3741,6 +3741,7 @@ impl Vm {
                 skip_delegation_throw: false,
                 lean: 0,
                 ret_dst: 0,
+                caller: None,
                 eval_vars: None,
                 priv_env: None,
             }),
@@ -5843,14 +5844,15 @@ impl Vm {
 
     /// One activation of this loop runs a whole chain of register-tier
     /// calls: a call to a plain function that has a register program does
-    /// not recurse through Rust. The caller is parked on `gc_parked` (where
-    /// the collector traces it) with its resume point in `ip`, the callee
-    /// becomes the current frame, and its return value or uncaught throw is
-    /// handed back through the same resume prologue an `await` uses.
-    /// `depth` counts the callers this activation has parked.
+    /// not recurse through Rust. The caller is parked on its callee's
+    /// `Frame::caller` (where the collector reaches it from the running
+    /// frame) with its resume point in `ip`, the callee
+    /// becomes the current frame, and when it leaves its return value goes
+    /// to the register the call names; an uncaught throw is handed back
+    /// through the same resume prologue an `await` uses. The frame this
+    /// activation started with is the one without a caller.
     fn run_reg_frame_impl<const COUNTING: bool>(&mut self, mut frame: Box<Frame>) -> Flow {
         use crate::reg::{ROp, RUnary};
-        let mut depth: usize = 0;
         let mut poll: u32 = 0;
         // Registers 0..num_locals are the localized bindings (already sized
         // by `init_frame`); the rest are the canonical operand slots.
@@ -5875,24 +5877,21 @@ impl Vm {
             // Leave the current frame with `$flow`. The outermost frame returns
             // to Rust; an inner one hands its outcome to the caller parked
             // beneath it, doing exactly what the recursive call path does on the
-            // way out (unwind record, trace exit, depth and collector counters).
+            // way out (unwind record, trace exit, call depth).
             macro_rules! done {
                 ($flow:expr) => {{
                     let outcome = $flow;
-                    if depth == 0 {
+                    let Some(caller) = frame.caller.take() else {
                         self.recycle_frame(frame);
                         return outcome;
-                    }
+                    };
                     let token = frame.trace_token;
-                    let caller = self.gc_parked.pop().expect("parked caller frame");
                     let callee = std::mem::replace(&mut frame, caller);
                     if callee.lean != 0 {
                         self.recycle_lean_frame(callee, reg.num_regs as usize);
                     } else {
                         self.recycle_frame(callee);
                     }
-                    self.gc_running_frames -= 1;
-                    depth -= 1;
                     match outcome {
                         Flow::Return(v) => {
                             self.trace_exit(token, false);
@@ -6278,9 +6277,9 @@ impl Vm {
                                 frame.ip = pc!();
                                 frame.ret_dst = $dst;
                                 let caller = std::mem::replace(&mut frame, callee);
-                                self.gc_parked.push(caller);
-                                self.gc_running_frames += 1;
-                                depth += 1;
+                                // The caller hangs off its callee while that runs: a pooled
+                                // or fresh frame has none, so nothing is dropped here.
+                                std::mem::forget(frame.caller.replace(caller));
                                 resumed = false;
                                 if self.gc_due.get() && self.gc_block == 0 {
                                     self.gc_safepoint(&frame);
@@ -6302,9 +6301,9 @@ impl Vm {
                                     frame.ip = pc!();
                                     frame.ret_dst = $dst;
                                     let caller = std::mem::replace(&mut frame, callee);
-                                    self.gc_parked.push(caller);
-                                    self.gc_running_frames += 1;
-                                    depth += 1;
+                                    // The caller hangs off its callee while that runs: a pooled
+                                    // or fresh frame has none, so nothing is dropped here.
+                                    std::mem::forget(frame.caller.replace(caller));
                                     resumed = false;
                                     if self.gc_due.get() && self.gc_block == 0 {
                                         self.gc_safepoint(&frame);
@@ -6336,7 +6335,7 @@ impl Vm {
                     ROp::Mov { dst, src } => wr!(*dst, rd!(*src)),
                     ROp::Await { src, .. } => {
                         let v = rd!(*src);
-                        if depth > 0 {
+                        if frame.caller.is_some() {
                             // Only an async body awaits, and those are never
                             // entered in-loop (`peek_plain_bytecode`).
                             complete!(Completion::Throw(
