@@ -955,12 +955,33 @@ struct Binding {
 
 struct Scope {
     bindings: Vec<Binding>,
+    /// Name -> index in `bindings` of the LAST binding of that name (the one
+    /// a reverse scan finds first). A function or module scope can hold
+    /// hundreds of bindings, and every identifier that resolves past one
+    /// used to scan it.
+    index: std::collections::HashMap<
+        String,
+        u32,
+        std::hash::BuildHasherDefault<crate::fxhash::FxHasher>,
+    >,
     is_function_scope: bool,
     /// `with` nesting depth in effect when this scope was entered. A binding in
     /// a scope at the CURRENT depth has no `with` between it and a reference,
     /// so the inner declarative binding shadows any with-object and compiles to
     /// the static op.
     with_depth: u32,
+}
+
+impl Scope {
+    /// The innermost-declared binding of `name` in this scope.
+    fn find(&self, name: &str) -> Option<&Binding> {
+        self.index.get(name).map(|&i| &self.bindings[i as usize])
+    }
+    fn push(&mut self, b: Binding) {
+        self.index
+            .insert(b.name.clone(), self.bindings.len() as u32);
+        self.bindings.push(b);
+    }
 }
 
 struct LoopCtx {
@@ -1543,6 +1564,7 @@ impl Compiler {
         let with_depth = self.cur_ref().with_depth;
         self.cur().scopes.push(Scope {
             bindings: Vec::new(),
+            index: Default::default(),
             is_function_scope: is_function,
             with_depth,
         });
@@ -1571,17 +1593,13 @@ impl Compiler {
         };
         // If a var binding with this name already exists, reuse it.
         if function_scoped {
-            if let Some(b) = fc.scopes[scope_idx]
-                .bindings
-                .iter()
-                .find(|b| b.name == name)
-            {
+            if let Some(b) = fc.scopes[scope_idx].find(name) {
                 let existing = b.cell;
                 fc.num_cells -= 1; // undo alloc
                 return existing;
             }
         }
-        fc.scopes[scope_idx].bindings.push(Binding {
+        fc.scopes[scope_idx].push(Binding {
             name: name.to_string(),
             cell,
             function_scoped,
@@ -1600,7 +1618,7 @@ impl Compiler {
         let cell = self.cur().alloc_cell();
         let fc = self.cur();
         let scope_idx = fc.scopes.len() - 1;
-        fc.scopes[scope_idx].bindings.push(Binding {
+        fc.scopes[scope_idx].push(Binding {
             name: name.to_string(),
             cell,
             function_scoped: false,
@@ -1650,10 +1668,8 @@ impl Compiler {
     fn binding_is_const(&self, name: &str) -> bool {
         for fi in (0..self.fns.len()).rev() {
             for scope in self.fns[fi].scopes.iter().rev() {
-                for b in scope.bindings.iter().rev() {
-                    if b.name == name {
-                        return b.is_const;
-                    }
+                if let Some(b) = scope.find(name) {
+                    return b.is_const;
                 }
             }
         }
@@ -1665,10 +1681,8 @@ impl Compiler {
     fn binding_is_fn_name(&self, name: &str) -> bool {
         for fi in (0..self.fns.len()).rev() {
             for scope in self.fns[fi].scopes.iter().rev() {
-                for b in scope.bindings.iter().rev() {
-                    if b.name == name {
-                        return b.is_fn_name;
-                    }
+                if let Some(b) = scope.find(name) {
+                    return b.is_fn_name;
                 }
             }
         }
@@ -1699,10 +1713,8 @@ impl Compiler {
     /// `find_cell` without the "arguments object is needed" side effect.
     fn peek_cell(&self, fi: usize, name: &str) -> Option<u32> {
         for scope in self.fns[fi].scopes.iter().rev() {
-            for b in scope.bindings.iter().rev() {
-                if b.name == name {
-                    return Some(b.cell);
-                }
+            if let Some(b) = scope.find(name) {
+                return Some(b.cell);
             }
         }
         None
@@ -1771,7 +1783,7 @@ impl Compiler {
             return false;
         }
         for scope in fc.scopes.iter().rev() {
-            if scope.bindings.iter().any(|b| b.name == name) {
+            if scope.find(name).is_some() {
                 return scope.with_depth != fc.with_depth;
             }
         }
@@ -2892,12 +2904,7 @@ impl Compiler {
     fn current_scope_cell(&self, name: &str) -> Option<u32> {
         let fc = self.fns.last()?;
         let scope = fc.scopes.last()?;
-        scope
-            .bindings
-            .iter()
-            .rev()
-            .find(|b| b.name == name)
-            .map(|b| b.cell)
+        scope.find(name).map(|b| b.cell)
     }
 
     /// Pre-declare the block-scoped lexical bindings (`let`/`const`/`class`, simple
