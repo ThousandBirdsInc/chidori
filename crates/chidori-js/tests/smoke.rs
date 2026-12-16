@@ -877,3 +877,23 @@ c;x abc a
 c;A1C x x;y;05/2024;05/2024;05/2024;05/2024;05/2024;05/2024;a-c-;a+c+;3;a=c=;0;a*cb;true;abc#;flags;a!c!;0;abcb;own"##;
     assert_eq!(run(src), expected);
 }
+
+/// A `typeof` compare in branch position tests the type tag directly, but
+/// only when the `typeof` is what produced the compared value on every path:
+/// a ternary whose other arm jumps in between the two must compare that
+/// arm's own value.
+#[test]
+fn typeof_branch_fusion_stops_at_a_join() {
+    let src = r#"
+        function g() { return "number"; }
+        function a(c, x) { if ((c ? g() : typeof x) === "number") return 1; return 0; }
+        function b(c, x) { if ((c ? typeof x : g()) !== "number") return 1; return 0; }
+        function d(c, x) { return (c || typeof x) === "string" ? "s" : "n"; }
+        function e(x) { if (typeof x === "number") return 1; return 0; }
+        [a(true, "s"), a(false, "s"), a(false, 1), a(true, 1),
+         b(true, "s"), b(false, "s"), b(true, 1), b(false, 1),
+         d("string", 1), d(0, "x"), d(0, 1), d(1, "x"),
+         e(1), e("1")].join(",")
+    "#;
+    assert_eq!(run(src), "1,0,1,1,1,0,0,0,s,s,n,n,1,0");
+}

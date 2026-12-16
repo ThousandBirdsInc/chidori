@@ -1055,6 +1055,10 @@ struct Emitter<'a> {
     /// of window units up to and including the anchor. `None` = the anchor
     /// is the window's last unit.
     anchor_units: Option<u32>,
+    /// `code.len()` at the most recent label: ops before it ran on the
+    /// fall-through path only, so a rewrite that reaches back to an emitted
+    /// op (the `TypeofBr` fusion) must find it at or after this index.
+    label_floor: usize,
 }
 
 /// Register ops that are PURE for budget purposes: no user code, no throw,
@@ -1371,6 +1375,7 @@ pub fn regify(
         costs: Vec::with_capacity(code.len()),
         pending: 0,
         anchor_units: None,
+        label_floor: 0,
     };
     // rpc of each stack ip (branch targets remapped through this at the end).
     let mut rpc_at: Vec<u32> = vec![0; code.len() + 1];
@@ -1401,6 +1406,7 @@ pub fn regify(
                 None => live = false, // label never reached from anywhere
             }
             e.last_def = None;
+            e.label_floor = e.code.len();
         }
         rpc_at[ip as usize] = e.code.len() as u32;
         if !live {
@@ -2797,7 +2803,10 @@ impl Emitter<'_> {
                         // register (`code.last()` — any interleaving
                         // materialization or flush would have emitted a
                         // later op, and a consumed/aliased result would not
-                        // sit here as a Temp). The popped op's charge moves
+                        // sit here as a Temp), with no label between the
+                        // two: a jump landing after the `typeof` brings its
+                        // own value in that register, and the fused branch
+                        // would test the `typeof` operand instead. The popped op's charge moves
                         // to `pending` so the fused branch charges both
                         // stack ops' units before the edge. A literal
                         // outside the eight names (`typeof x === "Number"`)
@@ -2817,6 +2826,7 @@ impl Emitter<'_> {
                         };
                         let p = self.entries.len().wrapping_sub(1);
                         let fusable = tag.is_some()
+                            && self.code.len() > self.label_floor
                             && matches!(self.entries.last(), Some(Entry::Temp))
                             && matches!(
                                 self.code.last(),
