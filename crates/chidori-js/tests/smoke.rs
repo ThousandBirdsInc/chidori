@@ -1097,3 +1097,87 @@ fn sloppy_this_binding() {
          object:[objec,object:[object BigInt],true,true,true,undef,number,global,object,7,true,true"
     );
 }
+
+/// A run of strict compares of one value against constants (a `switch`, or
+/// `x === 1 || x === 2 || ...`) is decided by one table lookup. It must pick
+/// the arm the compares would have picked for a value of every kind: only a
+/// number matches a number case and only a string a string case, `-0`
+/// matches `0`, `NaN` matches nothing, the first of two equal cases wins,
+/// and a jump that lands inside the run starts comparing from there.
+#[test]
+fn compare_runs_decided_by_table() {
+    let src = r#"
+        var calls = 0;
+        var obj = { valueOf: function () { calls++; return 1; }, toString: function () { calls++; return "a"; } };
+        var vals = [0, -0, 1, 2, 3, 4, 7, 255, 256, 300, -1, 1.5, NaN, Infinity, "0", "1", "a", "b", "", "long case label, not stored inline",
+                    true, false, null, undefined, obj, [1], 1n, Symbol.iterator];
+        function sw(x) {
+            switch (x) {
+                case 0: return "zero";
+                case 1: return "one";
+                case 2:
+                case 3: return "two-three";
+                case 1: return "dup";
+                case 255: return "max";
+                case 256: return "over";
+                case -1: return "neg";
+                case 1.5: return "frac";
+                case NaN: return "nan";
+                case "1": return "s1";
+                case "a": return "sa";
+                case "long case label, not stored inline": return "slong";
+                case "": return "empty";
+                default: return "default";
+                case 7: return "after-default";
+            }
+        }
+        function fall(x) {
+            var r = "";
+            switch (x) { case 1: r += "1"; case 2: r += "2"; break; case 3: r += "3"; default: r += "d"; case 4: r += "4"; }
+            return r;
+        }
+        function ors(x) { return x === 1 || x === 2 || x === "a" || x === 300 ? "in" : "out"; }
+        function ands(x) { if (x !== 0 && x !== 1 && x !== "b" && x !== 256) return "none"; return "some"; }
+        function mid(c, x) { if ((c && x === 0) || x === 1 || x === 2 || x === 3) return "y"; return "n"; }
+        function loop(x) { var n = 0; while (x !== 3 && x !== 4 && x !== 5 && n < 10) { x++; n++; } return n; }
+        var out = [];
+        for (var i = 0; i < vals.length; i++) {
+            var v = vals[i];
+            out.push([sw(v), fall(v), ors(v), ands(v), mid(true, v) + mid(false, v), typeof v === "number" ? loop(v) : "-"].join(" "));
+        }
+        out.join("|") + "|" + calls
+    "#;
+    let expected = [
+        "zero d4 out some yn 3",
+        "zero d4 out some yn 3",
+        "one 12 in some yy 2",
+        "two-three 2 in none yy 1",
+        "two-three 3d4 out none yy 0",
+        "default 4 out none nn 0",
+        "after-default d4 out none nn 10",
+        "max d4 out none nn 10",
+        "over d4 out some nn 10",
+        "default d4 in none nn 10",
+        "neg d4 out none nn 4",
+        "frac d4 out none nn 10",
+        "default d4 out none nn 10",
+        "default d4 out none nn 10",
+        "default d4 out none nn -",
+        "s1 d4 out none nn -",
+        "sa d4 in none nn -",
+        "default d4 out some nn -",
+        "empty d4 out none nn -",
+        "slong d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "default d4 out none nn -",
+        "0",
+    ]
+    .join("|");
+    assert_eq!(run(src), expected);
+}

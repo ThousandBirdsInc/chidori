@@ -9,6 +9,32 @@ use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN
 use crate::value::*;
 use crate::vm::*;
 
+/// The outcome of a [`crate::reg::ROp::Switch`] for `v`: the arm of the
+/// first case constant strictly equal to it, or the default. Only a number
+/// can equal a number constant and only a string a string constant.
+#[inline(never)]
+fn switch_arm(t: &crate::reg::SwitchTable, v: &Value, consts: &[Const]) -> crate::reg::SwitchArm {
+    match v {
+        Value::Number(x) => {
+            let i = *x as usize;
+            if i < t.dense.len() && i as f64 == *x {
+                t.dense[i]
+            } else {
+                t.nums
+                    .iter()
+                    .find(|(k, _)| k == x)
+                    .map_or(t.default, |(_, arm)| *arm)
+            }
+        }
+        Value::String(x) => t
+            .strs
+            .iter()
+            .find(|(k, _)| matches!(&consts[*k as usize], Const::String(k) if x == k))
+            .map_or(t.default, |(_, arm)| *arm),
+        _ => t.default,
+    }
+}
+
 /// Any comparison of two Numbers. The loose and strict forms agree on
 /// Numbers, and a NaN operand makes every ordering false, as IEEE compares
 /// already do.
@@ -6867,6 +6893,32 @@ impl Vm {
                         if r == *if_true {
                             jump!(*target);
                         }
+                    }
+                    ROp::Switch { a, table } => {
+                        // The lookup is out of line: this arm adds a call
+                        // and a jump to the loop, not a table walk.
+                        let arm = switch_arm(
+                            &reg.switches[*table as usize],
+                            &regs[*a as usize & RM],
+                            consts,
+                        );
+                        // The compares this op stands for past the first are
+                        // charged here, with the same hard check the loop
+                        // head makes for the first.
+                        if COUNTING && arm.units != 0 {
+                            if let Some(budget) = self.op_budget.as_mut() {
+                                let units = u64::from(arm.units);
+                                if *budget < units {
+                                    *budget = 0;
+                                    self.throw_pos = reg.pos.get(pc!() - 1).copied();
+                                    done!(Flow::Throw(
+                                        self.throw_range("execution budget exceeded")
+                                    ));
+                                }
+                                *budget -= units;
+                            }
+                        }
+                        jump!(arm.target);
                     }
                     ROp::TypeofBr {
                         src,

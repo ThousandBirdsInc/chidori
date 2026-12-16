@@ -184,6 +184,149 @@ pub struct RegProto {
     /// (operand shape into `canon(d)` registers). Empty for kernel-free
     /// functions.
     pub kernel_resume: Box<[(u32, u32)]>,
+    /// Jump tables of the [`ROp::Switch`] ops, indexed by the op's `table`.
+    pub switches: Box<[SwitchTable]>,
+}
+
+/// Where one outcome of a [`ROp::Switch`] goes, and what it costs.
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchArm {
+    /// Absolute index into [`RegProto::code`].
+    pub target: u32,
+    /// Budget units of the compares after the first that the run would
+    /// have executed to get here (the first one's are the `Switch` op's own
+    /// charge in [`RegProto::costs`]).
+    pub units: u32,
+}
+
+/// The jump table of one [`ROp::Switch`]: a run of strict-equality compares
+/// of one register against number and string constants, each branching when
+/// equal. Strict equality with such a constant is only ever true for a
+/// value of the constant's own type, so numbers and strings are looked up
+/// separately; among equal constants the earliest compare wins, as it
+/// would in the run.
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
+pub struct SwitchTable {
+    /// `dense[v]` is the outcome for the integer `v` (`0` covers `-0` too:
+    /// they are strictly equal). A `v` that is no case holds `default`.
+    pub dense: Box<[SwitchArm]>,
+    /// Number constants `dense` does not cover, in compare order.
+    pub nums: Box<[(f64, SwitchArm)]>,
+    /// String constants (const-table indices), in compare order.
+    pub strs: Box<[(u32, SwitchArm)]>,
+    /// No compare matched: the op after the run.
+    pub default: SwitchArm,
+}
+
+/// Shortest run of compares worth a table.
+const SWITCH_MIN: usize = 3;
+/// Integer case constants up to this are looked up by index.
+const SWITCH_DENSE_MAX: f64 = 255.0;
+
+/// The register, constant and target of a compare that branches exactly
+/// when its register strictly equals a number or string constant.
+fn switch_case(op: &ROp, consts: &[crate::bytecode::Const]) -> Option<(u16, u32, u32)> {
+    use crate::bytecode::Const;
+    match op {
+        ROp::CmpBrK {
+            cmp,
+            a,
+            konst,
+            if_true,
+            target,
+        } if matches!(
+            (cmp, if_true),
+            (CmpOp::StrictEq, true) | (CmpOp::StrictNe, false)
+        ) && matches!(
+            consts.get(*konst as usize),
+            Some(Const::Number(_) | Const::String(_))
+        ) =>
+        {
+            Some((*a, *konst, *target))
+        }
+        _ => None,
+    }
+}
+
+/// Replace the first compare of each run of [`SWITCH_MIN`] or more
+/// consecutive [`switch_case`] compares of one register (a `switch`
+/// statement, or `x === 1 || x === 2 || ...`) with a [`ROp::Switch`] that
+/// goes straight to the matching compare's target, or past the run when
+/// none matches. The rest of the run stays where it is, for a jump that
+/// lands inside it.
+///
+/// The compares run nothing and cannot throw, and each reads the same
+/// register, so deciding them together is unobservable. Budget: the op
+/// keeps the first compare's charge as its own, and each outcome carries
+/// the charges of the further compares the run would have executed to
+/// reach it, which the op charges before it jumps — a run that the stack
+/// tier would have abandoned part-way for lack of budget is abandoned here
+/// too, before anything else runs.
+fn build_switches(
+    code: &mut [ROp],
+    costs: &[u32],
+    consts: &[crate::bytecode::Const],
+) -> Vec<SwitchTable> {
+    use crate::bytecode::Const;
+    let mut tables = Vec::new();
+    let mut i = 0;
+    while i < code.len() {
+        let Some((reg, ..)) = switch_case(&code[i], consts) else {
+            i += 1;
+            continue;
+        };
+        let mut n = 1;
+        while matches!(code.get(i + n).and_then(|op| switch_case(op, consts)), Some((r, ..)) if r == reg)
+        {
+            n += 1;
+        }
+        if n < SWITCH_MIN {
+            i += n;
+            continue;
+        }
+        let default = SwitchArm {
+            target: (i + n) as u32,
+            units: costs[i + 1..i + n].iter().sum(),
+        };
+        let mut dense: Vec<SwitchArm> = Vec::new();
+        let mut nums: Vec<(f64, SwitchArm)> = Vec::new();
+        let mut strs: Vec<(u32, SwitchArm)> = Vec::new();
+        for j in 0..n {
+            let (_, konst, target) = switch_case(&code[i + j], consts).expect("in the run");
+            let arm = SwitchArm {
+                target,
+                units: costs[i + 1..=i + j].iter().sum(),
+            };
+            match &consts[konst as usize] {
+                Const::Number(x) if x.fract() == 0.0 && (0.0..=SWITCH_DENSE_MAX).contains(x) => {
+                    let v = *x as usize;
+                    if dense.len() <= v {
+                        dense.resize(v + 1, default);
+                    }
+                    // A repeated constant never gets past its first compare.
+                    if dense[v] == default {
+                        dense[v] = arm;
+                    }
+                }
+                // `x === NaN` is never true.
+                Const::Number(x) if x.is_nan() => {}
+                Const::Number(x) => nums.push((*x, arm)),
+                _ => strs.push((konst, arm)),
+            }
+        }
+        code[i] = ROp::Switch {
+            a: reg,
+            table: tables.len() as u32,
+        };
+        tables.push(SwitchTable {
+            dense: dense.into_boxed_slice(),
+            nums: nums.into_boxed_slice(),
+            strs: strs.into_boxed_slice(),
+            default,
+        });
+        i += n;
+    }
+    tables
 }
 
 /// Bit set on a SOURCE register-index field when the operand is consumed
@@ -543,6 +686,13 @@ pub enum ROp {
         konst: u32,
         if_true: bool,
         target: u32,
+    },
+    /// A run of compares of `a` against constants, decided at once: go to
+    /// the target of the first compare that would have branched, or past
+    /// the run ([`RegProto::switches`], built by `build_switches`).
+    Switch {
+        a: u16,
+        table: u32,
     },
     /// Fused `typeof x ===/!== "<one of the eight typeof names>"` in branch
     /// position — a direct type-tag test replacing the
@@ -1514,7 +1664,10 @@ pub fn regify(
     // The leading argument loads are skipped by a direct call, so they do
     // not count against the function.
     let lean = lean_class(&e.code[direct_args.as_deref().map_or(0, <[u16]>::len)..]);
+    // Last: every pass above reads branch targets off the ops themselves.
+    let switches = build_switches(&mut e.code, &e.costs, consts).into_boxed_slice();
     Some(RegProto {
+        switches,
         direct_units,
         lean,
         code: e.code,

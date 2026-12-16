@@ -275,6 +275,11 @@ const CORPUS: &[&str] = &[
     // Sloppy `this` rebinding in the prologue: global, boxed primitive,
     // object; a strict function and an arrow leave it alone.
     "var G = this; function k() { return this === G ? 'g' : typeof this + Object.prototype.toString.call(this); } function s() { 'use strict'; return typeof this; } function a() { return (() => typeof this)(); } function C(v) { this.v = v; } console.log(k(), k.call(null), k.call(5), k.call('s'), k.call({}), s(), s.call(5), a.call(3), new C(4).v);",
+    // Runs of strict compares against constants (ROp::Switch): a switch
+    // with fallthrough, duplicates, a default in the middle and every kind
+    // of case constant, over a value of every kind; `||`/`&&` chains; a
+    // jump landing inside the run; a loop whose test is the run.
+    "function sw(x) { switch (x) { case 0: return 'zero'; case 1: return 'one'; case 2: case 3: return 'two-three'; case 1: return 'dup'; case 255: return 'max'; case 256: return 'over'; case -1: return 'neg'; case 1.5: return 'frac'; case NaN: return 'nan'; case '1': return 's1'; case 'a': return 'sa'; case '': return 'empty'; default: return 'default'; case 7: return 'after'; } } function fall(x) { var r = ''; switch (x) { case 1: r += '1'; case 2: r += '2'; break; case 3: r += '3'; default: r += 'd'; case 4: r += '4'; } return r; } function ors(x) { return x === 1 || x === 2 || x === 'a' || x === 300 ? 'in' : 'out'; } function ands(x) { if (x !== 0 && x !== 1 && x !== 'b' && x !== 256) return 'none'; return 'some'; } function mid(c, x) { if ((c && x === 0) || x === 1 || x === 2 || x === 3) return 'y'; return 'n'; } function loop(x) { var n = 0; while (x !== 3 && x !== 4 && x !== 5 && n < 10) { x++; n++; } return n; } var calls = 0; var o = { valueOf: function () { calls++; return 1; } }; var vs = [0, -0, 1, 2, 3, 4, 7, 255, 256, 300, -1, 1.5, NaN, '0', '1', 'a', 'b', '', true, null, undefined, o, [1], 1n]; for (var i = 0; i < vs.length; i++) { var v = vs[i]; console.log(sw(v), fall(v), ors(v), ands(v), mid(true, v), mid(false, v), typeof v === 'number' ? loop(v) : '-'); } console.log(calls);",
     // A literal OUTSIDE the eight names stays a generic (false) compare.
     "const w = (v) => typeof v === 'Number' || typeof v === 'numbre'; console.log(w(1), w('Number'));",
     // typeof result flowing into a NON-branch consumer (no fusion: stored,
@@ -561,6 +566,122 @@ fn typeof_branch_budget_sweep() {
         let reg = run_budgeted(&protos[1], k);
         assert_eq!(stack, reg, "budget {k} diverged");
     }
+}
+
+/// A run of compares decided by one table lookup charges, for each
+/// outcome, exactly the compares the stack tier executes to reach it: a
+/// full sweep of every budget from 0 to completion over a switch (matched
+/// early, late, by a string, not at all), an `||` chain and a run entered
+/// in the middle.
+#[test]
+fn compare_run_budget_sweep() {
+    use chidori_js::reg::ROp;
+    let src = r#"
+        function tag(v) { console.log("t:" + v); return v; }
+        function sw(x) {
+            switch (x) {
+                case 0: return tag("zero");
+                case 1: return tag("one");
+                case 2:
+                case 3: return tag("two-three");
+                case "a": return tag("sa");
+                case 300: return tag("big");
+                default: return tag("default");
+            }
+        }
+        function ors(x) { return x === 1 || x === 2 || x === "a" || x === 300 ? tag("in") : tag("out"); }
+        function mid(c, x) { if ((c && x === 0) || x === 1 || x === 2 || x === 3) return tag("y"); return tag("n"); }
+        const vals = [0, 3, "a", 300, null, 1.5, "zz"];
+        for (let i = 0; i < vals.length; i++) {
+            console.log(sw(vals[i]) + ors(vals[i]) + mid(i % 2, vals[i]));
+        }
+    "#;
+    let protos = [
+        Rc::new(compile_script_regs(src, false).expect("compiles")),
+        Rc::new(compile_script_regs(src, true).expect("compiles")),
+    ];
+    let mut tables = 0;
+    walk_protos(&protos[1], &mut |p| {
+        if let Some(reg) = &p.reg {
+            let n = reg
+                .code
+                .iter()
+                .filter(|op| matches!(op, ROp::Switch { .. }))
+                .count();
+            assert_eq!(n, reg.switches.len());
+            tables += n;
+        }
+    });
+    assert_eq!(tables, 3, "each of the three runs is one table");
+    let run_budgeted = |proto: &Rc<FuncProto>, k: u64| {
+        let mut engine = Engine::new();
+        engine.vm.op_budget = Some(k);
+        let func = engine.vm.make_closure(proto.clone(), Vec::new());
+        let res = engine.vm.call(Value::Object(func), Value::Undefined, &[]);
+        let err = match res {
+            Ok(_) => String::new(),
+            Err(e) => engine.vm.error_to_string(&e),
+        };
+        (engine.console().to_vec(), err, engine.vm.op_budget)
+    };
+    let big = 1_000_000u64;
+    let (out, err, left) = run_budgeted(&protos[0], big);
+    assert!(err.is_empty(), "must complete under a large budget: {err}");
+    assert_eq!(out.len(), 7 * 4, "{out:?}");
+    let total = big - left.expect("budget still installed");
+    assert!(total > 50 && total < 10_000, "sane sweep bound: {total}");
+    for k in 0..=total + 2 {
+        let stack = run_budgeted(&protos[0], k);
+        let reg = run_budgeted(&protos[1], k);
+        assert_eq!(stack, reg, "budget {k} diverged");
+    }
+}
+
+/// Two compares are not worth a table, and a loose compare or a compare
+/// against anything but a number or string constant never joins a run.
+#[test]
+fn compare_runs_that_stay_compares() {
+    use chidori_js::reg::ROp;
+    let count = |src: &str| {
+        let proto = compile_script_regs(src, true).expect("compiles");
+        let mut n = 0;
+        walk_protos(&proto, &mut |p| {
+            if let Some(reg) = &p.reg {
+                n += reg
+                    .code
+                    .iter()
+                    .filter(|op| matches!(op, ROp::Switch { .. }))
+                    .count();
+            }
+        });
+        n
+    };
+    let chain = |cmp: &str, ks: [&str; 4]| {
+        format!(
+            "function f(x, y) {{ return x {cmp} {} || x {cmp} {} || x {cmp} {} || x {cmp} {} ? 1 : 0; }}",
+            ks[0], ks[1], ks[2], ks[3]
+        )
+    };
+    // The last compare of an `||` test branches the other way, so four
+    // compares make a run of three.
+    assert_eq!(count(&chain("===", ["1", "2", "3", "4"])), 1);
+    assert_eq!(count(&chain("===", ["'a'", "2", "'c'", "4"])), 1);
+    assert_eq!(
+        count("function f(x) { return x === 1 || x === 2 || x === 3 ? 1 : 0; }"),
+        0
+    );
+    assert_eq!(count(&chain("==", ["1", "2", "3", "4"])), 0);
+    assert_eq!(count(&chain("<", ["1", "2", "3", "4"])), 0);
+    assert_eq!(count(&chain("===", ["true", "false", "null", "void 0"])), 0);
+    assert_eq!(count(&chain("===", ["1n", "2n", "3n", "4n"])), 0);
+    assert_eq!(
+        count("function f(x, y) { return x === 1 || y === 2 || x === 3 || x === 4 ? 1 : 0; }"),
+        0
+    );
+    assert_eq!(
+        count("function f(x) { switch (x) { case 1: return 'a'; case 'b': return 'b'; case 3: return 'c'; } }"),
+        1
+    );
 }
 
 /// Budget differential over the WHOLE corpus at strategic budget values
