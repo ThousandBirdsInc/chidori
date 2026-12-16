@@ -19,6 +19,13 @@ description: "Hidden-class (object shapes) design for the JS engine \u2014 imple
 > slots) and still never demotes. Dictionary mode keeps whole `Property`
 > records.
 >
+> **Update (2026-12-16):** a `delete` no longer always demotes. Deleting one
+> of an object's last few keys moves it to the shape without that key (the
+> keys after it are re-appended, and the result is remembered on the shape
+> it left) and closes the gap in the slots. An object may do this four
+> times; a further delete, or one with a longer tail of keys behind it,
+> demotes as before, so an object used as a map still ends up a dictionary.
+>
 > Original design note (2026-07-06): this answers the question
 > [`js-performance-roadmap.md`](./js-performance-roadmap.md) §3.7 deferred —
 > "revisit with fresh callgrind data; if `get_index_of` still dominates

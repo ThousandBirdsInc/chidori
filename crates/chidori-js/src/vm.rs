@@ -169,10 +169,11 @@ pub struct Frame {
 }
 
 /// Snapshot-time proof that a for-in enumerator's keys all live in the
-/// target's own shape: while the target's shape stays pointer-identical (no
-/// key added — that mints a new shape — and none deleted — that demotes to
-/// dictionary mode), every snapshot key still exists, so `for_in_next` can
-/// skip the per-key prototype-chain liveness walk. `slots[i]` is the
+/// target's own shape: while the target's shape stays pointer-identical (a
+/// shape is an exact key list: adding a key mints a new shape, and deleting
+/// one moves to another shape or to dictionary mode), every snapshot key
+/// still exists, so `for_in_next` can skip the per-key prototype-chain
+/// liveness walk. `slots[i]` is the
 /// target's slot index for `keys[i]`, feeding the [`ForInHint`] that serves
 /// the classic `obj[k]` read in the loop body as a direct slot load.
 pub struct ForInGuard {
@@ -2117,7 +2118,8 @@ impl Vm {
         let mut b = obj.borrow_mut();
         // A reified `props` entry for an index shadows the dense slot; honour its
         // configurable flag and fall through to the ordinary delete below.
-        let has_props_entry = b.own_contains_key(key);
+        let own_configurable = b.own_get(key).map(|p| p.configurable);
+        let has_props_entry = own_configurable.is_some();
         if !has_props_entry {
             if let Internal::Array(arr) = &mut b.internal {
                 if let Some(idx) = key.array_index() {
@@ -2148,9 +2150,9 @@ impl Vm {
                 _ => {}
             }
         }
-        match b.own_get(key) {
-            Some(p) if !p.configurable => Ok(false),
-            Some(_) => {
+        match own_configurable {
+            Some(false) => Ok(false),
+            Some(true) => {
                 b.own_remove(key);
                 // Removing a reified array-index override exposes the stale dense
                 // slot it shadowed; clear it so the deleted index reads as a hole.

@@ -12,8 +12,10 @@
 //!   attributes (writable / enumerable / configurable). Whether a property
 //!   is a data or an accessor property, and its value, live in the
 //!   per-object slots. Changing an attribute moves the object to the shape
-//!   with that attribute changed (same keys, same slots); only key REMOVAL
-//!   (which would shift slot indices) demotes to dictionary mode.
+//!   with that attribute changed (same keys, same slots). Removing one of
+//!   the last few keys moves it to the shape without that key
+//!   ([`Shape::without_slot`]); any other key REMOVAL (which would shift
+//!   the slot indices of a long tail) demotes to dictionary mode.
 //! - Shapes derive purely from program behavior (keys in insertion order):
 //!   no addresses, no RNG, nothing serialized — replay determinism is
 //!   untouched. Shape identity (`Rc::ptr_eq`) is a pure cache-verification
@@ -127,6 +129,13 @@ pub struct Shape {
     /// spares each `for-in` the chain walk, the per-key `array_index`
     /// digit parse, and the plan allocation.
     forin: OnceCell<Option<Rc<[PropertyKey]>>>,
+    /// The last result of [`Shape::without_slot`]: the slot removed and the
+    /// shape that leaves. Held STRONGLY, unlike a transition: objects built
+    /// alike that later drop the same key pass through the result one at a
+    /// time, and it would otherwise be minted (and its key index built)
+    /// again for each. No cycle can form — the result has one key fewer, and
+    /// a shape's ancestors only ever have fewer still.
+    without: RefCell<Option<(u32, Rc<Shape>)>>,
 }
 
 impl std::fmt::Debug for Shape {
@@ -171,6 +180,7 @@ impl Shape {
             index_armed: std::cell::Cell::new(false),
             lacks_to_json: OnceCell::new(),
             forin: OnceCell::new(),
+            without: RefCell::new(None),
             reach: std::cell::Cell::new(0),
         })
     }
@@ -373,6 +383,43 @@ impl Shape {
         out
     }
 
+    /// The shape with the key at `slot` (in range) removed and every later
+    /// key one slot down, in the same order with the same attributes: the
+    /// keys after `slot` are re-appended to the shape before it. Each step
+    /// is memoized like any other transition, and the result is remembered
+    /// here, so objects that drop the same key from the same layout share
+    /// it.
+    pub fn without_slot(self: &Rc<Self>, slot: u32) -> Rc<Shape> {
+        if let Some((s, shape)) = &*self.without.borrow() {
+            if *s == slot {
+                return shape.clone();
+            }
+        }
+        let out = self.without_slot_walk(slot);
+        *self.without.borrow_mut() = Some((slot, out.clone()));
+        out
+    }
+
+    fn without_slot_walk(self: &Rc<Self>, slot: u32) -> Rc<Shape> {
+        let mut tail: Vec<(&PropertyKey, u8)> = Vec::new();
+        let mut cur: &Rc<Shape> = self;
+        while cur.slot > slot {
+            tail.push((&cur.key, cur.flags));
+            match &cur.parent {
+                Some(p) => cur = p,
+                None => break,
+            }
+        }
+        let mut out = match &cur.parent {
+            Some(p) => p.clone(),
+            None => return self.clone(),
+        };
+        for (k, f) in tail.into_iter().rev() {
+            out = out.transition_with(k.clone(), f);
+        }
+        out
+    }
+
     /// The key stored at slot `i` and its attributes, if in range (one walk,
     /// as [`Shape::key_at`]).
     pub fn entry_at(&self, i: u32) -> Option<(&PropertyKey, u8)> {
@@ -471,6 +518,7 @@ impl Shape {
             index_armed: std::cell::Cell::new(false),
             lacks_to_json: OnceCell::new(),
             forin: OnceCell::new(),
+            without: RefCell::new(None),
             reach: std::cell::Cell::new(self.len() as u32 + 1),
         });
         let weak = Rc::downgrade(&child);

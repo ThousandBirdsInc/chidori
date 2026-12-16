@@ -5727,10 +5727,11 @@ impl Vm {
         let idx = frame.enumerators.len() - 1;
         let (keys, cursor, target, guard) = &mut frame.enumerators[idx];
         // Guarded fast path: while the target's shape is pointer-identical
-        // to the snapshot shape, no key was added or deleted since the
-        // snapshot (adds mint a new shape; deletes demote to dictionary
-        // mode), so the key at the cursor is live without walking the
-        // prototype chain. Publishing the (object, key, slot) hint lets the
+        // to the snapshot shape, the target has exactly the snapshot's keys
+        // (an add mints a new shape; a delete moves to another shape or to
+        // dictionary mode, and only re-adding the very key it removed, in
+        // place, leads back), so the key at the cursor is live without
+        // walking the prototype chain. Publishing the (object, key, slot) hint lets the
         // loop body's `obj[k]` read the slot directly (see `elem_get`).
         if let (Some(t), Some(g)) = (&target, &guard) {
             if *cursor < keys.len()

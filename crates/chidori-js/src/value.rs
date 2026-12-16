@@ -1613,8 +1613,9 @@ impl<'a> PropMut<'a> {
 /// holds the [`PropertyKind`] (a value, or an accessor pair) for the key at
 /// chain depth `i` — 16 bytes a property. An attribute change moves the
 /// object to another shape and an accessor is just another slot content, so
-/// neither demotes; the only edges that demote are the order-destroying
-/// ones (`delete`) and integer-key spam (see [`Shape::can_append`]). `Dict`
+/// neither demotes; the only edges that demote are a `delete` that is not
+/// one of an object's first few of a key near the end (see
+/// [`SHAPED_DELETES`]) and integer-key spam (see [`Shape::can_append`]). `Dict`
 /// is a private map of full [`Property`] records,
 /// verbatim: the battle-tested path every demoted object falls back to
 /// (objects never re-promote), and the birth mode for exotics/intrinsics.
@@ -1659,6 +1660,16 @@ impl Default for PropStorage {
         }
     }
 }
+
+/// A delete keeps the object shaped only when at most this many keys follow
+/// the deleted one (they are re-appended to the shape before it).
+const SHAPED_DELETE_TAIL: u32 = 4;
+
+/// Deletes an object may make and stay shaped. One that deletes more is
+/// being used as a map — keys come and go — and moves to a dictionary on
+/// the next, as every delete used to: each key set such an object passes
+/// through would otherwise mint a shape.
+const SHAPED_DELETES: u8 = 4;
 
 /// Chain length up to which shaped iteration steps positions in place
 /// (`key_at` per step: O(len²) parent hops total, ZERO allocation) rather
@@ -1808,6 +1819,9 @@ pub struct ObjectData {
     ic_watched: bool,
     /// Whether the object's ONE property lives in `slot0` (see there).
     one_inline: bool,
+    /// How many properties were deleted while the object stayed shaped (see
+    /// [`SHAPED_DELETES`]). Sits in padding before `internal`.
+    shaped_deletes: u8,
     pub internal: Internal,
     pub proto: Option<JsObject>,
     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
@@ -1856,6 +1870,7 @@ impl ObjectData {
             has_idx_keys: false,
             ic_watched: false,
             one_inline: false,
+            shaped_deletes: 0,
             internal: Internal::Ordinary,
             privates: None,
             slot0: PropertyKind::Data {
@@ -1872,6 +1887,7 @@ impl ObjectData {
             has_idx_keys: false,
             ic_watched: false,
             one_inline: false,
+            shaped_deletes: 0,
             internal,
             privates: None,
             slot0: PropertyKind::Data {
@@ -1894,6 +1910,7 @@ impl ObjectData {
             has_idx_keys: false,
             ic_watched: false,
             one_inline: false,
+            shaped_deletes: 0,
             internal: Internal::Ordinary,
             privates: None,
             slot0: PropertyKind::Data {
@@ -1926,6 +1943,7 @@ impl ObjectData {
             has_idx_keys,
             ic_watched: false,
             one_inline: false,
+            shaped_deletes: 0,
             internal: Internal::Ordinary,
             privates: None,
             slot0: PropertyKind::Data {
@@ -2199,11 +2217,38 @@ impl ObjectData {
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
-        if let PropStorage::Shaped { shape, .. } = &self.props {
-            // Deleting an absent key changes nothing: stay shaped. A hit
-            // shifts the slot indices of everything after it — the one edge
-            // shapes cannot represent — so demote first (docs §3.4).
-            shape.lookup(key)?;
+        if let PropStorage::Shaped { shape, slots } = &mut self.props {
+            // Deleting an absent key changes nothing: stay shaped.
+            let (slot, _, flags) = shape.find(key)?;
+            // One of the last few keys, on an object that has not made a
+            // habit of it: move to the shape without the key (the keys
+            // after it are re-appended) and close the gap in the slots. An
+            // object that sheds the bookkeeping keys a library hung on it,
+            // as it is torn down, stays shaped for the rest of its life.
+            let after = shape.len() as u32 - 1 - slot;
+            if after <= SHAPED_DELETE_TAIL && self.shaped_deletes < SHAPED_DELETES {
+                self.shaped_deletes += 1;
+                let next = shape.without_slot(slot);
+                *shape = next;
+                let kind = if self.one_inline {
+                    self.one_inline = false;
+                    std::mem::replace(
+                        &mut self.slot0,
+                        PropertyKind::Data {
+                            value: Value::Undefined,
+                        },
+                    )
+                } else {
+                    slots.remove(slot as usize)
+                };
+                if self.has_idx_keys {
+                    self.has_idx_keys = self.own_keys_iter().any(|k| k.array_index().is_some());
+                }
+                return Some(Property::from_parts(kind, flags));
+            }
+            // Anything else shifts the slot indices of a long tail, or is
+            // an object used as a map: a private dictionary fits both
+            // better (docs §3.4).
             self.demote();
         }
         let removed = match &mut self.props {
