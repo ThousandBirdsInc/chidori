@@ -1,0 +1,150 @@
+From e8cdd1434b6f72610d83e9aa4ea8fbf3e7033b76 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:39:26 +0000
+Subject: [PATCH] engine: the negation of a constant is decided when the
+ function is translated
+
+Minified code writes true and false as `!0` and `!1`. Each one loaded
+the number into a register and negated it there. The register translator
+now folds `!` of a number, string, boolean, null or undefined constant
+into the boolean it yields, which stays as lazy as a literal: a store or a
+property write takes it directly and a return materializes it once. The
+stack op's budget unit is carried to the next charged op, as for any
+elided load.
+
+Console benchmark: register ops executed 117,737,126 -> 117,262,881;
+instructions 12,958,894,803 -> 12,934,329,039; D1 misses 112,875,088 ->
+113,801,596; LLd misses 17,285,067 -> 17,307,710.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs     | 27 +++++++++++++++
+ crates/chidori-js/tests/reg.rs   |  6 ++++
+ crates/chidori-js/tests/smoke.rs | 58 ++++++++++++++++++++++++++++++++
+ 3 files changed, 91 insertions(+)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 30d32e2..95dd93f 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -3096,6 +3096,33 @@ impl Emitter<'_> {
+     }
+ 
+     fn unary(&mut self, kind: RUnary) {
++        // `!0` and `!1`, the minifier's `true` and `false`: the negation of
++        // a constant is decided here and stays lazy, like the literal it
++        // stands for. Truthiness of a number, string, `null`, `undefined`
++        // or boolean constant runs nothing.
++        if kind == RUnary::Not {
++            let truthy = match self.entries.last() {
++                Some(Entry::True) => Some(true),
++                Some(Entry::False | Entry::Null | Entry::Undef) => Some(false),
++                Some(Entry::K(k)) => match self.consts.get(*k as usize) {
++                    Some(crate::bytecode::Const::Number(n)) => Some(!(*n == 0.0 || n.is_nan())),
++                    Some(crate::bytecode::Const::String(s)) => Some(s.len_utf16() != 0),
++                    Some(crate::bytecode::Const::Bool(b)) => Some(*b),
++                    Some(crate::bytecode::Const::Null | crate::bytecode::Const::Undefined) => {
++                        Some(false)
++                    }
++                    _ => None,
++                },
++                _ => None,
++            };
++            if let Some(truthy) = truthy {
++                self.entries.pop();
++                self.last_def = None;
++                self.entries
++                    .push(if truthy { Entry::False } else { Entry::True });
++                return;
++            }
++        }
+         let src = self.pop_reg_take();
+         let dst = self.dst();
+         self.push_def(ROp::Unary { kind, dst, src });
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index 828cc11..13f355f 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -269,6 +269,12 @@ const CORPUS: &[&str] = &[
+     // A flush before the fused branch (a lazy operand below it), and a
+     // join between the typeof and the compare (must NOT fuse).
+     "function g() { return 'number'; } function fl(a, v) { return [a, 'string' === typeof v ? 1 : 2, typeof v !== 'string' ? 3 : 4].join(''); } function jn(c, x) { if ((c ? g() : typeof x) === 'number') return 1; if ('number' === (c ? typeof x : g())) return 2; return 0; } console.log(fl('a', 's'), fl('b', 1), jn(true, 's'), jn(false, 's'), jn(false, 1), jn(true, 1));",
++    // `!` of a constant (the minifier's `!0`/`!1`) in every position, and a
++    // `!` whose operand comes from a join.
++    "function f(c) { var t = !0, u = !1; var r = [t, u, !'', !'a', !null, !void 0, !0.5, !0n, !!0, !(c ? 0 : 1), !(c && 0)]; if (!0) r.push('a'); if (!1) r.push('b'); r.push(typeof !0, !0 === true, (!0) + 1); return r.join(','); } console.log(f(true), f(false)); function g() { return !0; } function h(o) { o.k = !1; return o.k; } console.log(g(), h({}));",
++    // Sloppy `this` rebinding in the prologue: global, boxed primitive,
++    // object; a strict function and an arrow leave it alone.
++    "var G = this; function k() { return this === G ? 'g' : typeof this + Object.prototype.toString.call(this); } function s() { 'use strict'; return typeof this; } function a() { return (() => typeof this)(); } function C(v) { this.v = v; } console.log(k(), k.call(null), k.call(5), k.call('s'), k.call({}), s(), s.call(5), a.call(3), new C(4).v);",
+     // A literal OUTSIDE the eight names stays a generic (false) compare.
+     "const w = (v) => typeof v === 'Number' || typeof v === 'numbre'; console.log(w(1), w('Number'));",
+     // typeof result flowing into a NON-branch consumer (no fusion: stored,
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 201698e..0d5eec8 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1039,3 +1039,61 @@ fn short_circuit_tests_inside_try() {
+         "both|after|none|c:true|2|1|f1fff|undefined|finonefinfinggg"
+     );
+ }
++
++/// `!` of a constant is decided when the function is compiled; it must
++/// agree with ToBoolean for every kind of constant, in value, branch, store
++/// and argument position, and a `!` whose operand arrives from a join is
++/// still computed at run time.
++#[test]
++fn not_of_a_constant() {
++    let src = r#"
++        function f(c) {
++            var t = !0, u = !1, out = [];
++            out.push(t, u, !"", !"a", !null, !void 0, !0.5, !-0, !0n, !1n, !!0, !!"x", !!!1);
++            if (!0) out.push("a"); else out.push("b");
++            if (!1) out.push("c"); else out.push("d");
++            while (!0) { out.push("w"); break; }
++            out.push(typeof !0, !0 === true, !1 === false, (!0) + 1, String(!1));
++            out.push(!(c ? 0 : 1), !(c && 0), !(c || ""), [!0, !1].join("/"));
++            var o = { k: !0 };
++            o.m = !1;
++            out.push(o.k, o.m);
++            return out.join(",");
++        }
++        function g() { return !0; }
++        function h() { return !1; }
++        [f(true), f(false), g(), h(), typeof g()].join("|")
++    "#;
++    assert_eq!(
++        run(src),
++        "true,false,true,false,true,true,false,true,true,false,false,true,false,a,d,w,boolean,true,true,2,false,true,true,false,true/false,true,false|\
++         true,false,true,false,true,true,false,true,true,false,false,true,false,a,d,w,boolean,true,true,2,false,false,true,true,true/false,true,false|\
++         true|false|boolean"
++    );
++}
++
++/// A sloppy function's `this` is rebound in the local that holds it:
++/// `undefined` and `null` become the global object, a primitive is boxed,
++/// an object stays itself; strict functions and arrows are untouched.
++#[test]
++fn sloppy_this_binding() {
++    let src = r#"
++        var G = this;
++        function kind() { return this === G ? "global" : typeof this + ":" + Object.prototype.toString.call(this); }
++        function twice() { var a = this, b = this; return a === b && (this === G || typeof this === "object"); }
++        function strict() { "use strict"; return this === undefined ? "undef" : typeof this; }
++        function viaArrow() { return (() => this === G ? "global" : typeof this)(); }
++        function Ctor(v) { this.v = v; this.self = this; }
++        var o = { kind: kind };
++        var c = new Ctor(7);
++        [kind(), kind.call(null), kind.call(undefined), kind.call(5), kind.call("s"), kind.call(true),
++         kind.call(Symbol.iterator).slice(0, 13), kind.call(10n), o.kind() === "object:[object Object]",
++         twice(), twice.call(1), strict(), strict.call(5), viaArrow(), viaArrow.call(3),
++         c.v, c.self === c, Ctor.call({}, 1) === undefined].join(",")
++    "#;
++    assert_eq!(
++        run(src),
++        "global,global,global,object:[object Number],object:[object String],object:[object Boolean],\
++         object:[objec,object:[object BigInt],true,true,true,undef,number,global,object,7,true,true"
++    );
++}
+-- 
+2.43.0
+

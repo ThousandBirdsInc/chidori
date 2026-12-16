@@ -1,0 +1,205 @@
+From a0f3871d0b7faf4fea2434c00d5bf8e1eddfd37d Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 08:31:31 +0000
+Subject: [PATCH] engine: a build feature counts the register ops a run
+ executes, by site and by adjacent pair
+
+The existing op histogram covers the stack tier and switches the register
+tier off, so it cannot say what the register loop spends its dispatches on.
+The reg-histogram feature records every op the register loop executes by
+site, with the site before it, and the run example prints the top ops and
+pairs (CHIDORI_REG_DUMP=<file> writes every site and site pair).
+
+Off by default: the module and its one call site are compiled out, and the
+default build is unchanged. On the console benchmark the register loop
+executes 132,531,901 ops (13,420,547,374 instructions, D1 misses
+117,612,654, LLd misses 17,310,207).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/Cargo.toml      |   6 ++
+ crates/chidori-js/examples/run.rs |   2 +
+ crates/chidori-js/src/exec.rs     |   2 +
+ crates/chidori-js/src/lib.rs      |   4 ++
+ crates/chidori-js/src/regstats.rs | 110 ++++++++++++++++++++++++++++++
+ 5 files changed, 124 insertions(+)
+ create mode 100644 crates/chidori-js/src/regstats.rs
+
+diff --git a/crates/chidori-js/Cargo.toml b/crates/chidori-js/Cargo.toml
+index 248deb3..04120b4 100644
+--- a/crates/chidori-js/Cargo.toml
++++ b/crates/chidori-js/Cargo.toml
+@@ -19,6 +19,12 @@ path = "src/lib.rs"
+ # nothing. Enable for analysis only: `cargo run --example opstats --features
+ # op-histogram`. See docs/interpreter-optimization.md (Phase 0).
+ op-histogram = []
++# The same for the register tier: counts every op the register loop executes,
++# by site and by adjacent pair (`src/regstats.rs`). OFF by default, and then
++# its one call site in the loop is `#[cfg]`-removed. Analysis only:
++# `cargo run --release --example run --features reg-histogram -- file.js`
++# prints the report to stderr (`CHIDORI_REG_DUMP=<file>` writes every site and site pair).
++reg-histogram = []
+ # Opt-in mimalloc global allocator for the `run` example binary — an
+ # allocator EXPERIMENT knob, not a recommendation. OFF by default, twice
+ # over: (a) it's a C library (vendored and built by libmimalloc-sys), and the
+diff --git a/crates/chidori-js/examples/run.rs b/crates/chidori-js/examples/run.rs
+index f68c9ef..4d349e2 100644
+--- a/crates/chidori-js/examples/run.rs
++++ b/crates/chidori-js/examples/run.rs
+@@ -38,6 +38,8 @@ fn main() {
+             e.vm.gc_tracked_live()
+         );
+     }
++    #[cfg(feature = "reg-histogram")]
++    chidori_js::regstats::report(25);
+     match result {
+         Ok(v) => {
+             for l in e.console() {
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 54f3dc0..2dec96e 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6205,6 +6205,8 @@ impl Vm {
+                 let Some(op) = ops.next() else {
+                     unreachable!("a register program ends in a return")
+                 };
++                #[cfg(feature = "reg-histogram")]
++                crate::regstats::record(op, &proto.name, pc!() - 1);
+                 // Take-aware operand read: the translator tags a source index
+                 // with `reg::TAKE` when the op consumes a dying stack temp —
+                 // the value MOVES out (no `Rc` round-trip) and the dead slot
+diff --git a/crates/chidori-js/src/lib.rs b/crates/chidori-js/src/lib.rs
+index c998389..9801b51 100644
+--- a/crates/chidori-js/src/lib.rs
++++ b/crates/chidori-js/src/lib.rs
+@@ -59,6 +59,10 @@ pub mod proxy;
+ pub mod realm;
+ pub mod reg;
+ pub mod regexp;
++/// Dynamic register-op frequency instrumentation; present only with the
++/// `reg-histogram` feature.
++#[cfg(feature = "reg-histogram")]
++pub mod regstats;
+ pub mod replay;
+ pub mod shape;
+ pub mod threads;
+diff --git a/crates/chidori-js/src/regstats.rs b/crates/chidori-js/src/regstats.rs
+new file mode 100644
+index 0000000..cf1f645
+--- /dev/null
++++ b/crates/chidori-js/src/regstats.rs
+@@ -0,0 +1,110 @@
++//! Dynamic register-op frequency instrumentation (feature `reg-histogram`).
++//!
++//! Compiled only with the `reg-histogram` Cargo feature; in the default
++//! build neither this module nor its one call site in the register loop
++//! exists. With it on, every op the register loop executes is counted by
++//! SITE (the address of the op in its function's code), together with the
++//! site executed just before it, so a report can rank ops, adjacent op
++//! pairs and (with `CHIDORI_REG_DUMP=<file>`) every site with its operands.
++//!
++//! Pure instrumentation: it reads nothing but the op and never changes what
++//! runs.
++
++use std::cell::RefCell;
++use std::collections::HashMap;
++
++use crate::reg::ROp;
++
++#[derive(Default)]
++struct Hist {
++    total: u64,
++    /// Site address -> (count, variant name, `function@pc: op`).
++    sites: HashMap<usize, (u64, &'static str, String)>,
++    pairs: HashMap<(usize, usize), u64>,
++    prev: usize,
++}
++
++thread_local! {
++    static HIST: RefCell<Hist> = RefCell::new(Hist::default());
++}
++
++fn variant(op: &ROp) -> &'static str {
++    let dbg = format!("{op:?}");
++    let end = dbg
++        .find(|c: char| !(c.is_alphanumeric() || c == '_'))
++        .unwrap_or(dbg.len());
++    Box::leak(dbg[..end].to_string().into_boxed_str())
++}
++
++/// Record one executed register op of function `func` at index `pc`.
++#[inline]
++pub fn record(op: &ROp, func: &str, pc: usize) {
++    let addr = op as *const ROp as usize;
++    HIST.with(|h| {
++        let mut h = h.borrow_mut();
++        h.total += 1;
++        let e = h
++            .sites
++            .entry(addr)
++            .or_insert_with(|| (0, variant(op), format!("{func}@{pc}: {op:?}")));
++        e.0 += 1;
++        let prev = h.prev;
++        if prev != 0 {
++            *h.pairs.entry((prev, addr)).or_insert(0) += 1;
++        }
++        h.prev = addr;
++    });
++}
++
++/// Print the `top` ops and adjacent pairs to stderr.
++pub fn report(top: usize) {
++    HIST.with(|h| {
++        let h = h.borrow();
++        let total = h.total.max(1);
++        let pct = |n: u64| 100.0 * n as f64 / total as f64;
++        eprintln!("== register ops executed: {}", h.total);
++        let mut ops: HashMap<&str, u64> = HashMap::new();
++        for (n, name, _) in h.sites.values() {
++            *ops.entry(name).or_insert(0) += n;
++        }
++        let mut ops: Vec<_> = ops.into_iter().collect();
++        ops.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(b.0)));
++        eprintln!("== top ops");
++        for (name, n) in ops.iter().take(top) {
++            eprintln!("{n:>12} {:>5.1}%  {name}", pct(*n));
++        }
++        let mut pairs: HashMap<(&str, &str), u64> = HashMap::new();
++        for ((a, b), n) in &h.pairs {
++            *pairs.entry((h.sites[a].1, h.sites[b].1)).or_insert(0) += n;
++        }
++        let mut pairs: Vec<_> = pairs.into_iter().collect();
++        pairs.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
++        eprintln!("== top adjacent pairs");
++        for ((a, b), n) in pairs.iter().take(top) {
++            eprintln!("{n:>12} {:>5.1}%  {a} ; {b}", pct(*n));
++        }
++        // `CHIDORI_REG_DUMP=<file>`: every site (`S count text`) and every
++        // site pair (`P count first second`), tab-separated, for offline
++        // analysis.
++        if let Some(path) = std::env::var_os("CHIDORI_REG_DUMP") {
++            let mut out = String::new();
++            let mut sites: Vec<_> = h.sites.values().collect();
++            sites.sort_by(|a, b| b.0.cmp(&a.0).then(a.2.cmp(&b.2)));
++            for (n, _, text) in sites {
++                out.push_str(&format!("S\t{n}\t{text}\n"));
++            }
++            let mut sp: Vec<_> = h
++                .pairs
++                .iter()
++                .map(|((a, b), n)| (*n, &h.sites[a].2, &h.sites[b].2))
++                .collect();
++            sp.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)).then(a.2.cmp(b.2)));
++            for (n, a, b) in sp {
++                out.push_str(&format!("P\t{n}\t{a}\t{b}\n"));
++            }
++            if let Err(e) = std::fs::write(&path, out) {
++                eprintln!("CHIDORI_REG_DUMP: {e}");
++            }
++        }
++    });
++}
+-- 
+2.43.0
+

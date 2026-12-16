@@ -1,0 +1,194 @@
+From bbed9767083a46f31bc9995d80144250031fa7a3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:39:27 +0000
+Subject: [PATCH] engine: replace with a regex no longer re-reads the
+ prototype's attributes or re-hashes the pattern
+
+Two costs on every `str.replace(regex, ...)`:
+
+The check that RegExp.prototype still has its built-in members fetched each
+member as a full property, attributes included. For an object whose members
+were not added by plain assignment, finding the attributes is a walk of its
+shape per member. Only the member's value or accessor functions are compared,
+so the check now reads just those.
+
+The compiled-regex cache was asked twice per call (once for the group names,
+once to match), each time hashing the pattern text. The cache now first
+compares against the regex it returned last.
+
+Measured (callgrind, console-bench/full.js), on top of the previous commit:
+  I refs      13,284,972,432 -> 13,199,693,260  (-85.3M, -0.64%)
+  D1 misses      120,096,096 ->    118,782,868
+  LLd misses      17,418,866 ->     17,429,197
+  Of the total, about 37.5M is this change (own_prop_at -24.5M, hashing
+  -12.0M, compile_cached -3.0M); the rest is heap-layout swing in the
+  shape-indexed tables going back the other way.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ .../chidori-js/src/builtins/regexp_builtin.rs | 13 +++--
+ crates/chidori-js/src/regexp.rs               | 30 +++++++++++
+ crates/chidori-js/tests/smoke.rs              | 51 +++++++++++++++++++
+ 3 files changed, 91 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index a0a28cf..5439330 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -210,8 +210,13 @@ fn pin_pristine(vm: &mut Vm, proto: &JsObject) {
+ /// are accessors and it is their getter. A member that changed kind does not
+ /// count, even if it holds the same function.
+ fn prop_target(prop: PropRef<'_>, pin_index: usize) -> Option<JsObject> {
++    kind_target(prop.kind, pin_index)
++}
++
++/// [`prop_target`] from the property's kind alone, which is all it reads.
++fn kind_target(kind: &PropertyKind, pin_index: usize) -> Option<JsObject> {
+     let accessor = pin_index != 0 && pin_index != PRISTINE_KEYS.len();
+-    match prop.kind {
++    match kind {
+         PropertyKind::Data {
+             value: Value::Object(f),
+             ..
+@@ -253,12 +258,14 @@ fn pristine_last_index(vm: &Vm, rx: &JsObject) -> Option<f64> {
+         return None;
+     }
+     // Same shape as at install: every pinned key still sits at its slot, so
+-    // only the values (and their data/accessor kind) need comparing.
++    // only the values (and their data/accessor kind) need comparing. The
++    // attributes are not read: finding them for a prototype whose members
++    // are not plain assignments is a walk of the shape per member.
+     if let Some((shape, slots)) = &vm.realm.regexp_pristine_shape {
+         let b = proto.borrow();
+         if b.own_shape().is_some_and(|s| Rc::ptr_eq(s, shape)) {
+             for (i, (slot, want)) in slots.iter().zip(pinned).enumerate() {
+-                if !prop_target(b.own_prop_at(*slot as usize)?, i)?.same(want) {
++                if !kind_target(b.own_kind_at(*slot as usize)?, i)?.same(want) {
+                     return None;
+                 }
+             }
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index cafd86a..614bf91 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -97,6 +97,30 @@ pub fn regex_exec(
+ /// (hash + equality), success-only (errors are deterministic and cheap to
+ /// recompute), and bounded by clearing wholesale at a cap.
+ fn compile_cached(pattern: &str, flags: &str) -> Result<std::rc::Rc<Regex>, String> {
++    thread_local! {
++        // The regex asked for last. One `replace` asks twice (the group
++        // names, then the match), and a loop asks for the same one every
++        // time round: two short compares instead of hashing the pattern.
++        static LAST: std::cell::RefCell<Option<std::rc::Rc<Regex>>> =
++            const { std::cell::RefCell::new(None) };
++    }
++    let last = LAST.with(|last| {
++        last.borrow()
++            .as_ref()
++            .filter(|re| *re.pattern == *pattern && *re.flag_text == *flags)
++            .cloned()
++    });
++    if let Some(re) = last {
++        return Ok(re);
++    }
++    let re = compile_cached_slow(pattern, flags)?;
++    LAST.with(|last| *last.borrow_mut() = Some(re.clone()));
++    Ok(re)
++}
++
++/// [`compile_cached`] past its one-entry front: the keyed cache, then the
++/// compiler.
++fn compile_cached_slow(pattern: &str, flags: &str) -> Result<std::rc::Rc<Regex>, String> {
+     const CACHE_CAP: usize = 128;
+     thread_local! {
+         // pattern → the compiled regex for each flag string seen with it.
+@@ -1452,6 +1476,9 @@ fn is_syntax_char(c: char) -> bool {
+ // =========================================================================
+ 
+ struct Regex {
++    /// The pattern and flag strings this was compiled from.
++    pattern: Box<str>,
++    flag_text: Box<str>,
+     root: Node,
+     flags: Flags,
+     group_count: usize,
+@@ -1515,6 +1542,7 @@ type Caps = Vec<Option<(usize, usize)>>;
+ 
+ impl Regex {
+     fn compile(pattern: &str, flags: &str) -> Result<Regex, String> {
++        let flag_text = flags;
+         let flags = Flags::parse(flags)?;
+         let chars: Vec<char> = pattern.chars().collect();
+         let mut parser = Parser::new(&chars, flags.unicode);
+@@ -1529,6 +1557,8 @@ impl Regex {
+             }
+         }
+         Ok(Regex {
++            pattern: pattern.into(),
++            flag_text: flag_text.into(),
+             first: if flags.ignore_case || flags.unicode {
+                 None
+             } else {
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index cf37b03..a9bd111 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -826,3 +826,54 @@ fn native_calls_read_arguments_in_place() {
+         .unwrap();
+     assert_eq!(got, expected);
+ }
++
++#[test]
++fn regexp_replace_checks_the_prototype_and_reuses_the_last_regex() {
++    let src = r##"
++        var out = [];
++        // The same source under different flags, alternating: each is its own regex.
++        var src = "a.c";
++        for (var i = 0; i < 3; i++) {
++            out.push("A1C abc a\nc".replace(new RegExp(src), "x"), "A1C abc a\nc".replace(new RegExp(src, "i"), "x"));
++            out.push("A1C abc a\nc".replace(new RegExp(src, "gs"), "x"), "a.c".replace(new RegExp("a\\.c"), "y"));
++        }
++        // Two patterns alternating, one with named groups, in one loop.
++        for (var j = 0; j < 3; j++) {
++            out.push("2024-05".replace(/(?<y>\d+)-(?<m>\d+)/, "$<m>/$<y>"), "2024-05".replace(/(\d+)-(\d+)/, "$2/$1"));
++        }
++        // replace on a regex whose prototype members are replaced one at a time
++        // must see each replacement, and see it undone.
++        var P = RegExp.prototype, re = /b/g, calls = [];
++        out.push("abcb".replace(re, "-"));
++        var exec = P.exec;
++        P.exec = function (s) { calls.push("exec"); return exec.call(this, s); };
++        out.push("abcb".replace(re, "+"), calls.length);
++        P.exec = exec; calls.length = 0;
++        out.push("abcb".replace(re, "="), calls.length);
++        var gd = Object.getOwnPropertyDescriptor(P, "global");
++        Object.defineProperty(P, "global", { get: function () { calls.push("global"); return false; }, configurable: true });
++        out.push("abcb".replace(re, "*"), calls.length > 0);
++        Object.defineProperty(P, "global", gd); calls.length = 0;
++        // replace reads `flags` to learn whether the regex is global (ES2023).
++        var fd = Object.getOwnPropertyDescriptor(P, "flags");
++        Object.defineProperty(P, "flags", { get: function () { calls.push("flags"); return ""; }, configurable: true });
++        out.push("abcb".replace(re, "#"), calls.join());
++        Object.defineProperty(P, "flags", fd); calls.length = 0;
++        // Same value put back with other attributes: still the built-in behaviour.
++        Object.defineProperty(P, "exec", { value: exec, writable: false, enumerable: true, configurable: true });
++        out.push("abcb".replace(re, "!"), calls.length);
++        Object.defineProperty(P, "exec", { value: exec, writable: true, enumerable: false, configurable: true });
++        // An own property on the regex itself.
++        var own = /b/g; own.exec = function () { calls.push("own"); return null; };
++        out.push("abcb".replace(own, "?"), calls.join());
++        out.join(";")
++    "##;
++    let expected = r##"A1C x a
++c;x abc a
++c;A1C x x;y;A1C x a
++c;x abc a
++c;A1C x x;y;A1C x a
++c;x abc a
++c;A1C x x;y;05/2024;05/2024;05/2024;05/2024;05/2024;05/2024;a-c-;a+c+;3;a=c=;0;a*cb;true;abc#;flags;a!c!;0;abcb;own"##;
++    assert_eq!(run(src), expected);
++}
+-- 
+2.43.0
+

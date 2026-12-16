@@ -1,0 +1,351 @@
+From 97a2be1cd6e194f5b0891e21053db7a4954c7b89 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:29:24 +0000
+Subject: [PATCH] engine: a typeof test with the literal written first is one
+ type-tag branch, in place of the typeof op
+
+Minified code writes `"function" === typeof x`. The register translator
+fused a typeof compare into a single type-tag branch only with the literal
+on the right, so on the console benchmark the fusion never applied: every
+such test built the type name as a string and compared two strings. The
+literal-first form now fuses too.
+
+When nothing has to be flushed before the branch, the branch is written
+over the typeof op and takes the units of the constant load and the
+compare on top of its own, instead of leaving a budget landing op behind.
+A full budget sweep over both operand orders checks the charge against
+the stack tier.
+
+Console benchmark: register ops executed 118,982,838 -> 117,737,126;
+instructions 13,020,554,467 -> 12,958,894,803; D1 misses 115,981,954 ->
+112,875,088; LLd misses 17,353,082 -> 17,285,067.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs   | 163 +++++++++++++++++++--------------
+ crates/chidori-js/tests/reg.rs |  83 +++++++++++++++++
+ 2 files changed, 179 insertions(+), 67 deletions(-)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 887eeb0..30d32e2 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1055,6 +1055,10 @@ struct Emitter<'a> {
+     /// of window units up to and including the anchor. `None` = the anchor
+     /// is the window's last unit.
+     anchor_units: Option<u32>,
++    /// Set by a fusion that rewrote an already-emitted op into the window's
++    /// anchor instead of emitting one (the `TypeofBr` fusion): the index of
++    /// that op, which takes the window's units on top of its own.
++    folded_into: Option<usize>,
+     /// `code.len()` at the most recent label: ops before it ran on the
+     /// fall-through path only, so a rewrite that reaches back to an emitted
+     /// op (the `TypeofBr` fusion) must find it at or after this index.
+@@ -1375,6 +1379,7 @@ pub fn regify(
+         costs: Vec::with_capacity(code.len()),
+         pending: 0,
+         anchor_units: None,
++        folded_into: None,
+         label_floor: 0,
+     };
+     // rpc of each stack ip (branch targets remapped through this at the end).
+@@ -1718,6 +1723,12 @@ impl Emitter<'_> {
+     /// window units re-enter `pending`. An all-pure emission accumulates
+     /// all of its units into `pending` for the next anchor.
+     fn assign_cost(&mut self, start: usize, consumed: u32) {
++        if let Some(i) = self.folded_into.take() {
++            debug_assert_eq!(start, self.code.len(), "a folded window emits nothing");
++            self.costs[i] += self.pending + consumed;
++            self.pending = 0;
++            return;
++        }
+         let anchor_units = self.anchor_units.take().unwrap_or(consumed);
+         for i in start..self.code.len() {
+             if !rop_budget_pure(&self.code[i]) {
+@@ -2794,75 +2805,10 @@ impl Emitter<'_> {
+                 };
+                 match konst {
+                     Some(k) => {
+-                        // `TypeofBr` fusion — the dispatch idiom
+-                        // `typeof x === "number"`. Conditions: an equality
+-                        // compare against a string literal that IS one of
+-                        // the eight typeof names, whose left operand is the
+-                        // Temp defined by the immediately preceding
+-                        // `Unary{Typeof}` into this position's canonical
+-                        // register (`code.last()` — any interleaving
+-                        // materialization or flush would have emitted a
+-                        // later op, and a consumed/aliased result would not
+-                        // sit here as a Temp), with no label between the
+-                        // two: a jump landing after the `typeof` brings its
+-                        // own value in that register, and the fused branch
+-                        // would test the `typeof` operand instead. The popped op's charge moves
+-                        // to `pending` so the fused branch charges both
+-                        // stack ops' units before the edge. A literal
+-                        // outside the eight names (`typeof x === "Number"`)
+-                        // keeps the generic compare — it is reachable but
+-                        // cold.
+-                        let eq_kind = matches!(cmp, CmpOp::StrictEq | CmpOp::Eq);
+-                        let ne_kind = matches!(cmp, CmpOp::StrictNe | CmpOp::Ne);
+-                        let tag = if eq_kind || ne_kind {
+-                            match self.consts.get(k as usize) {
+-                                Some(crate::bytecode::Const::String(s)) => {
+-                                    TypeofTag::of(s.as_str())
+-                                }
+-                                _ => None,
+-                            }
+-                        } else {
+-                            None
+-                        };
+                         let p = self.entries.len().wrapping_sub(1);
+-                        let fusable = tag.is_some()
+-                            && self.code.len() > self.label_floor
+-                            && matches!(self.entries.last(), Some(Entry::Temp))
+-                            && matches!(
+-                                self.code.last(),
+-                                Some(ROp::Unary { kind: RUnary::Typeof, dst, .. })
+-                                    if *dst == self.canon(p)
+-                            );
+-                        if fusable {
+-                            // The fused-away Unary becomes a `Charge`
+-                            // carrying its already-assigned units, so a
+-                            // budgeted run drains at exactly the stack
+-                            // tier's points (deferring the units to the
+-                            // branch would misattribute them across the
+-                            // edge — the sweep differentials catch it).
+-                            let unary_idx = self.code.len() - 1;
+-                            // The fused-away `Unary` read its operand through
+-                            // the take-aware `rd!`, so its `src` may carry
+-                            // [`TAKE`]. `TypeofBr` tests by reference and
+-                            // indexes the field raw, so the bit is stripped
+-                            // here: leaving it on indexed past the register
+-                            // file and panicked. Dropping the take only keeps
+-                            // the dying temp's value alive until its register
+-                            // is rewritten — the branch never needed to own it.
+-                            let src = match self.code[unary_idx] {
+-                                ROp::Unary { src, .. } => src & !TAKE,
+-                                _ => unreachable!("checked above"),
+-                            };
+-                            self.code[unary_idx] = ROp::Charge;
++                        if let Some(tag) = self.typeof_test(*cmp, k, p) {
+                             self.entries.pop();
+-                            self.last_def = None;
+-                            self.flush_all();
+-                            self.push_op(ROp::TypeofBr {
+-                                src,
+-                                tag: tag.expect("checked above"),
+-                                br_on_eq: if eq_kind { if_true } else { !if_true },
+-                                target: *target,
+-                            });
++                            self.typeof_br(tag, *cmp, if_true, *target);
+                         } else {
+                             let a = self.pop_reg();
+                             self.flush_all();
+@@ -2894,6 +2840,15 @@ impl Emitter<'_> {
+                             Entry::K(_) | Entry::Null | Entry::Undef
+                         ) =>
+                     {
++                        // `"function" === typeof x`, as minifiers write it.
++                        let n = self.entries.len();
++                        if let Entry::K(k) = self.entries[n - 2] {
++                            if let Some(tag) = self.typeof_test(*cmp, k, n - 1) {
++                                self.entries.truncate(n - 2);
++                                self.typeof_br(tag, *cmp, if_true, *target);
++                                return Some((true, 1));
++                            }
++                        }
+                         let a = self.pop_reg();
+                         let lazy = self.entries.pop().expect("checked above");
+                         self.last_def = None;
+@@ -3024,6 +2979,80 @@ impl Emitter<'_> {
+         Some((true, 1))
+     }
+ 
++    /// Whether a compare-and-branch of the value at `entries[p]` against
++    /// constant `k` is the dispatch idiom `typeof x === "number"`, and if so
++    /// the type tag to test. Conditions: an equality compare against a
++    /// string literal that IS one of the eight typeof names, whose other
++    /// operand is the Temp defined by the immediately preceding
++    /// `Unary{Typeof}` into this position's canonical register
++    /// (`code.last()` — any interleaving materialization or flush would
++    /// have emitted a later op, and a consumed/aliased result would not sit
++    /// here as a Temp), with no label between the two: a jump landing after
++    /// the `typeof` brings its own value in that register, and the fused
++    /// branch would test the `typeof` operand instead. A literal outside
++    /// the eight names (`typeof x === "Number"`) keeps the generic compare —
++    /// it is reachable but cold.
++    fn typeof_test(&self, cmp: CmpOp, k: u32, p: usize) -> Option<TypeofTag> {
++        if !matches!(
++            cmp,
++            CmpOp::StrictEq | CmpOp::Eq | CmpOp::StrictNe | CmpOp::Ne
++        ) {
++            return None;
++        }
++        let tag = match self.consts.get(k as usize) {
++            Some(crate::bytecode::Const::String(s)) => TypeofTag::of(s.as_str())?,
++            _ => return None,
++        };
++        let fusable = self.code.len() > self.label_floor
++            && matches!(self.entries.get(p), Some(Entry::Temp))
++            && matches!(
++                self.code.last(),
++                Some(ROp::Unary { kind: RUnary::Typeof, dst, .. })
++                    if *dst == self.canon(p)
++            );
++        fusable.then_some(tag)
++    }
++
++    /// Emit the [`ROp::TypeofBr`] that [`Self::typeof_test`] found, in place
++    /// of the `Unary{Typeof}` just emitted and the compare-and-branch being
++    /// translated. The caller has popped the compare's operands.
++    ///
++    /// When the branch needs no flush before it, the `Unary` itself is
++    /// rewritten into the branch: it keeps the units it was charged, and
++    /// takes this window's on top (`folded_into`) — `typeof` and the constant
++    /// load are effect-free, so charging all of them before the branch is
++    /// what the stack tier does. Otherwise the `Unary` becomes a `Charge`
++    /// carrying its units where they were, and the branch follows the flush.
++    fn typeof_br(&mut self, tag: TypeofTag, cmp: CmpOp, if_true: bool, target: u32) {
++        let eq_kind = matches!(cmp, CmpOp::StrictEq | CmpOp::Eq);
++        let unary_idx = self.code.len() - 1;
++        // The fused-away `Unary` read its operand through the take-aware
++        // `rd!`, so its `src` may carry [`TAKE`]. `TypeofBr` tests by
++        // reference and indexes the field raw, so the bit is stripped here:
++        // leaving it on indexed past the register file and panicked.
++        // Dropping the take only keeps the dying temp's value alive until
++        // its register is rewritten — the branch never needed to own it.
++        let src = match self.code[unary_idx] {
++            ROp::Unary { src, .. } => src & !TAKE,
++            _ => unreachable!("typeof_test matched it"),
++        };
++        let br = ROp::TypeofBr {
++            src,
++            tag,
++            br_on_eq: if eq_kind { if_true } else { !if_true },
++            target,
++        };
++        self.last_def = None;
++        if self.entries.iter().all(|e| *e == Entry::Temp) {
++            self.code[unary_idx] = br;
++            self.folded_into = Some(unary_idx);
++        } else {
++            self.code[unary_idx] = ROp::Charge;
++            self.flush_all();
++            self.push_op(br);
++        }
++    }
++
+     fn add(&mut self) {
+         // K-fold a lazy-const right operand into the AddK form.
+         if let Some(Entry::K(k)) = self.entries.last() {
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index da772eb..828cc11 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -263,6 +263,12 @@ const CORPUS: &[&str] = &[
+     // Negated and loose forms; literal on the left is NOT the fused shape
+     // (Typeof lands as the K-fold operand) — must still agree.
+     "const nn = (v) => typeof v !== 'number'; const lo = (v) => typeof v == 'string'; console.log(nn(1), nn('a'), lo('a'), lo(1), 'number' === typeof 5, 'x' === typeof 5);",
++    // The literal on the left in branch position, every tag, both
++    // polarities, loose and strict, over a local and over a dying temp.
++    "function id(x) { return x; } function tl(v) { var r = ''; if ('number' === typeof v) r += 'n'; if ('string' == typeof v) r += 's'; if ('boolean' !== typeof v) r += 'B'; if ('undefined' != typeof v) r += 'U'; if ('object' === typeof id(v)) r += 'o'; if ('function' === typeof id(v)) r += 'f'; if ('symbol' === typeof v) r += 'y'; if ('bigint' !== typeof id(v)) r += 'G'; return r; } console.log([1, 's', true, undefined, null, {}, tl, Symbol.iterator, 10n].map(tl).join(' '));",
++    // A flush before the fused branch (a lazy operand below it), and a
++    // join between the typeof and the compare (must NOT fuse).
++    "function g() { return 'number'; } function fl(a, v) { return [a, 'string' === typeof v ? 1 : 2, typeof v !== 'string' ? 3 : 4].join(''); } function jn(c, x) { if ((c ? g() : typeof x) === 'number') return 1; if ('number' === (c ? typeof x : g())) return 2; return 0; } console.log(fl('a', 's'), fl('b', 1), jn(true, 's'), jn(false, 's'), jn(false, 1), jn(true, 1));",
+     // A literal OUTSIDE the eight names stays a generic (false) compare.
+     "const w = (v) => typeof v === 'Number' || typeof v === 'numbre'; console.log(w(1), w('Number'));",
+     // typeof result flowing into a NON-branch consumer (no fusion: stored,
+@@ -506,6 +512,51 @@ fn op_budget_sweep_differential() {
+     }
+ }
+ 
++/// The fused typeof branch charges what the stack tier charges for the
++/// `typeof`, the constant and the compare-and-branch, at the same point: a
++/// full sweep of every budget from 0 to completion over both operand orders,
++/// a branch that needs a flush before it, and a join between the `typeof`
++/// and the compare (where the fusion must not apply).
++#[test]
++fn typeof_branch_budget_sweep() {
++    let src = r#"
++        function tag(v) { console.log("t:" + v); return v; }
++        function a(v) { if (typeof v === "number") return "n"; if ("string" === typeof v) return "s"; return "?"; }
++        function b(v, w) { return tag(w) + ("function" !== typeof v ? "x" : "f") + (typeof tag(v) == "object" ? "o" : "p"); }
++        function c(k, v) { if ((k ? tag("number") : typeof v) === "number") return 1; return 0; }
++        const vals = [1, "s", null, tag, undefined];
++        for (let i = 0; i < vals.length; i++) {
++            console.log(a(vals[i]) + b(vals[i], i) + c(i % 2, vals[i]));
++        }
++    "#;
++    let protos = [
++        Rc::new(compile_script_regs(src, false).expect("compiles")),
++        Rc::new(compile_script_regs(src, true).expect("compiles")),
++    ];
++    let run_budgeted = |proto: &Rc<FuncProto>, k: u64| {
++        let mut engine = Engine::new();
++        engine.vm.op_budget = Some(k);
++        let func = engine.vm.make_closure(proto.clone(), Vec::new());
++        let res = engine.vm.call(Value::Object(func), Value::Undefined, &[]);
++        let err = match res {
++            Ok(_) => String::new(),
++            Err(e) => engine.vm.error_to_string(&e),
++        };
++        (engine.console().to_vec(), err, engine.vm.op_budget)
++    };
++    let big = 1_000_000u64;
++    let (out, err, left) = run_budgeted(&protos[0], big);
++    assert!(err.is_empty(), "must complete under a large budget: {err}");
++    assert_eq!(out.len(), 5 + 5 * 2 + 2, "{out:?}");
++    let total = big - left.expect("budget still installed");
++    assert!(total > 50 && total < 10_000, "sane sweep bound: {total}");
++    for k in 0..=total + 2 {
++        let stack = run_budgeted(&protos[0], k);
++        let reg = run_budgeted(&protos[1], k);
++        assert_eq!(stack, reg, "budget {k} diverged");
++    }
++}
++
+ /// Budget differential over the WHOLE corpus at strategic budget values
+ /// (start, midpoints, and the exhaustion/completion boundary): every
+ /// translated op shape must charge exactly. A full 0..=total sweep per
+@@ -593,6 +644,38 @@ fn typeof_branches_fuse() {
+         0,
+         "non-typeof-name literals must stay generic"
+     );
++    // The literal written first, as minifiers emit it, fuses the same way;
++    // and with nothing to flush before the branch, the branch stands where
++    // the `typeof` op stood, with no budget landing left behind.
++    let proto = compile_script_regs(
++        "function m(v) { if ('function' === typeof v) return 1; if ('object' != typeof v) return 2; return 3; }",
++        true,
++    )
++    .expect("compiles");
++    assert_eq!(
++        count_ops(&proto, &|op| matches!(op, ROp::TypeofBr { .. })),
++        2,
++        "a typeof compare with the literal on the left must fuse"
++    );
++    assert_eq!(
++        count_ops(&proto, &|op| matches!(
++            op,
++            ROp::Charge | ROp::Unary { .. } | ROp::CmpBrK { .. }
++        )),
++        0,
++        "the fused branch replaces the typeof op outright"
++    );
++    // An ordering compare is not a type test, on either side.
++    let proto = compile_script_regs(
++        "function o(v) { if ('number' < typeof v) return 1; if (typeof v >= 'object') return 2; return 3; }",
++        true,
++    )
++    .expect("compiles");
++    assert_eq!(
++        count_ops(&proto, &|op| matches!(op, ROp::TypeofBr { .. })),
++        0,
++        "ordering compares against a typeof name stay generic"
++    );
+     // The operand is a DYING TEMP (a call result), not a local: the
+     // fused-away `Unary` read it through the take-aware `rd!`, so its `src`
+     // carried `TAKE`. `TypeofBr` tests by reference and indexes the field
+-- 
+2.43.0
+

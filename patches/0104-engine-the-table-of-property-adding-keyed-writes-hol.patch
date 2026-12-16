@@ -1,0 +1,135 @@
+From 9723818a760de0ff79d0143ebd9a76f97ac7ea0f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 08:35:19 +0000
+Subject: [PATCH] engine: the table of property-adding keyed writes holds 1024
+ transitions, not 256
+
+`props[name] = value` on a plain object that lacks `name` is served from a
+per-VM table of shape transitions, found by the receiver's shape and the key.
+The table is direct-mapped, so two transitions that share an index evict each
+other every time, and a write that misses does the whole ordinary assignment
+and re-walks the prototype chain to record itself again. With 256 entries the
+UI benchmark's copy loops missed 76,137 times against 335,349 hits; the misses
+alone cost about 127M instructions. With 1024 entries about 3,000 writes miss.
+
+The index took the top 8 bits of the hash whatever the table size; it now
+takes as many bits as the size needs.
+
+Measured (callgrind, console-bench/full.js):
+  I refs      13,528,521,647 -> 13,420,744,047  (-107.8M, -0.80%)
+  D1 misses      118,431,811 ->    119,166,417
+  LLd misses      17,393,216 ->     17,385,027
+  keyed_add_fill self 15.2M -> 0.6M, and with it the Shape::find,
+  set_prop_mode, set_add_plan and own_insert work under it.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/ic.rs      | 12 ++++--
+ crates/chidori-js/tests/smoke.rs | 63 ++++++++++++++++++++++++++++++++
+ 2 files changed, 72 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 7dbed11..9683b7a 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -361,8 +361,13 @@ pub(crate) struct KeyedAdd {
+     epoch: u64,
+ }
+ 
+-/// Entries in the keyed-add table (a power of two).
+-const KEYED_ADDS: usize = 256;
++/// Entries in the keyed-add table (a power of two). An entry is found by
++/// shape and key alone, so two transitions that land on one index evict
++/// each other on every write, and each eviction is a full `[[Set]]` plus a
++/// walk of the prototype chain. The copy loops of a UI render keep a few
++/// hundred transitions live at once; at 256 entries they collided often
++/// enough that one write in five took that path.
++const KEYED_ADDS: usize = 1024;
+ 
+ /// The table index for a write of `key` to an object at `shape`: the shape's
+ /// address mixed with the key's length and its first and last bytes — cheap,
+@@ -380,7 +385,8 @@ fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
+         }
+     }
+     h ^= (Rc::as_ptr(shape) as usize as u64) >> 4;
+-    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (KEYED_ADDS - 1)
++    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - KEYED_ADDS.trailing_zeros())) as usize
++        & (KEYED_ADDS - 1)
+ }
+ 
+ fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index e070f90..7107077 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -548,3 +548,66 @@ fn equality_and_typeof_by_kind() {
+     .join("\n");
+     assert_eq!(run(src), expected);
+ }
++
++/// `dst[name] = value` adding the property, served from the VM's table of
++/// shape transitions: far more transitions than the table holds, and the
++/// receivers a remembered append must not be used for (a setter or a
++/// read-only property up the chain, a non-extensible or frozen object, a
++/// proxy, an array, symbol and non-ASCII keys, a prototype that changes
++/// afterwards). Expected values are V8's.
++#[test]
++fn keyed_writes_that_add_a_property() {
++    let src = r##"
++        var out = [];
++        // Many more (shape, key) pairs than the table has entries: 40 key sets of
++        // 40 keys, copied twice over.
++        var total = 0;
++        for (var round = 0; round < 2; round++) {
++            for (var s = 0; s < 40; s++) {
++                var src = {};
++                for (var k = 0; k < 40; k++) src["k" + ((s * 7 + k * 3) % 97)] = s * 100 + k;
++                var dst = {};
++                for (var name in src) dst[name] = src[name];
++                var names = Object.keys(dst);
++                if (names.join() !== Object.keys(src).join()) out.push("order " + s);
++                for (var i = 0; i < names.length; i++) total += dst[names[i]];
++            }
++        }
++        out.push(total);
++        // The same copy loop meeting receivers the cached append must not serve.
++        function copy(dst, src) { for (var name in src) dst[name] = src[name]; return dst; }
++        var src = { a: 1, b: 2, c: 3 };
++        for (var i = 0; i < 5; i++) copy({}, src);
++        var hits = [];
++        var withSetter = Object.create({ set b(v) { hits.push("set b " + v); } });
++        copy(withSetter, src);
++        out.push(Object.keys(withSetter).join(""), hits.join());
++        var readOnly = Object.create(Object.defineProperty({}, "c", { value: 9, writable: false }));
++        copy(readOnly, src);
++        out.push(Object.keys(readOnly).join(""), readOnly.c);
++        var sealed = Object.preventExtensions({ a: 0 });
++        copy(sealed, src);
++        out.push(JSON.stringify(sealed));
++        var frozenKey = Object.freeze({ a: 7 });
++        copy(frozenKey, src);
++        out.push(JSON.stringify(frozenKey));
++        var log = [];
++        var proxy = new Proxy({}, { set: function (t, k, v) { log.push(k); t[k] = v * 2; return true; } });
++        copy(proxy, src);
++        out.push(log.join(""), JSON.stringify(proxy));
++        var arr = copy([], { 0: "x", 2: "z", length: 5, name: "n" });
++        out.push(arr.length, arr.name, 1 in arr);
++        var sym = Symbol("s"), bySym = {};
++        bySym[sym] = 1; bySym["é"] = 2; bySym["ключ-длинный-ключ"] = 3;
++        out.push(Object.keys(copy({}, bySym)).join("|"), Object.getOwnPropertySymbols(copy({}, bySym)).length);
++        // A prototype that gains a setter after the append was cached.
++        var proto = {}, kids = [];
++        for (var i = 0; i < 4; i++) { var kid = Object.create(proto); kid["late"] = i; kids.push(kid); }
++        Object.defineProperty(proto, "late", { set: function (v) { hits.push("late " + v); } });
++        var kid = Object.create(proto); kid["late"] = 9;
++        out.push(Object.keys(kid).length, hits.join());
++        out.join(";")
++    "##;
++    let expected = r##"6302400;ac;set b 2;ab;9;{"a":1};{"a":7};abc;{"a":2,"b":4,"c":6};5;n;false;é|ключ-длинный-ключ;0;0;set b 2,late 9"##;
++    assert_eq!(run(src), expected);
++}
+-- 
+2.43.0
+

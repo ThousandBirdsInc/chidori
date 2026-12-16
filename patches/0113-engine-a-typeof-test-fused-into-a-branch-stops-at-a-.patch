@@ -1,0 +1,105 @@
+From 8e37b33c2de2cfcd55d80032ec5940d51bce9285 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 08:31:31 +0000
+Subject: [PATCH] engine: a typeof test fused into a branch stops at a join
+ between the two
+
+The register translator turns `typeof x === "number"` in branch position
+into one type-tag test of x. It looked only at the last op it had emitted,
+so when a jump landed between the typeof and the compare, as in
+`(c ? g() : typeof x) === "number"`, the path that came from g() tested
+the type of x instead of comparing g()'s result: the function returned 0
+where it must return 1. The fusion now requires that no label lies between
+the typeof and the branch.
+
+No change to the benchmark's op count or instruction count.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs     | 12 +++++++++++-
+ crates/chidori-js/tests/smoke.rs | 20 ++++++++++++++++++++
+ 2 files changed, 31 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index fda3684..887eeb0 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1055,6 +1055,10 @@ struct Emitter<'a> {
+     /// of window units up to and including the anchor. `None` = the anchor
+     /// is the window's last unit.
+     anchor_units: Option<u32>,
++    /// `code.len()` at the most recent label: ops before it ran on the
++    /// fall-through path only, so a rewrite that reaches back to an emitted
++    /// op (the `TypeofBr` fusion) must find it at or after this index.
++    label_floor: usize,
+ }
+ 
+ /// Register ops that are PURE for budget purposes: no user code, no throw,
+@@ -1371,6 +1375,7 @@ pub fn regify(
+         costs: Vec::with_capacity(code.len()),
+         pending: 0,
+         anchor_units: None,
++        label_floor: 0,
+     };
+     // rpc of each stack ip (branch targets remapped through this at the end).
+     let mut rpc_at: Vec<u32> = vec![0; code.len() + 1];
+@@ -1401,6 +1406,7 @@ pub fn regify(
+                 None => live = false, // label never reached from anywhere
+             }
+             e.last_def = None;
++            e.label_floor = e.code.len();
+         }
+         rpc_at[ip as usize] = e.code.len() as u32;
+         if !live {
+@@ -2797,7 +2803,10 @@ impl Emitter<'_> {
+                         // register (`code.last()` — any interleaving
+                         // materialization or flush would have emitted a
+                         // later op, and a consumed/aliased result would not
+-                        // sit here as a Temp). The popped op's charge moves
++                        // sit here as a Temp), with no label between the
++                        // two: a jump landing after the `typeof` brings its
++                        // own value in that register, and the fused branch
++                        // would test the `typeof` operand instead. The popped op's charge moves
+                         // to `pending` so the fused branch charges both
+                         // stack ops' units before the edge. A literal
+                         // outside the eight names (`typeof x === "Number"`)
+@@ -2817,6 +2826,7 @@ impl Emitter<'_> {
+                         };
+                         let p = self.entries.len().wrapping_sub(1);
+                         let fusable = tag.is_some()
++                            && self.code.len() > self.label_floor
+                             && matches!(self.entries.last(), Some(Entry::Temp))
+                             && matches!(
+                                 self.code.last(),
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index a9bd111..74d0f93 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -877,3 +877,23 @@ c;x abc a
+ c;A1C x x;y;05/2024;05/2024;05/2024;05/2024;05/2024;05/2024;a-c-;a+c+;3;a=c=;0;a*cb;true;abc#;flags;a!c!;0;abcb;own"##;
+     assert_eq!(run(src), expected);
+ }
++
++/// A `typeof` compare in branch position tests the type tag directly, but
++/// only when the `typeof` is what produced the compared value on every path:
++/// a ternary whose other arm jumps in between the two must compare that
++/// arm's own value.
++#[test]
++fn typeof_branch_fusion_stops_at_a_join() {
++    let src = r#"
++        function g() { return "number"; }
++        function a(c, x) { if ((c ? g() : typeof x) === "number") return 1; return 0; }
++        function b(c, x) { if ((c ? typeof x : g()) !== "number") return 1; return 0; }
++        function d(c, x) { return (c || typeof x) === "string" ? "s" : "n"; }
++        function e(x) { if (typeof x === "number") return 1; return 0; }
++        [a(true, "s"), a(false, "s"), a(false, 1), a(true, 1),
++         b(true, "s"), b(false, "s"), b(true, 1), b(false, 1),
++         d("string", 1), d(0, "x"), d(0, 1), d(1, "x"),
++         e(1), e("1")].join(",")
++    "#;
++    assert_eq!(run(src), "1,0,1,1,1,0,0,0,s,s,n,n,1,0");
++}
+-- 
+2.43.0
+

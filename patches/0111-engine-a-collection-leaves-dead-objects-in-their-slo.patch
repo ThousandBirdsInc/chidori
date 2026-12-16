@@ -1,0 +1,525 @@
+From 3404771046f7e1c91b7a28301f0248a72c17e72e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:13:01 +0000
+Subject: [PATCH] engine: a collection leaves dead objects in their slots, torn
+ down in batches as the slots come up for reuse
+
+The sweep used to tear down every dead object on the spot: one more cold
+read of each object and its property buffer, and one burst of frees per
+collection that the allocator answered by coalescing the lot, only to
+carve it up again for the objects allocated next.
+
+A dead plain object, array or script function now stays in its free slot.
+When the allocator reaches the first such slot it tears down that object
+and the 255 that follow it on the free list in one loop, so the slots are
+in the cache when the next allocations write them, and each property
+buffer (2 to 32 slots) goes to a small per-thread store by capacity (256
+of each at most) that the next object literal, closure or growing object
+takes its buffer from. What is not reused is torn down when the VM comes
+to rest (the job queue is drained), at an explicit `collect_garbage`, when
+the VM is dropped, and at the latest by the next collection. A native
+function (its captures are roots) and every other kind of object are torn
+down by the sweep as before, and so is everything under
+CHIDORI_GC_STRESS. The sweep also files freed slots straight onto the
+free list, without a second list to grow and append.
+
+On the console benchmark (callgrind, D1 48K/12/64, LL 2M/16/64):
+  I refs      13,423.9M -> 13,377.8M  (-0.34%)
+  D1 misses     117.42M ->   116.53M  (-0.8%)
+  LLd misses     17.13M ->    15.08M  (-11.9%)
+  peak memory (10 ms samples): 96 MB -> 94 MB
+
+Processor time does not follow the simulated misses here. In one binary
+with the teardown switchable (31 alternating runs each, shared machine):
+tearing down at the sweep 1844 ms median, one object per allocation
+1905 ms (+3%), batches of 256 1855 ms, batches of 1024 1867 ms. The
+batch is what keeps this from being a slowdown; it is no faster than the
+old sweep in time.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    |   2 +-
+ crates/chidori-js/src/gc.rs      | 189 ++++++++++++++++++++++++-------
+ crates/chidori-js/src/promise.rs |   5 +
+ crates/chidori-js/src/value.rs   | 123 +++++++++++++++++---
+ crates/chidori-js/src/vm.rs      |   2 +-
+ 5 files changed, 267 insertions(+), 54 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 3ffae4e..54f3dc0 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -9984,7 +9984,7 @@ impl Vm {
+                 | FuncKind::AsyncGeneratorMethod
+         );
+         let has_prototype = ctor_like || generator_like;
+-        let mut slots = Vec::with_capacity(2 + usize::from(has_prototype));
++        let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
+         slots.push(hidden(Value::Number(length as f64)));
+         slots.push(hidden(Value::str(&name)));
+         // A CLASS constructor's `prototype` is read-only (spec
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 5558462..e9e9423 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -79,6 +79,12 @@ pub(crate) const GC_AUTO_FLOOR: usize = 8192;
+ /// this rises, and the heap's high-water mark rises with it.
+ const GC_GROWTH: usize = 2;
+ 
++/// How many dead objects left in free slots are torn down at a time, as
++/// the first of them is about to be reused. Enough of them that the
++/// processor overlaps their reads; few enough that what the batch touched
++/// is still in the cache when the last of its slots is given out.
++const TEARDOWN_BATCH: usize = 256;
++
+ /// Slots allocated at a time when the free lists are empty.
+ const CHUNK: usize = 256;
+ 
+@@ -176,8 +182,14 @@ fn next_heap_id() -> u32 {
+ pub(crate) struct HeapLists {
+     /// Every object this VM owns.
+     objects: Vec<JsObject>,
+-    /// Free slots ready for allocation.
++    /// Free slots ready for allocation, taken from the end. A slot here
++    /// may still hold what its last object left behind (see `stale`).
+     free: Vec<&'static GcBox>,
++    /// The part of `free` whose slots still hold the contents of the dead
++    /// objects they were reclaimed from: the last collection left those to
++    /// be torn down, from the end, as the allocator reaches them
++    /// (`Vm::tear_down_batch`), or by `Vm::purge_stale`.
++    stale: std::ops::Range<usize>,
+     /// Stress mode only: reclaimed slots that are never reused, so a stale
+     /// handle is caught by the liveness assertion instead of silently
+     /// observing a new object.
+@@ -480,26 +492,67 @@ impl Vm {
+     /// funnel here.
+     #[inline]
+     pub fn alloc(&self, data: ObjectData) -> JsObject {
+-        let o = {
++        let slot;
++        let torn_from = {
+             let mut lists = self.gc_lists.borrow_mut();
+-            let slot = match lists.free.pop() {
++            slot = match lists.free.pop() {
+                 Some(s) => s,
+                 None => {
+                     refill(&mut lists.free);
++                    lists.stale = 0..0;
+                     lists.free.pop().expect("refill yields at least one slot")
+                 }
+             };
+-            slot.cell.replace(data).discard_dead();
+-            slot.heap.set(self.heap_id);
+-            slot.mark.set(0);
+-            let o = JsObject(slot);
+-            lists.objects.push(o);
+-            o
++            lists.objects.push(JsObject(slot));
++            // Its position is in the part of the list not torn down yet.
++            (lists.free.len() < lists.stale.end).then_some(slot)
+         };
++        if let Some(first) = torn_from {
++            self.tear_down_batch(first);
++        }
++        ObjectData::install(&mut slot.cell.borrow_mut(), data);
++        slot.heap.set(self.heap_id);
++        slot.mark.set(0);
++        let o = JsObject(slot);
+         self.note_alloc(o);
+         o
+     }
+ 
++    /// Tear down the dead object in `first`, a slot just taken off the free
++    /// list, and those in the slots that will be taken next (see the sweep
++    /// in [`Vm::collect`]).
++    ///
++    /// A batch at a time, not one object per allocation: the reads of the
++    /// dead objects, their property buffers and what those refer to do not
++    /// depend on one another, so in one loop the processor has several
++    /// under way at once, and the slots it leaves behind are in the cache
++    /// when the allocations that follow write them.
++    #[cold]
++    #[inline(never)]
++    fn tear_down_batch(&self, first: &'static GcBox) {
++        let mut batch = [first; TEARDOWN_BATCH];
++        let n = {
++            let mut lists = self.gc_lists.borrow_mut();
++            let end = lists.free.len();
++            let start = end
++                .saturating_sub(TEARDOWN_BATCH - 1)
++                .max(lists.stale.start)
++                .min(end);
++            batch[1..=end - start].copy_from_slice(&lists.free[start..end]);
++            lists.stale.end = start;
++            if lists.stale.is_empty() {
++                lists.stale = 0..0;
++            }
++            end - start + 1
++        };
++        // Not under the borrow of the lists: destructors run here.
++        for slot in &batch[..n] {
++            if let Ok(mut b) = slot.cell.try_borrow_mut() {
++                b.retire();
++            }
++        }
++    }
++
+     #[inline]
+     fn note_alloc(&self, o: JsObject) {
+         let n = self.gc_allocs_since_collect.get() + 1;
+@@ -593,7 +646,10 @@ impl Vm {
+         if !self.gc_auto || !self.gc_due.get() {
+             return 0;
+         }
+-        self.collect_garbage()
++        if self.gc_block != 0 || self.gc_running_frames != 0 || !self.gc_parked.is_empty() {
++            return 0;
++        }
++        self.collect(None)
+     }
+ 
+     /// Collect now, if the VM is quiescent: no interpreter frame is running
+@@ -603,7 +659,11 @@ impl Vm {
+         if self.gc_block != 0 || self.gc_running_frames != 0 || !self.gc_parked.is_empty() {
+             return 0;
+         }
+-        self.collect(None)
++        let swept = self.collect(None);
++        // Asked for by name: the memory is wanted back now, and the VM may
++        // sit idle after this.
++        self.purge_stale();
++        swept
+     }
+ 
+     /// The interpreter's safepoint: called by a running frame (at entry and
+@@ -720,55 +780,106 @@ impl Vm {
+             }
+         }
+ 
++        // Slots the previous collection left holding their dead objects
++        // and that were not given out since (fewer objects were allocated
++        // than it reclaimed): nothing is kept past a second collection.
++        self.purge_stale();
++
+         // Sweep, in two steps so that no dead object still counts as live
+         // while a destructor runs: first every unmarked slot leaves the
+-        // object list and is flagged free, then each one's contents are
+-        // dropped where they sit.
+-        let mut freed: Vec<&'static GcBox> = Vec::new();
+-        self.gc_lists.borrow_mut().objects.retain(|o| {
+-            if o.0.mark.get() == epoch {
+-                return true;
+-            }
+-            // Still borrowed by someone: it stays (unmarked objects are
+-            // reconsidered by the next collection).
+-            if o.0.cell.try_borrow_mut().is_err() {
+-                return true;
+-            }
+-            o.0.heap.set(HEAP_FREE);
+-            freed.push(o.0);
+-            false
+-        });
+-        for slot in &freed {
++        // object list and is flagged free, then the contents that are to
++        // go now are dropped where they sit.
++        //
++        // Most are not dropped now. A dead plain object, array or script
++        // function is left in its slot until the allocator is about to
++        // give the slot out again (`Vm::tear_down_batch`): the allocations
++        // then find the slots in the cache and take the dead objects'
++        // property buffers for the new ones, where tearing them down here
++        // would read every dead object once more, cold, and send each
++        // buffer through the allocator and back. Nothing can observe the
++        // difference: no live handle refers to a free slot.
++        // What is left this way and not reused goes when the VM next comes
++        // to rest (`Vm::purge_stale`), and at the latest with the next
++        // collection; an object whose teardown has effects outside the
++        // heap (see `ObjectData::teardown_can_wait`) never waits.
++        let stress = self.gc_stress > 0;
++        let mut urgent: Vec<&'static GcBox> = Vec::new();
++        let (first, end, live) = {
++            let mut lists = self.gc_lists.borrow_mut();
++            let HeapLists {
++                objects,
++                free,
++                quarantine,
++                stale: _,
++            } = &mut *lists;
++            let into = if stress { quarantine } else { free };
++            let first = into.len();
++            objects.retain(|o| {
++                if o.0.mark.get() == epoch {
++                    return true;
++                }
++                // Still borrowed by someone: it stays (unmarked objects are
++                // reconsidered by the next collection).
++                let Ok(b) = o.0.cell.try_borrow_mut() else {
++                    return true;
++                };
++                if stress || !b.teardown_can_wait() {
++                    urgent.push(o.0);
++                }
++                o.0.heap.set(HEAP_FREE);
++                into.push(o.0);
++                false
++            });
++            (first, into.len(), objects.len())
++        };
++        let swept = end - first;
++        let threshold = (live * GC_GROWTH).max(GC_AUTO_FLOOR);
++        for slot in &urgent {
+             if let Ok(mut b) = slot.cell.try_borrow_mut() {
+                 *b = ObjectData::dead();
+             }
+         }
+-        let swept = freed.len();
++        drop(urgent);
++        if !stress {
++            self.gc_lists.borrow_mut().stale = first..end;
++        }
+         if swept > 0 {
+             // A dictionary-mode prototype cached by an inline cache may have
+             // been reclaimed; a new object in its slot must not match.
+             crate::value::bump_dict_epoch();
+-            let mut lists = self.gc_lists.borrow_mut();
+-            if self.gc_stress > 0 {
+-                lists.quarantine.append(&mut freed);
+-            } else {
+-                lists.free.append(&mut freed);
+-            }
+         }
+ 
+         self.gc_collections.set(self.gc_collections.get() + 1);
+         self.gc_allocs_since_collect.set(0);
+-        if self.gc_stress == 0 {
+-            let live = self.gc_lists.borrow().objects.len();
+-            self.gc_auto_threshold
+-                .set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
++        if !stress {
++            self.gc_auto_threshold.set(threshold);
+         }
+         swept
+     }
+ 
++    /// Tear down what is left in the free slots the last collection did
++    /// not empty (see the sweep in [`Vm::collect`]). Called where the VM
++    /// comes to rest, so that an idle VM holds no more than its live
++    /// objects and what it allocated since the last collection.
++    pub(crate) fn purge_stale(&self) {
++        let (range, len) = {
++            let mut lists = self.gc_lists.borrow_mut();
++            (std::mem::take(&mut lists.stale), lists.free.len())
++        };
++        for i in range.start..range.end.min(len) {
++            // One slot at a time, and not under the borrow of the lists: a
++            // destructor runs here.
++            let slot = self.gc_lists.borrow().free[i];
++            if let Ok(mut b) = slot.cell.try_borrow_mut() {
++                *b = ObjectData::dead();
++            }
++        }
++    }
++
+     /// Reclaim every object this VM owns and hand its slots back to the
+     /// thread's pool. Runs when the VM is disposed or dropped.
+     pub(crate) fn release_heap(&mut self) {
++        self.purge_stale();
+         let mut lists = std::mem::take(&mut *self.gc_lists.borrow_mut());
+         // In two steps, as in a collection: every slot is flagged free
+         // before the first destructor runs, and each object is then dropped
+diff --git a/crates/chidori-js/src/promise.rs b/crates/chidori-js/src/promise.rs
+index 82f5b09..77a94e6 100644
+--- a/crates/chidori-js/src/promise.rs
++++ b/crates/chidori-js/src/promise.rs
+@@ -467,6 +467,11 @@ impl Vm {
+         // The queue is drained: collect if a collection is due and nothing
+         // else is on the Rust stack.
+         self.maybe_collect_garbage();
++        // The VM is about to sit idle: dead objects a collection left in
++        // their slots are not kept across that.
++        if self.gc_block == 0 && self.gc_running_frames == 0 && self.gc_entry_depth == 0 {
++            self.purge_stale();
++        }
+         if let Some((id, _)) = self.pending_host.first() {
+             return RunOutcome::BlockedOnHost(*id);
+         }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 55ce541..0c67351 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -2052,6 +2052,65 @@ impl Default for PropStorage {
+     }
+ }
+ 
++/// Property buffers of dead objects, kept for the objects allocated next.
++///
++/// A collection leaves most dead objects in their heap slots, and they are
++/// torn down a batch at a time as the allocator reaches those slots
++/// (`Vm::collect`, `Vm::alloc`). So buffers come free at the rate objects
++/// are made, and one batch's worth per capacity is enough to pass them on:
++/// the general allocator is asked only when a capacity runs dry, and given
++/// a buffer back only when one is full.
++struct SpareSlots {
++    by_cap: [Vec<Vec<PropertyKind>>; SPARE_SLOTS_MAX + 1],
++}
++
++/// The capacities of the property buffers that are passed on.
++const SPARE_SLOTS_MIN: usize = 2;
++const SPARE_SLOTS_MAX: usize = 32;
++/// How many buffers of one capacity are held.
++const SPARE_SLOTS_DEPTH: usize = 256;
++
++thread_local! {
++    static SPARE_SLOTS: RefCell<SpareSlots> = const {
++        RefCell::new(SpareSlots {
++            by_cap: [const { Vec::new() }; SPARE_SLOTS_MAX + 1],
++        })
++    };
++}
++
++/// An empty property buffer of exactly `cap` slots: a dead object's when
++/// one is at hand, a new allocation otherwise.
++#[inline]
++pub(crate) fn spare_slots(cap: usize) -> Vec<PropertyKind> {
++    if (SPARE_SLOTS_MIN..=SPARE_SLOTS_MAX).contains(&cap) {
++        let got = SPARE_SLOTS.try_with(|p| p.try_borrow_mut().ok()?.by_cap[cap].pop());
++        if let Ok(Some(buf)) = got {
++            return buf;
++        }
++    }
++    Vec::with_capacity(cap)
++}
++
++/// Keep the (emptied) property buffer of a dead object, if there is room
++/// for one of its capacity; it is freed otherwise.
++#[inline]
++fn keep_spare_slots(buf: Vec<PropertyKind>) {
++    debug_assert!(buf.is_empty());
++    let cap = buf.capacity();
++    // The thread's store may already be gone (thread teardown).
++    let _ = SPARE_SLOTS.try_with(|p| {
++        if let Ok(mut p) = p.try_borrow_mut() {
++            let held = &mut p.by_cap[cap];
++            if held.len() < SPARE_SLOTS_DEPTH {
++                if held.capacity() == 0 {
++                    held.reserve_exact(SPARE_SLOTS_DEPTH);
++                }
++                held.push(buf);
++            }
++        }
++    });
++}
++
+ /// A delete keeps the object shaped only when at most this many keys follow
+ /// the deleted one (they are re-appended to the shape before it).
+ const SHAPED_DELETE_TAIL: u32 = 4;
+@@ -2275,15 +2334,28 @@ impl ObjectData {
+         }
+     }
+ 
+-    /// Let go of the contents of a free heap slot that is being given to a
+-    /// new object. They are [`ObjectData::dead`]'s, which own a reference
+-    /// to the root shape and nothing else, so that is all there is to
+-    /// release: the general drop glue (one out-of-line pass over every
+-    /// field, for every object allocated) is kept for contents that turn
+-    /// out to be anything else.
++    /// Whether a collection may leave this object, found dead, in its heap
++    /// slot until the slot is given out again (see the sweep in
++    /// `Vm::collect`). True where the teardown only releases memory: a
++    /// plain object, an array, a script function. Anything else goes at
++    /// once: a native function's captures are roots until they are
++    /// dropped, and the other kinds are few and may own a lot (buffers,
++    /// suspended frames, collections).
++    #[inline]
++    pub(crate) fn teardown_can_wait(&self) -> bool {
++        match &self.internal {
++            Internal::Ordinary | Internal::Array(_) => true,
++            Internal::Function(f) => matches!(f, FunctionInner::Bytecode(_)),
++            _ => false,
++        }
++    }
++
++    /// Whether these are the contents of a free heap slot that has nothing
++    /// to tear down ([`ObjectData::dead`]'s): they own a reference to a
++    /// shape and nothing else.
+     #[inline]
+-    pub(crate) fn discard_dead(self) {
+-        let shell = !self.one_inline
++    fn is_shell(&self) -> bool {
++        !self.one_inline
+             && self.privates.is_none()
+             && matches!(self.internal, Internal::Ordinary)
+             && matches!(
+@@ -2292,9 +2364,34 @@ impl ObjectData {
+                     value: Value::Undefined
+                 }
+             )
+-            && matches!(&self.props, PropStorage::Shaped { slots, .. } if slots.capacity() == 0);
+-        if !shell {
+-            drop(self);
++            && matches!(&self.props, PropStorage::Shaped { slots, .. } if slots.capacity() == 0)
++    }
++
++    /// Tear down a dead object a collection left in its heap slot, leaving
++    /// [`ObjectData::dead`] there. Its property buffer is kept for an
++    /// object to come ([`SPARE_SLOTS`]).
++    pub(crate) fn retire(&mut self) {
++        if let PropStorage::Shaped { slots, .. } = &mut self.props {
++            if (SPARE_SLOTS_MIN..=SPARE_SLOTS_MAX).contains(&slots.capacity()) {
++                slots.clear();
++                keep_spare_slots(std::mem::take(slots));
++            }
++        }
++        *self = ObjectData::dead();
++    }
++
++    /// Put `new` in a free heap slot, whose contents are `cur`.
++    ///
++    /// Those have nothing to tear down but a shape reference (a collection
++    /// may leave a dead object in a free slot, but it is torn down before
++    /// the slot is given out), and the general drop glue (one out-of-line
++    /// pass over every field, for every object allocated) is not run for
++    /// it. It is still there for contents that turn out to be anything
++    /// else.
++    #[inline]
++    pub(crate) fn install(cur: &mut ObjectData, new: ObjectData) {
++        if !cur.is_shell() {
++            *cur = new;
+             return;
+         }
+         let ObjectData {
+@@ -2303,7 +2400,7 @@ impl ObjectData {
+             privates,
+             slot0,
+             ..
+-        } = self;
++        } = std::mem::replace(cur, new);
+         // None of these owns anything (checked above).
+         std::mem::forget(internal);
+         std::mem::forget(privates);
+@@ -2463,7 +2560,7 @@ impl ObjectData {
+                 // buffer is made for it at once, where growing into it would
+                 // reallocate once or twice more per object.
+                 let want = if sized { reach.clamp(2, 32) } else { 4 };
+-                slots.reserve_exact(want);
++                *slots = spare_slots(want);
+             }
+             slots.push(first);
+             slots.push(kind);
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index e5e23a7..98a9ebc 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -875,7 +875,7 @@ impl Vm {
+                 ));
+             }
+         }
+-        let mut slots = Vec::with_capacity(tpl.map.len());
++        let mut slots = crate::value::spare_slots(tpl.map.len());
+         slots.extend(values.map(|value| PropertyKind::Data { value }));
+         debug_assert_eq!(slots.len(), tpl.map.len(), "template arity");
+         self.alloc(ObjectData::new_shaped_with(
+-- 
+2.43.0
+

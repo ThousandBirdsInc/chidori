@@ -1,0 +1,170 @@
+From 28f1012fca63139784f6887177b9393b6e70f784 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:39:27 +0000
+Subject: [PATCH] engine: a regex search skips positions where its first
+ character cannot match
+
+The matcher tried a full match at every position of the subject. For a
+pattern such as /[&<>"']/ over text with none of those characters, that is
+one failed attempt per character.
+
+The compiler now works out, where it can, the set of ASCII code units a match
+can start with: a literal, a non-negated class of ASCII members, the first
+item of a sequence, every branch of an alternation, a group, or a repeat that
+must match at least once. A non-sticky search then moves to the next position
+holding one of those units before trying, and reports no match if there is
+none. Patterns that can match empty, start with an assertion, a
+backreference or a negated class, or use the i, u or v flags search as
+before.
+
+Measured (callgrind, console-bench/full.js), on top of the previous commit:
+  I refs      13,307,327,013 -> 13,268,300,400  (-39.0M, -0.29%)
+  D1 misses      119,973,252 ->    118,360,999
+  LLd misses      17,429,903 ->     17,421,313
+  regex exec + class_matches + match_node_inner self: 45.4M -> 4.8M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/regexp.rs  | 66 ++++++++++++++++++++++++++++++++
+ crates/chidori-js/tests/smoke.rs | 35 +++++++++++++++++
+ 2 files changed, 101 insertions(+)
+
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index ef8e9cf..cafd86a 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -1458,6 +1458,55 @@ struct Regex {
+     /// One entry per distinct capture-group name, in first-declaration order,
+     /// listing every group index that declares it (see [`GroupNames`]).
+     group_names: GroupNames,
++    /// When known, the set of code units a match can begin with, as a bit
++    /// per ASCII code unit (see [`first_units`]): a search skips every
++    /// position that holds anything else without starting an attempt there.
++    first: Option<u128>,
++}
++
++/// The code units a match of `node` can begin with, when every match begins
++/// with one ASCII code unit out of a fixed set: bit `u` is set for unit `u`.
++/// `None` when that cannot be said — the node can match the empty string or
++/// assert without consuming, or can begin with a unit outside ASCII.
++///
++/// Only for a pattern without the `i`, `u` and `v` flags, where a literal
++/// and a class item match exactly the code unit they name.
++fn first_units(node: &Node) -> Option<u128> {
++    fn range(lo: u32, hi: u32) -> Option<u128> {
++        if hi >= 128 {
++            return None;
++        }
++        Some((lo..=hi).fold(0, |set, c| set | 1u128 << c))
++    }
++    match node {
++        Node::Char(c) => range(*c, *c),
++        Node::Class {
++            negated: false,
++            items,
++        } => {
++            let mut set = 0u128;
++            for item in items {
++                set |= match item {
++                    ClassItem::Char(c) => range(*c, *c)?,
++                    ClassItem::Range(lo, hi) => range(*lo, *hi)?,
++                    ClassItem::Digit => range('0' as u32, '9' as u32)?,
++                    _ => return None,
++                };
++            }
++            Some(set)
++        }
++        Node::Group { node, .. } => first_units(node),
++        Node::Concat(nodes) => first_units(nodes.first()?),
++        Node::Alt(nodes) if !nodes.is_empty() => {
++            let mut set = 0u128;
++            for n in nodes {
++                set |= first_units(n)?;
++            }
++            Some(set)
++        }
++        Node::Repeat { node, min, .. } if *min >= 1 => first_units(node),
++        _ => None,
++    }
+ }
+ 
+ /// Mutable capture state during a match attempt. `slots[i]` holds the span for
+@@ -1480,6 +1529,11 @@ impl Regex {
+             }
+         }
+         Ok(Regex {
++            first: if flags.ignore_case || flags.unicode {
++                None
++            } else {
++                first_units(&root)
++            },
+             root,
+             flags,
+             group_count: parser.group_count,
+@@ -1502,7 +1556,19 @@ impl Regex {
+         // One capture buffer for the whole search, cleared per start
+         // position (a failed attempt may leave captures behind).
+         let mut caps: Caps = vec![None; self.group_count + 1];
++        // A search (not a sticky match, which is tried at `start` only)
++        // for a pattern whose matches all begin with one of a known set of
++        // ASCII code units starts attempts only where one of them is.
++        let first = if self.flags.sticky { None } else { self.first };
+         loop {
++            if let Some(first) = first {
++                let rest = input.get(at..).unwrap_or(&[]);
++                match rest.iter().position(|&u| u < 128 && first >> u & 1 != 0) {
++                    Some(skip) => at += skip,
++                    // No match needs fewer than one code unit.
++                    None => return Ok(None),
++                }
++            }
+             if at > input.len() {
+                 return Ok(None);
+             }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 48ed59a..8180799 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -744,3 +744,38 @@ fn string_keys_looked_up_by_shape() {
+     let expected = r##"1110111111111000;1,1,2,undefined,3,3,4,4,seven,seven,got,ro,sym,fn,undefined,[object Object];wwwwwwwwwwxxwwww;5;ro;got;5;5;9;xxxxxxxxxxxxxxxw;5;false;ttd,Ttd,Ttu,TTu,Ttd,;22;onethreetwo;110000/101010/001110/100011;;1;e;3;1;1700"##;
+     assert_eq!(run(src), expected);
+ }
++
++/// A search for a pattern whose matches all begin with one of a few ASCII
++/// code units starts only where one of them is. Patterns that qualify next
++/// to ones that must not (ignore-case, unicode, negated classes, optional
++/// or zero-width starts, non-ASCII literals), over a subject with
++/// non-ASCII text and a lone surrogate, through `exec`, `replace`,
++/// `search` and `split`, with `lastIndex` and sticky. Expected values are
++/// V8's.
++#[test]
++fn regexp_search_skips_to_a_possible_first_unit() {
++    let src = r##"
++        var out = [];
++        var ESC = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };
++        function esc(s) { return String(s).replace(/[&<>"]/g, function (c) { return ESC[c]; }); }
++        out.push(esc("plain text"), esc("a<b && c>\"d\""), esc(""), esc("<"), esc("naïve ☃ <snow> 😀&"), esc("\ud83d<\ude00"));
++        // Searches whose matches begin with a known ASCII unit, against patterns
++        // that look alike but do not.
++        var subject = "xx-ab12 Ab_c9 Kelvin k9 été 9٣ a\nb";
++        var pats = [/a/g, /[a-c]+\d/g, /\d+/g, /(?:ab|k)\d/g, /(a)|(k)/g, /a*b/g, /b?9/g, /[^a]9/g, /\bk/g, /(?=k)k9/g, /k/gi, /\d/gu, /[\d\s]/g, /a|é/g, /é/g, /[k-K]/g, /9$/gm, /(?<=b)\d/g, /x{2}-/g, /x{0}a/g, /b{1,}/g, /[a-]b/g];
++        for (var i = 0; i < pats.length; i++) {
++            var re = pats[i], found = [], m;
++            while ((m = re.exec(subject)) !== null) { found.push(m.index + ":" + m[0].replace("\n", "N")); if (m[0] === "") re.lastIndex++; }
++            out.push(found.join(" ") + "|" + subject.replace(re, "#").length + "|" + subject.search(re) + "|" + subject.split(re).length);
++        }
++        // lastIndex, sticky and the empty subject.
++        var g = /b/g; g.lastIndex = 5;
++        out.push(g.test("abcabcabc"), g.lastIndex, g.test("abcabcabc"), g.lastIndex, g.test("abcabcabc"), g.lastIndex);
++        var y = /b/y;
++        out.push(y.test("abc"), (y.lastIndex = 1, y.test("abc")), y.lastIndex, "bbxb".replace(/b/y, "!"), "abb".replace(/b/gy, "!"));
++        out.push(/a/.exec(""), /a/g.test("\ud800"), "aXbXc".split(/X/).join(), "none".match(/[xyz]/), "😀a".search(/a/), "zzzz".replace(/[a-y]+/g, "!"));
++        out.join(";")
++    "##;
++    let expected = r##"plain text;a&lt;b &amp;&amp; c&gt;&quot;d&quot;;;&lt;;naïve ☃ &lt;snow&gt; 😀&amp;;�&lt;�;3:a 31:a|34|3|3;3:ab1 11:c9|31|3|3;5:12 12:9 22:9 28:9|33|5|5;3:ab1 21:k9|31|3|3;3:a 21:k 31:a|34|3|10;3:ab 9:b 33:b|33|3|4;12:9 22:9 28:9|34|12|4;11:c9 21:k9 27: 9|31|11|4;21:k|34|21|2;21:k9|33|21|2;21:k|34|21|2;5:1 6:2 12:9 22:9 28:9|34|5|6;5:1 6:2 7:  12:9 13:  20:  22:9 23:  27:  28:9 30:  32:N|34|5|13;3:a 24:é 26:é 31:a|34|3|5;24:é 26:é|34|24|3;0:x 1:x 14:K 16:l 17:v 19:n 21:k 24:é 25:t 26:é 29:٣|34|0|12;|34|-1|1;5:1|34|5|2;0:xx-|32|0|2;3:a 31:a|34|3|3;4:b 9:b 33:b|34|4|4;3:ab|33|3|2;true;8;false;0;true;2;false;true;2;!bxb;abb;;false;a,b,c;;2;zzzz"##;
++    assert_eq!(run(src), expected);
++}
+-- 
+2.43.0
+

@@ -1,0 +1,40 @@
+From 2ce264b74b94171b0444fe6fc5bbd84ae4d91d1f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 21:03:09 +0000
+Subject: [PATCH] engine: the in-place native call test runs on a stack big
+ enough for an unoptimised build
+
+The test recurses to the call-depth limit through built-in calls. That
+limit is set for a main thread in an optimised build; in an unoptimised
+build the frames are several times larger and the 16 MB thread the test
+ran on overflowed, aborting the whole test binary. It now uses the same
+256 MB thread as the interpreter-against-compiled-tier test.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/tests/smoke.rs | 7 ++++---
+ 1 file changed, 4 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index fddd7f9..5d1d946 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -816,10 +816,11 @@ fn native_calls_read_arguments_in_place() {
+         out.join(";")
+     "##;
+     let expected = r##"ab,45,s,12345678901234567890,[object Object],null,,2.5,-Infinity,0,true,false,52,3,true|ab|45|1;true;true;true;RangeError;95;4;246;RangeError;95;4;246;RangeError;95;4;246"##;
+-    // The deepest of these recursions needs more stack than a test thread has;
+-    // the main thread's is what the depth limit is set for.
++    // The recursions go to the call-depth limit, which is set for a main
++    // thread's stack in an optimised build; an unoptimised build's frames
++    // are several times larger (as in `jit_matches_interpreter`).
+     let got = std::thread::Builder::new()
+-        .stack_size(16 << 20)
++        .stack_size(256 << 20)
+         .spawn(move || run(src))
+         .unwrap()
+         .join()
+-- 
+2.43.0
+

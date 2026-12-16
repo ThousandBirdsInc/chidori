@@ -1,0 +1,523 @@
+From 9576f4c9e48ca8a0a86c883201a83a9b083331d0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 10:11:42 +0000
+Subject: [PATCH] engine: a run of strict compares against constants is one
+ table lookup
+
+A `switch` over a tag, or `x === 1 || x === 2 || ...`, was a run of
+compare-and-branch ops on one register, executed one after another until
+one matched: the most frequent adjacent pair of ops on the console
+benchmark. The register translator now replaces the first compare of each
+run of three or more with a Switch op that looks the value up in a table
+built from the run (integers 0..=255 by index, other numbers and strings
+by a scan in compare order) and jumps to the matching compare's target,
+or past the run. Only strict compares against number and string constants
+join a run, so no conversion runs and nothing can throw; the rest of the
+run stays in place for a jump that lands inside it.
+
+Budget: the op is charged the first compare's units like any op, and
+charges the units of the further compares the run would have executed for
+the outcome it takes, with the same check, before it jumps. A full budget
+sweep checks every outcome against the stack tier.
+
+The lookup is an out-of-line function. With the lookup written in the
+loop's arm the op count fell the same but the instruction count rose
+(12,905,323,492 -> 12,925,197,645) through the code generated for the
+loop; out of line it falls.
+
+Console benchmark: register ops executed 116,936,492 -> 112,499,272;
+instructions 12,905,323,492 -> 12,800,432,556; D1 misses 112,268,928 ->
+110,368,708; LLd misses 17,285,283 -> 17,361,829.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    |  52 +++++++++++
+ crates/chidori-js/src/reg.rs     | 153 +++++++++++++++++++++++++++++++
+ crates/chidori-js/tests/reg.rs   | 121 ++++++++++++++++++++++++
+ crates/chidori-js/tests/smoke.rs |  84 +++++++++++++++++
+ 4 files changed, 410 insertions(+)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 2dec96e..581d044 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -9,6 +9,32 @@ use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN
+ use crate::value::*;
+ use crate::vm::*;
+ 
++/// The outcome of a [`crate::reg::ROp::Switch`] for `v`: the arm of the
++/// first case constant strictly equal to it, or the default. Only a number
++/// can equal a number constant and only a string a string constant.
++#[inline(never)]
++fn switch_arm(t: &crate::reg::SwitchTable, v: &Value, consts: &[Const]) -> crate::reg::SwitchArm {
++    match v {
++        Value::Number(x) => {
++            let i = *x as usize;
++            if i < t.dense.len() && i as f64 == *x {
++                t.dense[i]
++            } else {
++                t.nums
++                    .iter()
++                    .find(|(k, _)| k == x)
++                    .map_or(t.default, |(_, arm)| *arm)
++            }
++        }
++        Value::String(x) => t
++            .strs
++            .iter()
++            .find(|(k, _)| matches!(&consts[*k as usize], Const::String(k) if x == k))
++            .map_or(t.default, |(_, arm)| *arm),
++        _ => t.default,
++    }
++}
++
+ /// Any comparison of two Numbers. The loose and strict forms agree on
+ /// Numbers, and a NaN operand makes every ordering false, as IEEE compares
+ /// already do.
+@@ -6868,6 +6894,32 @@ impl Vm {
+                             jump!(*target);
+                         }
+                     }
++                    ROp::Switch { a, table } => {
++                        // The lookup is out of line: this arm adds a call
++                        // and a jump to the loop, not a table walk.
++                        let arm = switch_arm(
++                            &reg.switches[*table as usize],
++                            &regs[*a as usize & RM],
++                            consts,
++                        );
++                        // The compares this op stands for past the first are
++                        // charged here, with the same hard check the loop
++                        // head makes for the first.
++                        if COUNTING && arm.units != 0 {
++                            if let Some(budget) = self.op_budget.as_mut() {
++                                let units = u64::from(arm.units);
++                                if *budget < units {
++                                    *budget = 0;
++                                    self.throw_pos = reg.pos.get(pc!() - 1).copied();
++                                    done!(Flow::Throw(
++                                        self.throw_range("execution budget exceeded")
++                                    ));
++                                }
++                                *budget -= units;
++                            }
++                        }
++                        jump!(arm.target);
++                    }
+                     ROp::TypeofBr {
+                         src,
+                         tag,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index e4e1f71..3ab23a7 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -184,6 +184,149 @@ pub struct RegProto {
+     /// (operand shape into `canon(d)` registers). Empty for kernel-free
+     /// functions.
+     pub kernel_resume: Box<[(u32, u32)]>,
++    /// Jump tables of the [`ROp::Switch`] ops, indexed by the op's `table`.
++    pub switches: Box<[SwitchTable]>,
++}
++
++/// Where one outcome of a [`ROp::Switch`] goes, and what it costs.
++#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
++pub struct SwitchArm {
++    /// Absolute index into [`RegProto::code`].
++    pub target: u32,
++    /// Budget units of the compares after the first that the run would
++    /// have executed to get here (the first one's are the `Switch` op's own
++    /// charge in [`RegProto::costs`]).
++    pub units: u32,
++}
++
++/// The jump table of one [`ROp::Switch`]: a run of strict-equality compares
++/// of one register against number and string constants, each branching when
++/// equal. Strict equality with such a constant is only ever true for a
++/// value of the constant's own type, so numbers and strings are looked up
++/// separately; among equal constants the earliest compare wins, as it
++/// would in the run.
++#[derive(serde::Serialize, serde::Deserialize, Debug)]
++pub struct SwitchTable {
++    /// `dense[v]` is the outcome for the integer `v` (`0` covers `-0` too:
++    /// they are strictly equal). A `v` that is no case holds `default`.
++    pub dense: Box<[SwitchArm]>,
++    /// Number constants `dense` does not cover, in compare order.
++    pub nums: Box<[(f64, SwitchArm)]>,
++    /// String constants (const-table indices), in compare order.
++    pub strs: Box<[(u32, SwitchArm)]>,
++    /// No compare matched: the op after the run.
++    pub default: SwitchArm,
++}
++
++/// Shortest run of compares worth a table.
++const SWITCH_MIN: usize = 3;
++/// Integer case constants up to this are looked up by index.
++const SWITCH_DENSE_MAX: f64 = 255.0;
++
++/// The register, constant and target of a compare that branches exactly
++/// when its register strictly equals a number or string constant.
++fn switch_case(op: &ROp, consts: &[crate::bytecode::Const]) -> Option<(u16, u32, u32)> {
++    use crate::bytecode::Const;
++    match op {
++        ROp::CmpBrK {
++            cmp,
++            a,
++            konst,
++            if_true,
++            target,
++        } if matches!(
++            (cmp, if_true),
++            (CmpOp::StrictEq, true) | (CmpOp::StrictNe, false)
++        ) && matches!(
++            consts.get(*konst as usize),
++            Some(Const::Number(_) | Const::String(_))
++        ) =>
++        {
++            Some((*a, *konst, *target))
++        }
++        _ => None,
++    }
++}
++
++/// Replace the first compare of each run of [`SWITCH_MIN`] or more
++/// consecutive [`switch_case`] compares of one register (a `switch`
++/// statement, or `x === 1 || x === 2 || ...`) with a [`ROp::Switch`] that
++/// goes straight to the matching compare's target, or past the run when
++/// none matches. The rest of the run stays where it is, for a jump that
++/// lands inside it.
++///
++/// The compares run nothing and cannot throw, and each reads the same
++/// register, so deciding them together is unobservable. Budget: the op
++/// keeps the first compare's charge as its own, and each outcome carries
++/// the charges of the further compares the run would have executed to
++/// reach it, which the op charges before it jumps — a run that the stack
++/// tier would have abandoned part-way for lack of budget is abandoned here
++/// too, before anything else runs.
++fn build_switches(
++    code: &mut [ROp],
++    costs: &[u32],
++    consts: &[crate::bytecode::Const],
++) -> Vec<SwitchTable> {
++    use crate::bytecode::Const;
++    let mut tables = Vec::new();
++    let mut i = 0;
++    while i < code.len() {
++        let Some((reg, ..)) = switch_case(&code[i], consts) else {
++            i += 1;
++            continue;
++        };
++        let mut n = 1;
++        while matches!(code.get(i + n).and_then(|op| switch_case(op, consts)), Some((r, ..)) if r == reg)
++        {
++            n += 1;
++        }
++        if n < SWITCH_MIN {
++            i += n;
++            continue;
++        }
++        let default = SwitchArm {
++            target: (i + n) as u32,
++            units: costs[i + 1..i + n].iter().sum(),
++        };
++        let mut dense: Vec<SwitchArm> = Vec::new();
++        let mut nums: Vec<(f64, SwitchArm)> = Vec::new();
++        let mut strs: Vec<(u32, SwitchArm)> = Vec::new();
++        for j in 0..n {
++            let (_, konst, target) = switch_case(&code[i + j], consts).expect("in the run");
++            let arm = SwitchArm {
++                target,
++                units: costs[i + 1..=i + j].iter().sum(),
++            };
++            match &consts[konst as usize] {
++                Const::Number(x) if x.fract() == 0.0 && (0.0..=SWITCH_DENSE_MAX).contains(x) => {
++                    let v = *x as usize;
++                    if dense.len() <= v {
++                        dense.resize(v + 1, default);
++                    }
++                    // A repeated constant never gets past its first compare.
++                    if dense[v] == default {
++                        dense[v] = arm;
++                    }
++                }
++                // `x === NaN` is never true.
++                Const::Number(x) if x.is_nan() => {}
++                Const::Number(x) => nums.push((*x, arm)),
++                _ => strs.push((konst, arm)),
++            }
++        }
++        code[i] = ROp::Switch {
++            a: reg,
++            table: tables.len() as u32,
++        };
++        tables.push(SwitchTable {
++            dense: dense.into_boxed_slice(),
++            nums: nums.into_boxed_slice(),
++            strs: strs.into_boxed_slice(),
++            default,
++        });
++        i += n;
++    }
++    tables
+ }
+ 
+ /// Bit set on a SOURCE register-index field when the operand is consumed
+@@ -544,6 +687,13 @@ pub enum ROp {
+         if_true: bool,
+         target: u32,
+     },
++    /// A run of compares of `a` against constants, decided at once: go to
++    /// the target of the first compare that would have branched, or past
++    /// the run ([`RegProto::switches`], built by `build_switches`).
++    Switch {
++        a: u16,
++        table: u32,
++    },
+     /// Fused `typeof x ===/!== "<one of the eight typeof names>"` in branch
+     /// position — a direct type-tag test replacing the
+     /// `Unary{Typeof}; CmpBrK` pair: no typeof string materialized, no
+@@ -1514,7 +1664,10 @@ pub fn regify(
+     // The leading argument loads are skipped by a direct call, so they do
+     // not count against the function.
+     let lean = lean_class(&e.code[direct_args.as_deref().map_or(0, <[u16]>::len)..]);
++    // Last: every pass above reads branch targets off the ops themselves.
++    let switches = build_switches(&mut e.code, &e.costs, consts).into_boxed_slice();
+     Some(RegProto {
++        switches,
+         direct_units,
+         lean,
+         code: e.code,
+diff --git a/crates/chidori-js/tests/reg.rs b/crates/chidori-js/tests/reg.rs
+index 13f355f..2448171 100644
+--- a/crates/chidori-js/tests/reg.rs
++++ b/crates/chidori-js/tests/reg.rs
+@@ -275,6 +275,11 @@ const CORPUS: &[&str] = &[
+     // Sloppy `this` rebinding in the prologue: global, boxed primitive,
+     // object; a strict function and an arrow leave it alone.
+     "var G = this; function k() { return this === G ? 'g' : typeof this + Object.prototype.toString.call(this); } function s() { 'use strict'; return typeof this; } function a() { return (() => typeof this)(); } function C(v) { this.v = v; } console.log(k(), k.call(null), k.call(5), k.call('s'), k.call({}), s(), s.call(5), a.call(3), new C(4).v);",
++    // Runs of strict compares against constants (ROp::Switch): a switch
++    // with fallthrough, duplicates, a default in the middle and every kind
++    // of case constant, over a value of every kind; `||`/`&&` chains; a
++    // jump landing inside the run; a loop whose test is the run.
++    "function sw(x) { switch (x) { case 0: return 'zero'; case 1: return 'one'; case 2: case 3: return 'two-three'; case 1: return 'dup'; case 255: return 'max'; case 256: return 'over'; case -1: return 'neg'; case 1.5: return 'frac'; case NaN: return 'nan'; case '1': return 's1'; case 'a': return 'sa'; case '': return 'empty'; default: return 'default'; case 7: return 'after'; } } function fall(x) { var r = ''; switch (x) { case 1: r += '1'; case 2: r += '2'; break; case 3: r += '3'; default: r += 'd'; case 4: r += '4'; } return r; } function ors(x) { return x === 1 || x === 2 || x === 'a' || x === 300 ? 'in' : 'out'; } function ands(x) { if (x !== 0 && x !== 1 && x !== 'b' && x !== 256) return 'none'; return 'some'; } function mid(c, x) { if ((c && x === 0) || x === 1 || x === 2 || x === 3) return 'y'; return 'n'; } function loop(x) { var n = 0; while (x !== 3 && x !== 4 && x !== 5 && n < 10) { x++; n++; } return n; } var calls = 0; var o = { valueOf: function () { calls++; return 1; } }; var vs = [0, -0, 1, 2, 3, 4, 7, 255, 256, 300, -1, 1.5, NaN, '0', '1', 'a', 'b', '', true, null, undefined, o, [1], 1n]; for (var i = 0; i < vs.length; i++) { var v = vs[i]; console.log(sw(v), fall(v), ors(v), ands(v), mid(true, v), mid(false, v), typeof v === 'number' ? loop(v) : '-'); } console.log(calls);",
+     // A literal OUTSIDE the eight names stays a generic (false) compare.
+     "const w = (v) => typeof v === 'Number' || typeof v === 'numbre'; console.log(w(1), w('Number'));",
+     // typeof result flowing into a NON-branch consumer (no fusion: stored,
+@@ -563,6 +568,122 @@ fn typeof_branch_budget_sweep() {
+     }
+ }
+ 
++/// A run of compares decided by one table lookup charges, for each
++/// outcome, exactly the compares the stack tier executes to reach it: a
++/// full sweep of every budget from 0 to completion over a switch (matched
++/// early, late, by a string, not at all), an `||` chain and a run entered
++/// in the middle.
++#[test]
++fn compare_run_budget_sweep() {
++    use chidori_js::reg::ROp;
++    let src = r#"
++        function tag(v) { console.log("t:" + v); return v; }
++        function sw(x) {
++            switch (x) {
++                case 0: return tag("zero");
++                case 1: return tag("one");
++                case 2:
++                case 3: return tag("two-three");
++                case "a": return tag("sa");
++                case 300: return tag("big");
++                default: return tag("default");
++            }
++        }
++        function ors(x) { return x === 1 || x === 2 || x === "a" || x === 300 ? tag("in") : tag("out"); }
++        function mid(c, x) { if ((c && x === 0) || x === 1 || x === 2 || x === 3) return tag("y"); return tag("n"); }
++        const vals = [0, 3, "a", 300, null, 1.5, "zz"];
++        for (let i = 0; i < vals.length; i++) {
++            console.log(sw(vals[i]) + ors(vals[i]) + mid(i % 2, vals[i]));
++        }
++    "#;
++    let protos = [
++        Rc::new(compile_script_regs(src, false).expect("compiles")),
++        Rc::new(compile_script_regs(src, true).expect("compiles")),
++    ];
++    let mut tables = 0;
++    walk_protos(&protos[1], &mut |p| {
++        if let Some(reg) = &p.reg {
++            let n = reg
++                .code
++                .iter()
++                .filter(|op| matches!(op, ROp::Switch { .. }))
++                .count();
++            assert_eq!(n, reg.switches.len());
++            tables += n;
++        }
++    });
++    assert_eq!(tables, 3, "each of the three runs is one table");
++    let run_budgeted = |proto: &Rc<FuncProto>, k: u64| {
++        let mut engine = Engine::new();
++        engine.vm.op_budget = Some(k);
++        let func = engine.vm.make_closure(proto.clone(), Vec::new());
++        let res = engine.vm.call(Value::Object(func), Value::Undefined, &[]);
++        let err = match res {
++            Ok(_) => String::new(),
++            Err(e) => engine.vm.error_to_string(&e),
++        };
++        (engine.console().to_vec(), err, engine.vm.op_budget)
++    };
++    let big = 1_000_000u64;
++    let (out, err, left) = run_budgeted(&protos[0], big);
++    assert!(err.is_empty(), "must complete under a large budget: {err}");
++    assert_eq!(out.len(), 7 * 4, "{out:?}");
++    let total = big - left.expect("budget still installed");
++    assert!(total > 50 && total < 10_000, "sane sweep bound: {total}");
++    for k in 0..=total + 2 {
++        let stack = run_budgeted(&protos[0], k);
++        let reg = run_budgeted(&protos[1], k);
++        assert_eq!(stack, reg, "budget {k} diverged");
++    }
++}
++
++/// Two compares are not worth a table, and a loose compare or a compare
++/// against anything but a number or string constant never joins a run.
++#[test]
++fn compare_runs_that_stay_compares() {
++    use chidori_js::reg::ROp;
++    let count = |src: &str| {
++        let proto = compile_script_regs(src, true).expect("compiles");
++        let mut n = 0;
++        walk_protos(&proto, &mut |p| {
++            if let Some(reg) = &p.reg {
++                n += reg
++                    .code
++                    .iter()
++                    .filter(|op| matches!(op, ROp::Switch { .. }))
++                    .count();
++            }
++        });
++        n
++    };
++    let chain = |cmp: &str, ks: [&str; 4]| {
++        format!(
++            "function f(x, y) {{ return x {cmp} {} || x {cmp} {} || x {cmp} {} || x {cmp} {} ? 1 : 0; }}",
++            ks[0], ks[1], ks[2], ks[3]
++        )
++    };
++    // The last compare of an `||` test branches the other way, so four
++    // compares make a run of three.
++    assert_eq!(count(&chain("===", ["1", "2", "3", "4"])), 1);
++    assert_eq!(count(&chain("===", ["'a'", "2", "'c'", "4"])), 1);
++    assert_eq!(
++        count("function f(x) { return x === 1 || x === 2 || x === 3 ? 1 : 0; }"),
++        0
++    );
++    assert_eq!(count(&chain("==", ["1", "2", "3", "4"])), 0);
++    assert_eq!(count(&chain("<", ["1", "2", "3", "4"])), 0);
++    assert_eq!(count(&chain("===", ["true", "false", "null", "void 0"])), 0);
++    assert_eq!(count(&chain("===", ["1n", "2n", "3n", "4n"])), 0);
++    assert_eq!(
++        count("function f(x, y) { return x === 1 || y === 2 || x === 3 || x === 4 ? 1 : 0; }"),
++        0
++    );
++    assert_eq!(
++        count("function f(x) { switch (x) { case 1: return 'a'; case 'b': return 'b'; case 3: return 'c'; } }"),
++        1
++    );
++}
++
+ /// Budget differential over the WHOLE corpus at strategic budget values
+ /// (start, midpoints, and the exhaustion/completion boundary): every
+ /// translated op shape must charge exactly. A full 0..=total sweep per
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 0d5eec8..fddd7f9 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1097,3 +1097,87 @@ fn sloppy_this_binding() {
+          object:[objec,object:[object BigInt],true,true,true,undef,number,global,object,7,true,true"
+     );
+ }
++
++/// A run of strict compares of one value against constants (a `switch`, or
++/// `x === 1 || x === 2 || ...`) is decided by one table lookup. It must pick
++/// the arm the compares would have picked for a value of every kind: only a
++/// number matches a number case and only a string a string case, `-0`
++/// matches `0`, `NaN` matches nothing, the first of two equal cases wins,
++/// and a jump that lands inside the run starts comparing from there.
++#[test]
++fn compare_runs_decided_by_table() {
++    let src = r#"
++        var calls = 0;
++        var obj = { valueOf: function () { calls++; return 1; }, toString: function () { calls++; return "a"; } };
++        var vals = [0, -0, 1, 2, 3, 4, 7, 255, 256, 300, -1, 1.5, NaN, Infinity, "0", "1", "a", "b", "", "long case label, not stored inline",
++                    true, false, null, undefined, obj, [1], 1n, Symbol.iterator];
++        function sw(x) {
++            switch (x) {
++                case 0: return "zero";
++                case 1: return "one";
++                case 2:
++                case 3: return "two-three";
++                case 1: return "dup";
++                case 255: return "max";
++                case 256: return "over";
++                case -1: return "neg";
++                case 1.5: return "frac";
++                case NaN: return "nan";
++                case "1": return "s1";
++                case "a": return "sa";
++                case "long case label, not stored inline": return "slong";
++                case "": return "empty";
++                default: return "default";
++                case 7: return "after-default";
++            }
++        }
++        function fall(x) {
++            var r = "";
++            switch (x) { case 1: r += "1"; case 2: r += "2"; break; case 3: r += "3"; default: r += "d"; case 4: r += "4"; }
++            return r;
++        }
++        function ors(x) { return x === 1 || x === 2 || x === "a" || x === 300 ? "in" : "out"; }
++        function ands(x) { if (x !== 0 && x !== 1 && x !== "b" && x !== 256) return "none"; return "some"; }
++        function mid(c, x) { if ((c && x === 0) || x === 1 || x === 2 || x === 3) return "y"; return "n"; }
++        function loop(x) { var n = 0; while (x !== 3 && x !== 4 && x !== 5 && n < 10) { x++; n++; } return n; }
++        var out = [];
++        for (var i = 0; i < vals.length; i++) {
++            var v = vals[i];
++            out.push([sw(v), fall(v), ors(v), ands(v), mid(true, v) + mid(false, v), typeof v === "number" ? loop(v) : "-"].join(" "));
++        }
++        out.join("|") + "|" + calls
++    "#;
++    let expected = [
++        "zero d4 out some yn 3",
++        "zero d4 out some yn 3",
++        "one 12 in some yy 2",
++        "two-three 2 in none yy 1",
++        "two-three 3d4 out none yy 0",
++        "default 4 out none nn 0",
++        "after-default d4 out none nn 10",
++        "max d4 out none nn 10",
++        "over d4 out some nn 10",
++        "default d4 in none nn 10",
++        "neg d4 out none nn 4",
++        "frac d4 out none nn 10",
++        "default d4 out none nn 10",
++        "default d4 out none nn 10",
++        "default d4 out none nn -",
++        "s1 d4 out none nn -",
++        "sa d4 in none nn -",
++        "default d4 out some nn -",
++        "empty d4 out none nn -",
++        "slong d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "default d4 out none nn -",
++        "0",
++    ]
++    .join("|");
++    assert_eq!(run(src), expected);
++}
+-- 
+2.43.0
+

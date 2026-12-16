@@ -1,0 +1,55 @@
+From 6d8538795679b307bea9b1bc71b821ccf48a1bd9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:50:26 +0000
+Subject: [PATCH] engine: a sloppy function binds this in the local that holds
+ it
+
+A sloppy function that uses `this` starts by loading it, rebinding it
+(undefined and null become the global object, a primitive is boxed) and
+storing it in a local. The register translator loaded it into a temporary
+register, rebound it there and then moved it to the local. It now loads
+and rebinds it in the local itself, so the move is gone from every such
+call.
+
+Console benchmark: register ops executed 117,262,881 -> 116,936,492;
+instructions 12,934,329,039 -> 12,905,323,492; D1 misses 113,801,596 ->
+112,268,928; LLd misses 17,307,710 -> 17,285,283.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 95dd93f..e4e1f71 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -2008,6 +2008,24 @@ impl Emitter<'_> {
+                 self.push_op(ROp::RequireCoercible { src });
+             }
+             BindThisSloppy => {
++                // The sloppy-function prologue `this; BindThisSloppy;
++                // StoreLocal(l)`: `this` is loaded into the local and
++                // rebound there, with no temp to move out of afterwards.
++                // Nothing reads the local between the two ops. The store's
++                // unit rides to the next charged op, as an elided store's
++                // does.
++                if let (Some(Entry::This), Some(StoreLocal(l))) =
++                    (self.entries.last(), code.get(ip as usize + 1))
++                {
++                    let l = *l as u16;
++                    if !is_label(ip + 1) && !self.entries.contains(&Entry::Local(l)) {
++                        self.entries.pop();
++                        self.push_op(ROp::This { dst: l });
++                        self.push_op(ROp::BindThisSloppy { reg: l });
++                        self.anchor_units = Some(1);
++                        return Some((true, 2));
++                    }
++                }
+                 // Rebind in place: materialize to canonical, mutate there.
+                 let pos = self.entries.len() - 1;
+                 self.canonicalize(pos);
+-- 
+2.43.0
+

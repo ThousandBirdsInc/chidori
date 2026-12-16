@@ -1,0 +1,383 @@
+From ab5a3c2d91931f6bbd654a962f298a387168e043 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 09:39:26 +0000
+Subject: [PATCH] engine: obj[key] and hasOwnProperty remember where a shape
+ keeps a string key
+
+`obj[key]`, `obj[key] = v` and `hasOwnProperty(key)` with a string key looked
+the key up in the receiver's shape every time: a walk of up to eight
+transitions comparing key text, or a hash of the text for larger shapes.
+
+The VM now keeps a 512-entry table from (shape, key string) to the slot and
+flags, or to "absent". A shape never changes its keys, so an entry stays true
+for as long as it holds its shape. The key is recognised by its stored
+representation (the inline bytes, or the address of the shared text), which
+the entry keeps alive; a key in any other representation takes the old path.
+Dictionary-mode objects are not affected.
+
+Measured (callgrind, console-bench/full.js), on top of the previous commit:
+  I refs      13,385,823,269 -> 13,307,327,013  (-78.5M, -0.59%)
+  D1 misses      118,014,985 ->    119,973,252
+  LLd misses      17,414,076 ->     17,429,903
+  Shape::find for string keys self 189M -> 2M; the new lookup costs 118M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs |  5 +-
+ crates/chidori-js/src/exec.rs                 | 55 ++++++++----
+ crates/chidori-js/src/gc.rs                   |  2 +
+ crates/chidori-js/src/ic.rs                   | 90 +++++++++++++++++++
+ crates/chidori-js/src/value.rs                | 36 ++++++++
+ crates/chidori-js/src/vm.rs                   |  4 +
+ crates/chidori-js/tests/smoke.rs              | 63 +++++++++++++
+ 7 files changed, 238 insertions(+), 17 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 7084ae6..e1a09e8 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -814,7 +814,10 @@ fn install_object(vm: &mut Vm) {
+         if let (Value::Object(o), Some(Value::String(s))) = (&this, args.first()) {
+             let b = o.borrow();
+             if matches!(b.internal, Internal::Ordinary) {
+-                return Ok(Value::Bool(b.own_contains_key(&crate::value::StrKey(s))));
++                return Ok(Value::Bool(match b.own_shape() {
++                    Some(shape) => vm.find_str(shape, s).is_some(),
++                    None => b.own_contains_key(&crate::value::StrKey(s)),
++                }));
+             }
+         }
+         let key = vm.to_property_key(&arg(args, 0))?;
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index b87e3de..31251c4 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -5073,10 +5073,14 @@ impl Vm {
+         if let (Value::Object(o), Value::String(s)) = (obj, key_v) {
+             let b = o.borrow();
+             if matches!(b.internal, Internal::Ordinary) {
+-                if let Some(prop) = b.own_get(&crate::value::StrKey(s)) {
+-                    if let PropertyKind::Data { value, .. } = &prop.kind {
+-                        return Ok(value.clone());
+-                    }
++                let kind = match b.own_shape() {
++                    Some(shape) => self
++                        .find_str(shape, s)
++                        .and_then(|(slot, _)| b.own_kind_at(slot as usize)),
++                    None => b.own_get(&crate::value::StrKey(s)).map(|p| p.kind),
++                };
++                if let Some(PropertyKind::Data { value, .. }) = kind {
++                    return Ok(value.clone());
+                 }
+             }
+         }
+@@ -5177,20 +5181,39 @@ impl Vm {
+                 if self.keyed_add(&mut b, s, &value) {
+                     return Ok(value);
+                 }
+-                match b.own_get_mut(&crate::value::StrKey(s)) {
+-                    Some(prop) => {
+-                        if let (true, PropertyKind::Data { value: slot }) =
+-                            (prop.writable, prop.kind)
+-                        {
+-                            *slot = value.clone();
+-                            return Ok(value);
++                // A shaped receiver's key is looked up through the VM's
++                // table; `absent` is the key's absence either way.
++                let found = b.own_shape().map(|shape| self.find_str(shape, s));
++                let absent = match found {
++                    Some(Some((slot, flags))) => {
++                        if flags & crate::shape::ATTR_WRITABLE != 0 {
++                            if let Some(PropertyKind::Data { value: cell }) =
++                                b.own_shaped_kind_at_mut(slot as usize)
++                            {
++                                *cell = value.clone();
++                                return Ok(value);
++                            }
+                         }
++                        false
+                     }
+-                    None => {
+-                        drop(b);
+-                        self.keyed_add_fill(o, s, value.clone(), strict)?;
+-                        return Ok(value);
+-                    }
++                    Some(None) => true,
++                    None => match b.own_get_mut(&crate::value::StrKey(s)) {
++                        Some(prop) => {
++                            if let (true, PropertyKind::Data { value: slot }) =
++                                (prop.writable, prop.kind)
++                            {
++                                *slot = value.clone();
++                                return Ok(value);
++                            }
++                            false
++                        }
++                        None => true,
++                    },
++                };
++                if absent {
++                    drop(b);
++                    self.keyed_add_fill(o, s, value.clone(), strict)?;
++                    return Ok(value);
+                 }
+             }
+         }
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index f0cad80..793ad50 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -871,6 +871,8 @@ impl Vm {
+             // Shapes, a key and prototype-chain levels: no object is kept
+             // alive (a dictionary level is pinned by the epoch).
+             keyed_adds: _,
++            // Shapes and string keys.
++            str_finds: _,
+             kernel_strs: _,
+             json_keys: _,
+         } = self;
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 1f442f1..c2b27e5 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -448,6 +448,96 @@ fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
+         & (KEYED_ADDS - 1)
+ }
+ 
++/// A remembered answer to "does an object at `shape` own the string key
++/// `key`, and where": a computed-key read, write or `hasOwnProperty` on a
++/// plain object otherwise walks the shape's keys comparing each one. A
++/// shape's key list never changes, so an answer stays true for as long as
++/// the shape exists, and the entry keeps it (and the key) alive: neither
++/// address can be reused while it is here. One table per VM, indexed by
++/// shape and key ([`Vm::find_str`]).
++pub(crate) struct StrFind {
++    shape: Rc<crate::shape::Shape>,
++    key: JsString,
++    /// Slot and attribute bits as [`pack_found`] packs them.
++    found: u32,
++}
++
++/// Entries in the string-key lookup table (a power of two).
++pub(crate) const STR_FINDS: usize = 512;
++
++/// [`StrFind::found`] for a key the shape does not hold.
++const NOT_FOUND: u32 = u32::MAX;
++
++/// Attribute bits sit above the slot number, as in a shape's own index.
++const FOUND_FLAG_SHIFT: u32 = 24;
++
++#[inline(always)]
++fn pack_found(found: Option<(u32, u8)>) -> u32 {
++    match found {
++        Some((slot, flags)) if slot < 1 << FOUND_FLAG_SHIFT => {
++            slot | u32::from(flags) << FOUND_FLAG_SHIFT
++        }
++        _ => NOT_FOUND,
++    }
++}
++
++#[inline(always)]
++fn unpack_found(found: u32) -> Option<(u32, u8)> {
++    (found != NOT_FOUND).then_some((
++        found & ((1 << FOUND_FLAG_SHIFT) - 1),
++        (found >> FOUND_FLAG_SHIFT) as u8,
++    ))
++}
++
++impl Vm {
++    /// The slot and attribute bits of string key `key` in `shape`, if the
++    /// shape holds it: [`crate::shape::Shape::find`], answered from the
++    /// table when this shape was asked about this very string before.
++    #[inline]
++    pub(crate) fn find_str(
++        &mut self,
++        shape: &Rc<crate::shape::Shape>,
++        key: &JsString,
++    ) -> Option<(u32, u8)> {
++        let Some(word) = key.stored_word() else {
++            return shape
++                .find(&crate::value::StrKey(key))
++                .map(|(slot, _, flags)| (slot, flags));
++        };
++        let mixed = word ^ (Rc::as_ptr(shape) as usize as u64 >> 4);
++        let at = (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & (STR_FINDS - 1);
++        if let Some(e) = &self.str_finds[at] {
++            if Rc::ptr_eq(&e.shape, shape) && e.key.same_stored(key) {
++                return unpack_found(e.found);
++            }
++        }
++        self.find_str_fill(at, shape, key)
++    }
++
++    /// The miss path of [`Vm::find_str`]: walk the shape and remember.
++    #[inline(never)]
++    fn find_str_fill(
++        &mut self,
++        at: usize,
++        shape: &Rc<crate::shape::Shape>,
++        key: &JsString,
++    ) -> Option<(u32, u8)> {
++        let found = shape
++            .find(&crate::value::StrKey(key))
++            .map(|(slot, _, flags)| (slot, flags));
++        let packed = pack_found(found);
++        // A slot number too large to pack is simply not remembered.
++        if found.is_none() || packed != NOT_FOUND {
++            self.str_finds[at] = Some(StrFind {
++                shape: shape.clone(),
++                key: key.clone(),
++                found: packed,
++            });
++        }
++        found
++    }
++}
++
+ fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
+     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
+ }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index d17db6d..55ce541 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -842,6 +842,42 @@ impl std::hash::Hash for JsString {
+ }
+ 
+ impl JsString {
++    /// A word that is equal for two strings that are [`Self::same_stored`]:
++    /// the bytes of an inline string, the address of a plain heap string's
++    /// bytes. `None` for the two rare forms.
++    #[inline(always)]
++    pub(crate) fn stored_word(&self) -> Option<u64> {
++        match &self.0 {
++            Repr::Inline { meta, buf } => {
++                let (lo, hi) = match (buf.split_first_chunk::<8>(), buf.split_last_chunk::<8>()) {
++                    (Some((lo, _)), Some((_, hi))) => {
++                        (u64::from_le_bytes(*lo), u64::from_le_bytes(*hi))
++                    }
++                    // `INLINE_CAP` is at least 8.
++                    _ => (0, 0),
++                };
++                Some(lo ^ hi.rotate_left(29) ^ u64::from(*meta))
++            }
++            Repr::Utf8(h) => Some(Rc::as_ptr(&h.s).cast::<u8>() as usize as u64),
++            _ => None,
++        }
++    }
++
++    /// Whether two strings are the same without reading heap bytes: equal
++    /// inline strings, or two handles on one heap string. Equal strings
++    /// that are stored apart are NOT the same here; it is the test of a
++    /// cache that holds one of the two.
++    #[inline(always)]
++    pub(crate) fn same_stored(&self, other: &Self) -> bool {
++        match (&self.0, &other.0) {
++            (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
++                inline_eq(*a, ab, *b, bb)
++            }
++            (Repr::Utf8(a), Repr::Utf8(b)) => Rc::ptr_eq(&a.s, &b.s),
++            _ => false,
++        }
++    }
++
+     /// The hash of the string's bytes: equal for equal strings, however
+     /// each is stored.
+     #[inline]
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 3fa7d12..e5e23a7 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -600,6 +600,9 @@ pub struct Vm {
+     /// Cached property-adding writes through a computed string key (see
+     /// [`crate::ic::KeyedAdd`]). Empty until the first such write.
+     pub(crate) keyed_adds: Vec<Option<crate::ic::KeyedAdd>>,
++    /// Answers to "where does this shape hold this string key" (see
++    /// [`crate::ic::StrFind`]).
++    pub(crate) str_finds: Box<[Option<crate::ic::StrFind>; crate::ic::STR_FINDS]>,
+     /// Pinned STRING bases for the active loop-kernel activation (mirrors
+     /// `kernel_objs`); cleared after every activation so the pool never
+     /// extends a string's lifetime.
+@@ -694,6 +697,7 @@ impl Vm {
+             forin_pool: Vec::new(),
+             forin_hint: std::cell::Cell::new(None),
+             keyed_adds: Vec::new(),
++            str_finds: Box::new(std::array::from_fn(|_| None)),
+             kernel_strs: Vec::new(),
+             json_keys: std::collections::HashMap::default(),
+             dummy_bf: Rc::new(BytecodeFunction {
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 8ed045a..48ed59a 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -681,3 +681,66 @@ fn property_reads_at_a_site_with_many_shapes() {
+     let expected = r##"23400;12600;g35/undefined/undefined/undefined/d31/g30/undefined/undefined;0,1,2,3000,4000,6,6,-1,8;base;g0;d1;400;found;found;;"##;
+     assert_eq!(run(src), expected);
+ }
++
++/// `hasOwnProperty(k)`, `o[k]` and `o[k] = v` with a string key on a plain
++/// object, answered from the VM's table of shape lookups: the same key text
++/// stored inline, on the heap and as a rope; non-ASCII, index-like and
++/// symbol keys; accessors, read-only and frozen properties; objects whose
++/// shape changes between questions; receivers that are not plain objects;
++/// and more keys than the table holds. Expected values are V8's.
++#[test]
++fn string_keys_looked_up_by_shape() {
++    let src = r##"
++        var out = [];
++        var has = Object.prototype.hasOwnProperty;
++        var o = { alpha: 1, beta: 2, "a longer key than fits inline": 3, "é": 4, 7: "seven" };
++        Object.defineProperty(o, "getter", { get: function () { return "got"; }, enumerable: true });
++        Object.defineProperty(o, "fixed", { value: "ro", writable: false, enumerable: false });
++        var sym = Symbol("alpha");
++        o[sym] = "sym";
++        // The same key text stored three ways: a literal, a string built at run
++        // time, and one that went through a rope.
++        var built = ["al", "pha"].join(""), roped = "a longer key " + "than fits " + "inline";
++        var keys = ["alpha", built, "beta", "gamma", "a longer key than fits inline", roped, "é", "é", "7", 7, "getter", "fixed", sym, "toString", "", "__proto__"];
++        var row = "";
++        for (var r = 0; r < 3; r++) {
++            row = "";
++            for (var i = 0; i < keys.length; i++) row += has.call(o, keys[i]) ? "1" : "0";
++        }
++        out.push(row);
++        var reads = [];
++        for (var r = 0; r < 3; r++) { reads = []; for (var i = 0; i < keys.length; i++) reads.push(typeof o[keys[i]] === "function" ? "fn" : String(o[keys[i]])); }
++        out.push(reads.join(","));
++        // Writes through the same keys: plain, read-only, accessor without setter,
++        // absent (appends), and all of it again once the object is frozen.
++        function writeAll(t, v) { "use strict"; var res = ""; for (var i = 0; i < keys.length; i++) { try { t[keys[i]] = v; res += "w"; } catch (e) { res += "x"; } } return res; }
++        out.push(writeAll(o, 5), o.alpha, o.fixed, o.getter, o.gamma, o[""], Object.keys(o).length);
++        Object.freeze(o);
++        out.push(writeAll(o, 6), o.alpha, has.call(o, "delta"));
++        // The answer follows the shape: the same keys asked of objects that gain,
++        // lose and regain a property.
++        var p = { one: 1, two: 2 }, q = { one: 1, two: 2 };
++        var trace = "";
++        function probe() { trace += (has.call(p, "three") ? "T" : "t") + (has.call(q, "three") ? "T" : "t") + (p["two"] === undefined ? "u" : "d") + ","; }
++        probe(); p.three = 3; probe(); delete p.two; probe(); q.three = 3; probe(); p.two = 22; delete q.three; probe();
++        out.push(trace, p["two"], Object.keys(p).join(""));
++        // Receivers the lookup does not apply to.
++        var px = new Proxy({ alpha: 1 }, { has: function () { return false; }, getOwnPropertyDescriptor: function (t, k) { return k === "ghost" ? { value: 1, configurable: true } : Reflect.getOwnPropertyDescriptor(t, k); } });
++        var arr = ["x", , "z"]; arr.alpha = 1;
++        var str = new String("hey");
++        var fn = function () {}; fn.alpha = 1;
++        out.push([px, arr, str, fn].map(function (t) { return ["alpha", "ghost", "0", "1", "length", "name"].map(function (k) { return has.call(t, k) ? 1 : 0; }).join(""); }).join("/"));
++        out.push(arr["1"], arr["alpha"], str["1"], str["length"], fn["alpha"]);
++        // 600 distinct keys on one shape family: more than the table remembers.
++        var big = {}, okCount = 0;
++        for (var i = 0; i < 600; i++) big["key" + i] = i;
++        for (var r = 0; r < 2; r++) for (var i = 0; i < 700; i++) { var k = "key" + i; if (has.call(big, k) === (i < 600) && big[k] === (i < 600 ? i : undefined)) okCount++; }
++        var small = [];
++        for (var i = 0; i < 300; i++) { var s = {}; s["f" + (i % 50)] = i; s["g" + (i % 7)] = -i; small.push(s); }
++        for (var i = 0; i < 300; i++) { if (has.call(small[i], "f" + (i % 50)) && !has.call(small[i], "f" + ((i + 1) % 50)) && small[i]["g" + (i % 7)] === -i) okCount++; }
++        out.push(okCount);
++        out.join(";")
++    "##;
++    let expected = r##"1110111111111000;1,1,2,undefined,3,3,4,4,seven,seven,got,ro,sym,fn,undefined,[object Object];wwwwwwwwwwxxwwww;5;ro;got;5;5;9;xxxxxxxxxxxxxxxw;5;false;ttd,Ttd,Ttu,TTu,Ttd,;22;onethreetwo;110000/101010/001110/100011;;1;e;3;1;1700"##;
++    assert_eq!(run(src), expected);
++}
+-- 
+2.43.0
+

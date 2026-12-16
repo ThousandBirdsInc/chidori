@@ -1,0 +1,72 @@
+From b353ffb31000fd7283cb524aaf46e19e3d7fdab9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 08:42:55 +0000
+Subject: [PATCH] engine: a VM that is dropped tears its objects down where
+ they sit
+
+Disposing of a VM moved every object out of its heap slot into one
+temporary list and dropped the list: a copy of the whole heap, made at the
+moment the process is at its largest. The objects are now flagged free and
+then dropped in place, as a collection does.
+
+On the console benchmark (callgrind, D1 48K/12/64, LL 2M/16/64):
+  I refs      13,425.4M -> 13,423.9M  (within noise)
+  D1 misses     118.56M ->   117.42M  (-1.0%)
+  LLd misses     17.39M ->    17.13M  (-1.5%)
+  peak memory, sampled every 10 ms: 108 MB -> 96 MB (the old peak was the
+  temporary list, at exit; a 50 ms sampler usually missed it and read 95)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/gc.rs | 32 ++++++++++++++++++++------------
+ 1 file changed, 20 insertions(+), 12 deletions(-)
+
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 793ad50..5558462 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -770,20 +770,28 @@ impl Vm {
+     /// thread's pool. Runs when the VM is disposed or dropped.
+     pub(crate) fn release_heap(&mut self) {
+         let mut lists = std::mem::take(&mut *self.gc_lists.borrow_mut());
+-        let mut dead: Vec<ObjectData> = Vec::with_capacity(lists.objects.len());
+-        for o in lists.objects.drain(..) {
+-            match o.0.cell.try_borrow_mut() {
+-                Ok(mut b) => {
+-                    dead.push(std::mem::replace(&mut *b, ObjectData::dead()));
+-                    o.0.heap.set(HEAP_FREE);
+-                    lists.free.push(o.0);
+-                }
+-                // A borrow leaked past the VM's life: abandon the slot
+-                // rather than reuse it under the borrower.
+-                Err(_) => o.0.heap.set(HEAP_UNOWNED),
++        // In two steps, as in a collection: every slot is flagged free
++        // before the first destructor runs, and each object is then dropped
++        // where it sits (moving them all out first took a copy of the
++        // whole heap).
++        lists.objects.retain(|o| match o.0.cell.try_borrow_mut() {
++            Ok(_) => {
++                o.0.heap.set(HEAP_FREE);
++                true
++            }
++            // A borrow leaked past the VM's life: abandon the slot
++            // rather than reuse it under the borrower.
++            Err(_) => {
++                o.0.heap.set(HEAP_UNOWNED);
++                false
++            }
++        });
++        for o in &lists.objects {
++            if let Ok(mut b) = o.0.cell.try_borrow_mut() {
++                *b = ObjectData::dead();
+             }
+         }
+-        drop(dead);
++        lists.free.extend(lists.objects.drain(..).map(|o| o.0));
+         // Compiled code outlives a VM in the per-thread source caches, and its
+         // inline caches may name dictionary-mode objects of this heap.
+         crate::value::bump_dict_epoch();
+-- 
+2.43.0
+

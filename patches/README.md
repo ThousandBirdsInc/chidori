@@ -110,6 +110,22 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0101 | A register write lets go of an inline string without the drop glue | Instructions −0.88% |
 | 0102 | Test that `indexOf` over ASCII strings agrees with the general search | Test only |
 | 0103 | Upvalue and cell loads test for the TDZ marker in the cell; cell stores skip the drop glue | Instructions −0.54% |
+| 0104 | The table of property-adding keyed writes holds 1024 transitions, not 256 | Instructions −0.80% |
+| 0105 | A property read at a site with many shapes goes straight to the entry that served that shape last | Instructions −0.26% |
+| 0106 | `obj[key]` and `hasOwnProperty` remember where a shape keeps a string key | Instructions −0.59% |
+| 0107 | A regex search skips positions where its first character cannot match | Instructions −0.29% |
+| 0108 | A built-in call checks the depth limit before it starts, not around its result | Function −31.7M; total within noise |
+| 0109 | Replace with a regex no longer re-reads the prototype's attributes or re-hashes the pattern | Instructions −0.64% |
+| 0110 | A VM that is dropped tears its objects down where they sit | Last-level misses −1.5%, peak memory 108 → 96 MB |
+| 0111 | A collection leaves dead objects in their slots, torn down in batches as the slots come up for reuse | Instructions −0.34%, last-level misses −11.9% |
+| 0112 | A build feature counts the register ops a run executes, by site and by adjacent pair | Analysis only, off by default |
+| 0113 | A typeof test fused into a branch stops at a join between the two | Correctness fix for the fusion |
+| 0114 | A short-circuit test jumps straight to the branch it decides | Ops executed −10.2%, instructions −3.0% |
+| 0115 | A typeof test with the literal written first is one type-tag branch | Instructions −0.47% |
+| 0116 | The negation of a constant is decided when the function is translated | Instructions −0.19% |
+| 0117 | A sloppy function binds `this` in the local that holds it | Instructions −0.22% |
+| 0118 | A run of strict compares against constants is one table lookup | Ops executed −3.8%, instructions −0.81% |
+| 0119 | The in-place native call test runs on a stack big enough for an unoptimised build | Test only |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
