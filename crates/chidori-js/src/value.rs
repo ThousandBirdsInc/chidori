@@ -990,8 +990,9 @@ impl std::hash::Hasher for DiscriminantProbe {
 
 impl Clone for Value {
     /// Objects, numbers and booleans are one 16-byte copy behind one
-    /// compare of the tag; `null` and `undefined` one more compare each;
-    /// only the rest take the call.
+    /// compare of the tag; `null` is one more compare and a short string
+    /// (stored inline) two more, ending in the same copy; only the rest
+    /// take the call.
     ///
     /// A `match` alone cannot say that: its arms for the three payload
     /// variants compile to the same copy, but stay three arms of a switch
@@ -1016,9 +1017,15 @@ impl Clone for Value {
                 Value::Null => Value::Null,
                 _ => self.clone_counted(),
             }
-        } else if hint < 5 {
+        } else if hint >= 9 {
+            // A string stored inline owns nothing either: the same copy.
             match self {
-                Value::Undefined => Value::Undefined,
+                Value::String(JsString(Repr::Inline { meta, buf })) => {
+                    Value::String(JsString(Repr::Inline {
+                        meta: *meta,
+                        buf: *buf,
+                    }))
+                }
                 _ => self.clone_counted(),
             }
         } else {
