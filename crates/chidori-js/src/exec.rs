@@ -6265,7 +6265,10 @@ impl Vm {
                                 }
                                 // Asked here, so that a run nobody traces
                                 // makes no call to find that out.
-                                callee.trace_token = self.trace_enter(bf.proto.get());
+                                // (A pooled frame's token is `None`.)
+                                if self.trace_sink.is_some() {
+                                    callee.trace_token = self.trace_enter(bf.proto.get());
+                                }
                                 callee.lean = creg.lean;
                                 set_value_slot(&mut callee.this, this_v);
                                 callee.func = bf;
