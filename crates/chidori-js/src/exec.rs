@@ -3740,6 +3740,7 @@ impl Vm {
                 trace_token: None,
                 skip_delegation_throw: false,
                 lean: 0,
+                ret_dst: 0,
                 eval_vars: None,
                 priv_env: None,
             }),
@@ -5851,6 +5852,20 @@ impl Vm {
         use crate::reg::{ROp, RUnary};
         let mut depth: usize = 0;
         let mut poll: u32 = 0;
+        // Registers 0..num_locals are the localized bindings (already sized
+        // by `init_frame`); the rest are the canonical operand slots.
+        // Grow-only, like `init_frame`: a pooled frame that last served a
+        // larger function keeps its longer (all-`undefined`) register file.
+        // Every frame is given the whole window before it becomes current:
+        // here, and where a call enters its callee.
+        if frame.locals.len() < REG_WINDOW {
+            frame.locals.resize(REG_WINDOW, Value::Undefined);
+        }
+        // Whether the frame about to run may have something waiting for it:
+        // a settled await's value or rejection (the frame this activation
+        // starts with) or a callee's throw. A frame entered by a call, or
+        // returned to with a value, has nothing, and skips the look.
+        let mut resumed = true;
         'frame: loop {
             let proto_rc: Rc<crate::bytecode::FuncProto> = Rc::clone(frame.func.proto.get());
             let proto = &proto_rc;
@@ -5881,26 +5896,24 @@ impl Vm {
                     match outcome {
                         Flow::Return(v) => {
                             self.trace_exit(token, false);
-                            frame.stack.push(v);
+                            // Straight into the register the caller's call
+                            // op names (`Frame::ret_dst`).
+                            let dst = frame.ret_dst as usize & RM;
+                            Value::put(&mut frame.locals[dst], v);
+                            resumed = false;
                         }
                         Flow::Throw(e) => {
                             let pos = self.throw_pos.take();
                             self.record_unwind_frame(&e, proto, pos);
                             self.trace_exit(token, true);
                             frame.pending_throw = Some(e);
+                            resumed = true;
                         }
                         Flow::Suspend(_) => unreachable!("a plain function does not suspend"),
                     }
                     self.call_depth -= 1;
                     continue 'frame;
                 }};
-            }
-            // Registers 0..num_locals are the localized bindings (already sized
-            // by `init_frame`); the rest are the canonical operand slots.
-            // Grow-only, like `init_frame`: a pooled frame that last served a
-            // larger function keeps its longer (all-`undefined`) register file.
-            if frame.locals.len() < REG_WINDOW {
-                frame.locals.resize(REG_WINDOW, Value::Undefined);
             }
             // The register file as a fixed-size window: every register index is
             // masked to the window (`RM`), so the compiler can prove each access
@@ -5924,10 +5937,14 @@ impl Vm {
             // the awaited result arrives on the otherwise unused operand stack
             // (`resume_frame`) and belongs in the await's destination register;
             // a rejection arrives as `pending_throw` and is raised at the await.
+            // A call's result is already in its register (`done!`); what the
+            // callee threw arrives as `pending_throw` too, raised at the call.
             // Only `await` suspends a register frame, so `pending_return` (a
             // generator's `.return()`) never reaches one.
             debug_assert!(frame.pending_return.is_none());
-            if let Some(e) = frame.pending_throw.take() {
+            debug_assert!(resumed || (frame.pending_throw.is_none() && frame.stack.is_empty()));
+            if !resumed {
+            } else if let Some(e) = frame.pending_throw.take() {
                 let at = reg.pos.get(pc.saturating_sub(1)).copied();
                 match self.reg_do_completion(
                     &mut frame,
@@ -5951,12 +5968,10 @@ impl Vm {
                 }
             } else if let Some(v) = frame.stack.pop() {
                 match reg.code.get(pc.wrapping_sub(1)) {
-                    Some(
-                        ROp::Await { dst, .. } | ROp::Call { dst, .. } | ROp::CallRegs { dst, .. },
-                    ) => {
+                    Some(ROp::Await { dst, .. }) => {
                         Value::put(&mut frame.locals[*dst as usize & RM], v);
                     }
-                    _ => unreachable!("a register frame is resumed only at an await or a call"),
+                    _ => unreachable!("a register frame is resumed only at an await"),
                 }
             }
             let mut regs = win!();
@@ -6248,6 +6263,8 @@ impl Vm {
                                         callee.ip = 0;
                                     }
                                 }
+                                // Asked here, so that a run nobody traces
+                                // makes no call to find that out.
                                 callee.trace_token = self.trace_enter(bf.proto.get());
                                 callee.lean = creg.lean;
                                 set_value_slot(&mut callee.this, this_v);
@@ -6256,10 +6273,12 @@ impl Vm {
                                 // let go of it without the drop-glue call.
                                 drop(crate::value::Taken::new(func_v));
                                 frame.ip = pc!();
+                                frame.ret_dst = $dst;
                                 let caller = std::mem::replace(&mut frame, callee);
                                 self.gc_parked.push(caller);
                                 self.gc_running_frames += 1;
                                 depth += 1;
+                                resumed = false;
                                 if self.gc_due.get() && self.gc_block == 0 {
                                     self.gc_safepoint(&frame);
                                 }
@@ -6273,12 +6292,17 @@ impl Vm {
                                     regs = win!();
                                     r
                                 }
-                                DirectCall::Enter(callee) => {
+                                DirectCall::Enter(mut callee) => {
+                                    if callee.locals.len() < REG_WINDOW {
+                                        callee.locals.resize(REG_WINDOW, Value::Undefined);
+                                    }
                                     frame.ip = pc!();
+                                    frame.ret_dst = $dst;
                                     let caller = std::mem::replace(&mut frame, callee);
                                     self.gc_parked.push(caller);
                                     self.gc_running_frames += 1;
                                     depth += 1;
+                                    resumed = false;
                                     if self.gc_due.get() && self.gc_block == 0 {
                                         self.gc_safepoint(&frame);
                                     }

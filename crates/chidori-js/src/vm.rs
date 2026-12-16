@@ -159,6 +159,11 @@ pub struct Frame {
     /// the frame its code can have touched and so what leaving it scrubs.
     /// Zero in every pooled, suspended or imaged frame.
     pub lean: u8,
+    /// While the frame is parked under a call the register loop entered:
+    /// the register that call's result goes to (the call op's `dst`), so
+    /// the return writes it without looking the op up again. Meaningless
+    /// at any other time.
+    pub ret_dst: u16,
     /// For functions containing direct `eval`: the object holding sloppy
     /// eval-introduced `var`s (also pushed as the outermost with-scope, so
     /// dynamic name ops and nested closures resolve them). `None` elsewhere.
