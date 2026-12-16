@@ -548,3 +548,66 @@ fn equality_and_typeof_by_kind() {
     .join("\n");
     assert_eq!(run(src), expected);
 }
+
+/// `dst[name] = value` adding the property, served from the VM's table of
+/// shape transitions: far more transitions than the table holds, and the
+/// receivers a remembered append must not be used for (a setter or a
+/// read-only property up the chain, a non-extensible or frozen object, a
+/// proxy, an array, symbol and non-ASCII keys, a prototype that changes
+/// afterwards). Expected values are V8's.
+#[test]
+fn keyed_writes_that_add_a_property() {
+    let src = r##"
+        var out = [];
+        // Many more (shape, key) pairs than the table has entries: 40 key sets of
+        // 40 keys, copied twice over.
+        var total = 0;
+        for (var round = 0; round < 2; round++) {
+            for (var s = 0; s < 40; s++) {
+                var src = {};
+                for (var k = 0; k < 40; k++) src["k" + ((s * 7 + k * 3) % 97)] = s * 100 + k;
+                var dst = {};
+                for (var name in src) dst[name] = src[name];
+                var names = Object.keys(dst);
+                if (names.join() !== Object.keys(src).join()) out.push("order " + s);
+                for (var i = 0; i < names.length; i++) total += dst[names[i]];
+            }
+        }
+        out.push(total);
+        // The same copy loop meeting receivers the cached append must not serve.
+        function copy(dst, src) { for (var name in src) dst[name] = src[name]; return dst; }
+        var src = { a: 1, b: 2, c: 3 };
+        for (var i = 0; i < 5; i++) copy({}, src);
+        var hits = [];
+        var withSetter = Object.create({ set b(v) { hits.push("set b " + v); } });
+        copy(withSetter, src);
+        out.push(Object.keys(withSetter).join(""), hits.join());
+        var readOnly = Object.create(Object.defineProperty({}, "c", { value: 9, writable: false }));
+        copy(readOnly, src);
+        out.push(Object.keys(readOnly).join(""), readOnly.c);
+        var sealed = Object.preventExtensions({ a: 0 });
+        copy(sealed, src);
+        out.push(JSON.stringify(sealed));
+        var frozenKey = Object.freeze({ a: 7 });
+        copy(frozenKey, src);
+        out.push(JSON.stringify(frozenKey));
+        var log = [];
+        var proxy = new Proxy({}, { set: function (t, k, v) { log.push(k); t[k] = v * 2; return true; } });
+        copy(proxy, src);
+        out.push(log.join(""), JSON.stringify(proxy));
+        var arr = copy([], { 0: "x", 2: "z", length: 5, name: "n" });
+        out.push(arr.length, arr.name, 1 in arr);
+        var sym = Symbol("s"), bySym = {};
+        bySym[sym] = 1; bySym["é"] = 2; bySym["ключ-длинный-ключ"] = 3;
+        out.push(Object.keys(copy({}, bySym)).join("|"), Object.getOwnPropertySymbols(copy({}, bySym)).length);
+        // A prototype that gains a setter after the append was cached.
+        var proto = {}, kids = [];
+        for (var i = 0; i < 4; i++) { var kid = Object.create(proto); kid["late"] = i; kids.push(kid); }
+        Object.defineProperty(proto, "late", { set: function (v) { hits.push("late " + v); } });
+        var kid = Object.create(proto); kid["late"] = 9;
+        out.push(Object.keys(kid).length, hits.join());
+        out.join(";")
+    "##;
+    let expected = r##"6302400;ac;set b 2;ab;9;{"a":1};{"a":7};abc;{"a":2,"b":4,"c":6};5;n;false;é|ключ-длинный-ключ;0;0;set b 2,late 9"##;
+    assert_eq!(run(src), expected);
+}

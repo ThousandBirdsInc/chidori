@@ -361,8 +361,13 @@ pub(crate) struct KeyedAdd {
     epoch: u64,
 }
 
-/// Entries in the keyed-add table (a power of two).
-const KEYED_ADDS: usize = 256;
+/// Entries in the keyed-add table (a power of two). An entry is found by
+/// shape and key alone, so two transitions that land on one index evict
+/// each other on every write, and each eviction is a full `[[Set]]` plus a
+/// walk of the prototype chain. The copy loops of a UI render keep a few
+/// hundred transitions live at once; at 256 entries they collided often
+/// enough that one write in five took that path.
+const KEYED_ADDS: usize = 1024;
 
 /// The table index for a write of `key` to an object at `shape`: the shape's
 /// address mixed with the key's length and its first and last bytes — cheap,
@@ -380,7 +385,8 @@ fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
         }
     }
     h ^= (Rc::as_ptr(shape) as usize as u64) >> 4;
-    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (KEYED_ADDS - 1)
+    (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - KEYED_ADDS.trailing_zeros())) as usize
+        & (KEYED_ADDS - 1)
 }
 
 fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
