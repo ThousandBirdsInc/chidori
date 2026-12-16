@@ -489,7 +489,7 @@ impl Vm {
                     lists.free.pop().expect("refill yields at least one slot")
                 }
             };
-            slot.cell.replace(data);
+            slot.cell.replace(data).discard_dead();
             slot.heap.set(self.heap_id);
             slot.mark.set(0);
             let o = JsObject(slot);

@@ -1985,6 +1985,48 @@ impl ObjectData {
         }
     }
 
+    /// Let go of the contents of a free heap slot that is being given to a
+    /// new object. They are [`ObjectData::dead`]'s, which own a reference
+    /// to the root shape and nothing else, so that is all there is to
+    /// release: the general drop glue (one out-of-line pass over every
+    /// field, for every object allocated) is kept for contents that turn
+    /// out to be anything else.
+    #[inline]
+    pub(crate) fn discard_dead(self) {
+        let shell = !self.one_inline
+            && self.privates.is_none()
+            && matches!(self.internal, Internal::Ordinary)
+            && matches!(
+                self.slot0,
+                PropertyKind::Data {
+                    value: Value::Undefined
+                }
+            )
+            && matches!(&self.props, PropStorage::Shaped { slots, .. } if slots.capacity() == 0);
+        if !shell {
+            drop(self);
+            return;
+        }
+        let ObjectData {
+            props,
+            internal,
+            privates,
+            slot0,
+            ..
+        } = self;
+        // None of these owns anything (checked above).
+        std::mem::forget(internal);
+        std::mem::forget(privates);
+        std::mem::forget(slot0);
+        match props {
+            PropStorage::Shaped { shape, slots } => {
+                std::mem::forget(slots);
+                drop(shape);
+            }
+            dict @ PropStorage::Dict(_) => drop(dict),
+        }
+    }
+
     pub fn new(proto: Option<JsObject>, internal: Internal) -> Self {
         ObjectData {
             proto,
