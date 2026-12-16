@@ -1651,7 +1651,7 @@ pub fn regify(
     // multi-op window map to the window head, whose range then covers the
     // whole emission). `rpc_at` is monotone by construction, so this fills
     // the table left to right.
-    let rpos: Vec<u32> = if pos.len() == code.len() {
+    let mut rpos: Vec<u32> = if pos.len() == code.len() {
         let mut rpos = vec![0u32; e.code.len()];
         for (ip, &p) in pos.iter().enumerate() {
             let (start, end) = (rpc_at[ip] as usize, rpc_at[ip + 1] as usize);
@@ -1695,6 +1695,7 @@ pub fn regify(
         .collect();
     debug_assert_eq!(e.code.len(), e.costs.len());
     debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
+    args_first(&mut e.code, &mut e.costs, &mut rpos, &kernel_resume);
     let direct_args = direct_args(&mut e.code, &kernel_resume);
     let direct_units = direct_args
         .as_deref()
@@ -1706,7 +1707,6 @@ pub fn regify(
     let mut switches = build_switches(&mut e.code, &e.costs, consts);
     // After everything that reads the op sequence: it only adds ops after
     // the argument loads, of kinds already present.
-    let mut rpos = rpos;
     copy_jump_targets(
         &mut e.code,
         &mut e.costs,
@@ -1998,6 +1998,57 @@ fn copy_jump_targets(
     *costs = out_costs;
     if has_pos {
         *rpos = out_pos;
+    }
+}
+
+/// Move the argument loads of a function that binds `this` (and
+/// `new.target`) ahead of that binding, so they form the leading run a
+/// direct call skips ([`RegProto::direct_args`]). The binding reads only
+/// the frame's `this` and `new.target` into registers no argument load
+/// writes, and neither it nor a load can throw or run user code, so the
+/// order between them cannot be observed; each op keeps its budget units
+/// and position. Nothing may jump into the reordered ops.
+fn args_first(code: &mut [ROp], costs: &mut [u32], rpos: &mut [u32], kernel_resume: &[(u32, u32)]) {
+    let m = code
+        .iter()
+        .take(3)
+        .take_while(|op| {
+            matches!(
+                op,
+                ROp::This { .. } | ROp::NewTarget { .. } | ROp::BindThisSloppy { .. }
+            )
+        })
+        .count();
+    if m == 0 {
+        return;
+    }
+    let mut k = 0;
+    while let Some(ROp::Arg { dst, idx }) = code.get(m + k) {
+        let clash = code[..m].iter().any(|op| match op {
+            ROp::This { dst: r } | ROp::NewTarget { dst: r } | ROp::BindThisSloppy { reg: r } => {
+                r == dst
+            }
+            _ => true,
+        });
+        if *idx as usize != k || clash {
+            break;
+        }
+        k += 1;
+    }
+    let end = (m + k) as u32;
+    if k == 0
+        || code.iter().any(|op| match op {
+            ROp::PushTryHandler { catch, finally, .. } => *catch < end || *finally < end,
+            _ => rop_target_mut(&mut op.clone()).is_some_and(|t| *t < end),
+        })
+        || kernel_resume.iter().any(|&(_, rpc)| rpc < end)
+    {
+        return;
+    }
+    code[..m + k].rotate_left(m);
+    costs[..m + k].rotate_left(m);
+    if rpos.len() == code.len() {
+        rpos[..m + k].rotate_left(m);
     }
 }
 

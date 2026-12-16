@@ -1402,3 +1402,67 @@ fn jumps_to_short_blocks_are_copied() {
         );
     }
 }
+
+/// A function that uses `this` binds its parameters before `this`, so a
+/// direct call skips their loads, and binds `new.target` only when its
+/// text can read it. Constructors, methods, nested arrows, `eval` and
+/// sloppy `this` boxing keep their behaviour on both tiers, under every op
+/// budget too.
+#[test]
+fn this_functions_take_direct_arguments() {
+    let src = r#"
+        function P(a, b, c) { this.a = a; this.b = b; this.c = c; }
+        function Q(a) { "use strict"; return [typeof this, a]; }
+        function S(a) { return typeof this + a; }
+        function T(a) { return [new.target === T, a, this instanceof T]; }
+        function U(a) { var f = () => new.target; return [f() === U, a]; }
+        function V(a) { return eval("typeof new.target") + a; }
+        function W(a) { return (() => this.k + a)(); }
+        var p = new P(1, 2);
+        console.log(p.a, p.b, p.c, Q(5), Q.call(7, 6), S.call(1, "x"), S.call(undefined, "y"));
+        console.log(T(1), new T(2), U(3), new U(4), V("v"), new V("w"), W.call({ k: 1 }, 2));
+        var o = { m: function (x, y) { return this.n + x + y; }, n: 10 };
+        var s = 0;
+        for (var i = 0; i < 5; i++) s += o.m(i, 1);
+        console.log(s);
+    "#;
+    let [stack, reg] = both_tiers(src);
+    let out = run_budgeted(&stack, None);
+    assert_eq!(out, run_budgeted(&reg, None));
+    assert_eq!(
+        out.0,
+        [
+            "1 2 undefined [ 'undefined', 5 ] [ 'number', 6 ] objectx objecty",
+            "[ false, 1, false ] [ true, 2, true ] [ false, 3 ] [ true, 4 ] undefinedv {} 3",
+            "65",
+        ]
+    );
+    // The constructor and the method bind their parameters directly.
+    use chidori_js::bytecode::{Const, FuncProto};
+    fn direct(p: &FuncProto, out: &mut Vec<(String, bool)>) {
+        if let Some(reg) = &p.reg {
+            out.push((p.name.to_string(), reg.direct_args.is_some()));
+        }
+        for c in &p.consts {
+            if let Const::Func(nested) = c {
+                direct(nested, out);
+            }
+        }
+    }
+    let mut d = Vec::new();
+    direct(&reg, &mut d);
+    for name in ["P", "S", "m"] {
+        assert!(d.iter().any(|(n, ok)| n == name && *ok), "{name}: {d:?}");
+    }
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in 0..=total + 2 {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}

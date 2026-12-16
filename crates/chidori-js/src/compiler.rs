@@ -2065,6 +2065,7 @@ impl Compiler {
         &mut self,
         kind: FuncKind,
         ctor_fields: Option<&[&PropertyDefinition]>,
+        new_target: bool,
     ) -> R {
         let tc = self.declare("%this", false);
         if kind == FuncKind::DerivedCtor {
@@ -2085,9 +2086,11 @@ impl Compiler {
             }
             self.emit(Op::InitCell(tc));
         }
-        let nt = self.declare("%newtarget", false);
-        self.emit(Op::LoadNewTarget);
-        self.emit(Op::InitCell(nt));
+        if new_target {
+            let nt = self.declare("%newtarget", false);
+            self.emit(Op::LoadNewTarget);
+            self.emit(Op::InitCell(nt));
+        }
         if kind == FuncKind::DerivedCtor {
             // Instance fields/private brands install when `super()` returns,
             // not at constructor entry. The work lives in a closure so a
@@ -7543,9 +7546,27 @@ impl Compiler {
                 params.span.start,
                 body.map(|b| b.span.end).unwrap_or(params.span.end),
             );
+        // The same scan for `new.target` alone: a plain function that uses
+        // `this` but never spells `target` or `super` (or `eval`, which
+        // could read the binding from a nested arrow) binds no
+        // `%newtarget`. Its other readers are class forms, which keep it.
+        let elide_new_target = elide_this_bindings
+            || matches!(
+                kind,
+                FuncKind::Normal | FuncKind::Async | FuncKind::Generator | FuncKind::AsyncGenerator
+            ) && !self.cur_ref().contains_eval
+                && self
+                    .source
+                    .get(
+                        params.span.start as usize
+                            ..body.map(|b| b.span.end).unwrap_or(params.span.end) as usize,
+                    )
+                    .is_some_and(|s| {
+                        !s.contains("target") && !s.contains("super") && !s.contains("eval")
+                    });
         if !arrow {
             if !elide_this_bindings {
-                self.emit_this_and_new_target_bindings(kind, ctor_fields)?;
+                self.emit_this_and_new_target_bindings(kind, ctor_fields, !elide_new_target)?;
             }
             // The `arguments` object is materialized (an allocation per call) only
             // when the body actually mentions `arguments` — the common case skips
