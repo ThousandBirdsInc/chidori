@@ -1986,7 +1986,10 @@ impl ObjectData {
                 },
             );
             if slots.capacity() < 2 {
-                let want = if sized { reach.clamp(2, 4) } else { 4 };
+                // A step other objects took before has a known reach: the
+                // buffer is made for it at once, where growing into it would
+                // reallocate once or twice more per object.
+                let want = if sized { reach.clamp(2, 32) } else { 4 };
                 slots.reserve_exact(want);
             }
             slots.push(first);
