@@ -111,6 +111,11 @@ pub struct Shape {
     /// `toJSON` [[Get]] (a miss on plain objects is unobservable) with two
     /// cell reads per level instead of a chain of key comparisons.
     lacks_to_json: OnceCell<bool>,
+    /// Cached [`Shape::has_enumerable_str_key`]: a shape is immutable, so
+    /// the answer never changes. Every `for-in` asks it of each prototype
+    /// on the receiver's chain, and the walk it replaces visits every node
+    /// of that prototype's shape.
+    enumerable_str: OnceCell<bool>,
     /// key → slot over the whole chain, built lazily once the chain is long
     /// enough that walking beats hashing no more (see [`INDEX_THRESHOLD`]).
     index: OnceCell<FxIndexMap<PropertyKey, u32>>,
@@ -179,6 +184,7 @@ impl Shape {
             index: OnceCell::new(),
             index_armed: std::cell::Cell::new(false),
             lacks_to_json: OnceCell::new(),
+            enumerable_str: OnceCell::new(),
             forin: OnceCell::new(),
             without: RefCell::new(None),
             reach: std::cell::Cell::new(0),
@@ -353,8 +359,15 @@ impl Shape {
         self.all_enumerable
     }
 
-    /// Whether some property is enumerable and string-keyed.
+    /// Whether some property is enumerable and string-keyed (cached; the
+    /// first call per shape walks the chain).
     pub fn has_enumerable_str_key(&self) -> bool {
+        *self
+            .enumerable_str
+            .get_or_init(|| self.has_enumerable_str_key_walk())
+    }
+
+    fn has_enumerable_str_key_walk(&self) -> bool {
         let mut cur = self;
         while cur.parent.is_some() {
             if cur.flags & ATTR_ENUMERABLE != 0 && matches!(cur.key, PropertyKey::Str(_)) {
@@ -517,6 +530,7 @@ impl Shape {
             index: OnceCell::new(),
             index_armed: std::cell::Cell::new(false),
             lacks_to_json: OnceCell::new(),
+            enumerable_str: OnceCell::new(),
             forin: OnceCell::new(),
             without: RefCell::new(None),
             reach: std::cell::Cell::new(self.len() as u32 + 1),
