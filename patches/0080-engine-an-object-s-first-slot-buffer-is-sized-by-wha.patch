@@ -1,0 +1,44 @@
+From c745cd489c740c9d1a8152d8de5ade364cdf2ddf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 02:13:28 +0000
+Subject: [PATCH] engine: an object's first slot buffer is sized by what its
+ shape has seen
+
+push_slot gave the first out-of-line buffer four slots whatever the shape's
+reach hint said, so an object literal or constructor that ends with eight or
+twelve fields grew its buffer once or twice on the way. The first buffer is
+now reach.clamp(2, 32): objects that stay small get a smaller buffer, the
+ones known to grow get the size they will end at.
+
+console benchmark (callgrind, D1 48K/12, LL 2M/16):
+  I refs  16,527,922,592 -> 16,422,235,671  (-0.64%)
+  D1      140,022,939 -> 136,696,329  (-2.4%)
+  LLd     18,179,558 -> 18,117,030
+finish_grow calls from push_slot 480K -> 237K, realloc 274K -> 30K.
+Peak RSS of the benchmark 113.7 MB -> 115.5 MB.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/value.rs | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index ef14a99..26a76b7 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1986,7 +1986,10 @@ impl ObjectData {
+                 },
+             );
+             if slots.capacity() < 2 {
+-                let want = if sized { reach.clamp(2, 4) } else { 4 };
++                // A step other objects took before has a known reach: the
++                // buffer is made for it at once, where growing into it would
++                // reallocate once or twice more per object.
++                let want = if sized { reach.clamp(2, 32) } else { 4 };
+                 slots.reserve_exact(want);
+             }
+             slots.push(first);
+-- 
+2.43.0
+

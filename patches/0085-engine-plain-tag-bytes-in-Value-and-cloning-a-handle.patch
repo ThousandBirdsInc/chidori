@@ -1,0 +1,292 @@
+From bba2aa3514c2b1c889d95da9abc1338a9cc6dfff Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 00:55:05 +0000
+Subject: [PATCH] engine: plain tag bytes in Value, and cloning a handle,
+ number or boolean is one compare and a copy
+
+Value keeps its tag in the unused values of the string representation's
+tag byte. Left to itself the compiler numbered the four string forms
+0..=3 and the other variants 4..=12, so every match on a Value first
+undid that offset (four instructions), and Value::clone then went
+through a jump table: 12.5 instructions for a clone that copies 16
+bytes.
+
+Two changes:
+
+- The string representation numbers its forms 9..=12 explicitly. The
+  other nine variants then take tags 0..=8 in declaration order, so the
+  tag byte is the discriminant (strings: "9 or more"). The order puts
+  Object, Number, Bool first and the three counted variants last, so
+  "is a plain copy" is tag < 3 and "owns a count" is tag >= 7. Size is
+  unchanged (16 bytes); the jit layout's explicit tags are unchanged.
+
+- Value::clone tests an integer hint of the variant (what
+  mem::discriminant feeds a hasher) against a range before matching.
+  A match alone leaves the three payload arms as three switch targets
+  even though they compile to the same 16-byte copy; inside the range
+  test the optimizer sees only identical arms and folds the match away:
+  cmp tag,3; jae; load; store. null and undefined take one more compare
+  each. The hint only selects which complete match runs, so it cannot
+  change the result; a unit test pins the layout it is tuned for.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   16,837,403,725 -> 16,189,787,549  (-3.85%)
+  D1 miss     140,054,864 ->    135,660,393  (-3.14%)
+  LLd miss     18,190,860 ->     18,222,991  (+0.18%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/value.rs | 178 ++++++++++++++++++++++++++++-----
+ 1 file changed, 153 insertions(+), 25 deletions(-)
+
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 45802ce..4f11bb3 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -33,7 +33,16 @@ pub struct JsString(Repr);
+ impl std::panic::UnwindSafe for JsString {}
+ impl std::panic::RefUnwindSafe for JsString {}
+ 
++// The explicit tag values are what gives [`Value`]'s compact layout plain
++// tags. `Value` keeps its own tag in this byte's unused values; with the
++// string forms numbered from 9 the nine other variants take 0..=8, in
++// declaration order, so a variant's tag byte IS its discriminant (strings:
++// "9 or more"). Left to itself the compiler numbers the string forms 0..=3
++// and the rest 4..=12, and every test of a `Value`'s kind first has to
++// undo that offset. The fields are laid out as before (tag byte, then the
++// inline bytes or the pointer at its alignment): 16 bytes either way.
+ #[derive(Clone)]
++#[repr(u8)]
+ enum Repr {
+     /// Short well-formed UTF-8 stored inline — no allocation, no refcount,
+     /// clone is a 24-byte copy. This is the overwhelming majority of strings
+@@ -46,18 +55,18 @@ enum Repr {
+     /// `meta` packs the byte length (low bits) with an is-ASCII flag
+     /// ([`INLINE_ASCII`], computed once at construction) so the per-code-unit
+     /// hot paths (`code_unit_at`, `len_utf16`) stay O(1) without a rescan.
+-    Inline { meta: u8, buf: [u8; INLINE_CAP] },
++    Inline { meta: u8, buf: [u8; INLINE_CAP] } = 9,
+     /// No unpaired surrogate: the bytes are valid UTF-8 (== the legacy model).
+     /// The `Cell` caches the UTF-16 code-unit count ([`UNITS_UNKNOWN`] until
+     /// first computed by `len_utf16`), so repeated `.length` reads are O(1)
+     /// and — because `units == byte len` iff the string is pure ASCII —
+     /// `code_unit_at` can index bytes directly on the overwhelmingly common
+     /// ASCII case instead of walking the prefix per access.
+-    Utf8(Rc<Utf8Heap>),
++    Utf8(Rc<Utf8Heap>) = 10,
+     /// Contains ≥1 unpaired surrogate. `bytes` is well-formed WTF-8; `lossy`
+     /// is the U+FFFD-replaced UTF-8 view that backs `as_str()` (and the host
+     /// boundary); `units` is the exact UTF-16 code-unit count.
+-    Wtf8(Rc<Wtf8Buf>),
++    Wtf8(Rc<Wtf8Buf>) = 11,
+     /// Lazy concatenation of two WELL-FORMED strings (`Utf8`/`Rope` children
+     /// only — a `Wtf8` operand takes the eager code-unit path so surrogate
+     /// re-pairing stays correct). Makes the `s += chunk` build loop O(total)
+@@ -65,7 +74,7 @@ enum Repr {
+     /// exactly once, when something first observes them (`as_str`), into the
+     /// one-shot `flat` cache. `bytes`/`units` are stored so `.length` and the
+     /// engine's string-size guard stay O(1) without flattening.
+-    Rope(Rc<Rope>),
++    Rope(Rc<Rope>) = 12,
+ }
+ 
+ /// A heap string's bytes and its cached UTF-16 length, behind one thin
+@@ -892,33 +901,36 @@ macro_rules! value_enum {
+         pub enum Value { $( $(#[$doc])* $name $( ( $ty ) )? ),* }
+     };
+ }
+-// The order below is the order of the compact (non-`jit`) layout's tag
+-// values: the three reference-counted variants come first, so "does this
+-// value own a count" is one unsigned compare of the tag byte
+-// ([`Value::is_counted`], tested on every register write). With them
+-// scattered among the immediates the same test was a decode of the niche
+-// tag followed by a bit-mask probe. The `jit` layout's tags are the explicit
+-// numbers and do not depend on the order.
++// The order below is the compact (non-`jit`) layout's tag values, 0..=8,
++// with the string forms after them at 9..=12 (see `Repr`). It is chosen so
++// that the questions asked on every register read and write are one
++// unsigned compare of the tag byte each:
++//   - tag < 3: a handle, a number or a boolean. Cloning is a 16-byte copy
++//     ([`Value::clone`]).
++//   - tag < 7: owns no reference count ([`Value::is_counted`] is the
++//     complement, tested on every register write).
++// The `jit` layout's tags are the explicit numbers and do not depend on the
++// order.
+ value_enum! {
+-    String(JsString) = 4,
+-    Symbol(JsSymbol) = 5,
+-    /// The BigInt primitive (arbitrary precision).
+-    BigInt(Rc<BigInt>) = 7,
+-    /// Temporal Dead Zone marker: the value stored in a `let`/`const`/`class`
+-    /// cell after hoisting but before its initializer runs. Reading it (via
+-    /// `LoadCell`/`LoadUpvalue`) throws a `ReferenceError`; it never escapes into
+-    /// user-observable positions.
+-    Uninitialized = 8,
++    Object(JsObject) = 6,
++    Number(f64) = 3,
++    Bool(bool) = 2,
++    Null = 1,
++    Undefined = 0,
+     /// Array hole (elision): the slot in a dense `Internal::Array` for a missing
+     /// index, e.g. index 1 of `[0, , 2]`. `HasProperty` is false at a hole and
+     /// the iteration/own-key machinery skips it; reading it yields `undefined`
+     /// (via the prototype chain). It never escapes into user-observable values.
+     Hole = 9,
+-    Undefined = 0,
+-    Null = 1,
+-    Bool(bool) = 2,
+-    Number(f64) = 3,
+-    Object(JsObject) = 6,
++    /// Temporal Dead Zone marker: the value stored in a `let`/`const`/`class`
++    /// cell after hoisting but before its initializer runs. Reading it (via
++    /// `LoadCell`/`LoadUpvalue`) throws a `ReferenceError`; it never escapes into
++    /// user-observable positions.
++    Uninitialized = 8,
++    Symbol(JsSymbol) = 5,
++    /// The BigInt primitive (arbitrary precision).
++    BigInt(Rc<BigInt>) = 7,
++    String(JsString) = 4,
+ }
+ 
+ /// A value an interpreter op moved out of a register and will let go of
+@@ -953,9 +965,70 @@ impl Drop for Taken {
+     }
+ }
+ 
++/// Reads the number `std::mem::discriminant` hashes: for the compact layout
++/// the variant's position in the declaration, which is also its tag byte.
++#[cfg(not(feature = "jit"))]
++struct DiscriminantProbe(u64);
++
++#[cfg(not(feature = "jit"))]
++impl std::hash::Hasher for DiscriminantProbe {
++    #[inline(always)]
++    fn finish(&self) -> u64 {
++        self.0
++    }
++    #[inline(always)]
++    fn write(&mut self, _bytes: &[u8]) {}
++    #[inline(always)]
++    fn write_isize(&mut self, i: isize) {
++        self.0 = i as u64;
++    }
++    #[inline(always)]
++    fn write_u8(&mut self, i: u8) {
++        self.0 = u64::from(i);
++    }
++}
++
+ impl Clone for Value {
++    /// Objects, numbers and booleans are one 16-byte copy behind one
++    /// compare of the tag; `null` and `undefined` one more compare each;
++    /// only the rest take the call.
++    ///
++    /// A `match` alone cannot say that: its arms for the three payload
++    /// variants compile to the same copy, but stay three arms of a switch
++    /// (a table jump, after decoding the tag). Testing [`Value::kind_hint`]
++    /// first hands the optimizer a range instead: inside `hint < 3` the
++    /// inner `match` has only identical arms left and folds away. The hint
++    /// only chooses which `match` runs; each one is complete by itself, so
++    /// the result is right whatever the hint says.
++    #[cfg(not(feature = "jit"))]
++    #[cfg_attr(not(debug_assertions), inline(always))]
++    fn clone(&self) -> Value {
++        let hint = self.kind_hint();
++        if hint < 3 {
++            match self {
++                Value::Object(o) => Value::Object(*o),
++                Value::Number(n) => Value::Number(*n),
++                Value::Bool(b) => Value::Bool(*b),
++                _ => self.clone_counted(),
++            }
++        } else if hint < 4 {
++            match self {
++                Value::Null => Value::Null,
++                _ => self.clone_counted(),
++            }
++        } else if hint < 5 {
++            match self {
++                Value::Undefined => Value::Undefined,
++                _ => self.clone_counted(),
++            }
++        } else {
++            self.clone_counted()
++        }
++    }
++
+     /// Objects, numbers and the other immediates are plain copies, tested
+     /// for inline; only the reference-counted variants take the call.
++    #[cfg(feature = "jit")]
+     #[cfg_attr(not(debug_assertions), inline(always))]
+     fn clone(&self) -> Value {
+         match self {
+@@ -970,6 +1043,20 @@ impl Clone for Value {
+ }
+ 
+ impl Value {
++    /// The variant's position in the declaration, as an integer the
++    /// optimizer can compare against a range (a `match` or `matches!` gives
++    /// it a switch instead). Read through the one safe window onto it: what
++    /// `std::mem::discriminant` feeds a hasher. Only ever a hint; see
++    /// [`Value::clone`].
++    #[cfg(not(feature = "jit"))]
++    #[inline(always)]
++    fn kind_hint(&self) -> u64 {
++        use std::hash::{Hash, Hasher};
++        let mut probe = DiscriminantProbe(u64::MAX);
++        std::mem::discriminant(self).hash(&mut probe);
++        probe.finish()
++    }
++
+     #[inline(never)]
+     fn clone_counted(&self) -> Value {
+         match self {
+@@ -3168,3 +3255,44 @@ impl ObjectData {
+         }
+     }
+ }
++
++#[cfg(all(test, not(feature = "jit")))]
++mod layout_tests {
++    use super::*;
++
++    /// The compact layout the fast paths are written for: 16 bytes, and
++    /// the hint `Value::clone` branches on numbers the variants in
++    /// declaration order. Nothing breaks if this stops holding (the hint
++    /// only picks between complete `match`es), but cloning gets slower, so
++    /// a compiler that lays the enum out differently should fail here.
++    #[test]
++    fn compact_layout_and_kind_hint() {
++        assert_eq!(std::mem::size_of::<Value>(), 16);
++        assert_eq!(std::mem::size_of::<Option<Value>>(), 16);
++        let sym = JsSymbol(Rc::new(SymbolData {
++            id: 0,
++            description: None,
++        }));
++        let long = "a string too long to be stored inline";
++        let values = [
++            (Value::Object(JsObject::ordinary(None)), 0),
++            (Value::Number(1.5), 1),
++            (Value::Bool(true), 2),
++            (Value::Null, 3),
++            (Value::Undefined, 4),
++            (Value::Hole, 5),
++            (Value::Uninitialized, 6),
++            (Value::Symbol(sym), 7),
++            (Value::bigint(BigInt::from(7)), 8),
++            (Value::str("short"), 9),
++            (Value::str(long), 9),
++        ];
++        for (v, hint) in &values {
++            assert_eq!(v.kind_hint(), *hint, "{v:?}");
++            assert_eq!(v.is_counted(), *hint >= 7, "{v:?}");
++            let c = v.clone();
++            assert_eq!(c.kind_hint(), *hint, "{v:?}");
++            assert_eq!(format!("{c:?}"), format!("{v:?}"));
++        }
++    }
++}
+-- 
+2.43.0
+

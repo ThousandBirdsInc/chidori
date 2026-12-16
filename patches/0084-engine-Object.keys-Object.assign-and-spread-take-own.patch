@@ -1,0 +1,113 @@
+From 1ca6ed62ae5890f7fd311cce8f81184797563f15 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 02:13:32 +0000
+Subject: [PATCH] engine: Object.keys, Object.assign and spread take own keys
+ from the shape's plan
+
+enumerable_own_string_keys and enumerable_own_keys_excluding collected the
+keys of every object by walking its shape chain and checking each
+property's flags. For an ordinary object whose own properties are all
+enumerable data properties they now copy the key list the shape already
+caches for for-in (forin_plan). Object.assign reads and writes string keys
+through elem_get / elem_set, the paths computed member access uses, instead
+of the generic get_prop / set_prop_strict; symbol keys are unchanged.
+
+console benchmark (callgrind, D1 48K/12, LL 2M/16):
+  I refs  16,093,546,659 -> 15,914,597,637  (-1.11%)
+  D1      133,573,669 -> 135,060,588  (+1.1%, within layout noise)
+  LLd     17,469,618 -> 17,429,844
+Measured separately on the full stack: Object.keys plan -110.6M I,
+Object.assign and the excluding variant -36.3M.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs | 17 ++++++++--
+ crates/chidori-js/src/vm.rs                   | 34 +++++++++++++++++++
+ 2 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index d4578bc..4519427 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -1110,10 +1110,23 @@ fn install_object(vm: &mut Vm) {
+             // Copy every enumerable own key (string and symbol), invoking
+             // getters on the source and setters on the target. Proxy-aware.
+             for k in vm.enumerable_own_keys_dyn(&so)? {
+-                let val = vm.get_prop(&Value::Object(so), &k)?;
+                 // Object.assign uses Set(target, key, value, true): a failed
+                 // write (read-only / non-extensible target) throws a TypeError.
+-                vm.set_prop_strict(&Value::Object(target), &k, val)?;
++                match k {
++                    // `target[name] = source[name]` in strict code is the
++                    // same [[Get]] and [[Set]], and goes through the
++                    // computed-key paths: one probe of a plain source, and
++                    // the cached shape step for a key the target gains.
++                    PropertyKey::Str(name) => {
++                        let name = Value::String(name);
++                        let val = vm.elem_get(&Value::Object(so), &name)?;
++                        vm.elem_set(&Value::Object(target), &name, val, true)?;
++                    }
++                    PropertyKey::Sym(_) => {
++                        let val = vm.get_prop(&Value::Object(so), &k)?;
++                        vm.set_prop_strict(&Value::Object(target), &k, val)?;
++                    }
++                }
+             }
+         }
+         Ok(Value::Object(target))
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 5e8e45a..5a98734 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -2382,6 +2382,21 @@ impl Vm {
+         o: &JsObject,
+         excluded: &[PropertyKey],
+     ) -> Result<Vec<PropertyKey>, Value> {
++        {
++            // As in `enumerable_own_string_keys`: an ordinary object with
++            // every property enumerable and a key plan has exactly the
++            // plan's keys, in its order.
++            let b = o.borrow();
++            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
++                if let Some(plan) = b.own_shape().and_then(|s| s.forin_plan()) {
++                    return Ok(plan
++                        .iter()
++                        .filter(|k| !excluded.contains(k))
++                        .cloned()
++                        .collect());
++                }
++            }
++        }
+         let keys = self.own_property_keys(o)?;
+         let is_proxy = matches!(o.borrow().internal, Internal::Proxy(_));
+         let mut out = Vec::new();
+@@ -2458,6 +2473,25 @@ impl Vm {
+ 
+     /// Enumerable own string keys (for `Object.keys`, `for-in` own portion).
+     pub fn enumerable_own_string_keys(&self, obj: &JsObject) -> Vec<JsString> {
++        {
++            // An ordinary object whose shape has a key plan (string keys
++            // only, none an index, so slot order is key order) and whose
++            // properties are all enumerable: the plan is the answer. The
++            // general path below builds the full key list, sorts out index
++            // keys, and looks every key up again for its attributes.
++            let b = obj.borrow();
++            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
++                if let Some(plan) = b.own_shape().and_then(|s| s.forin_plan()) {
++                    let mut out = Vec::with_capacity(plan.len());
++                    for k in plan.iter() {
++                        if let PropertyKey::Str(s) = k {
++                            out.push(s.clone());
++                        }
++                    }
++                    return out;
++                }
++            }
++        }
+         let keys = self.own_keys(obj);
+         let b = obj.borrow();
+         let mut out = Vec::new();
+-- 
+2.43.0
+

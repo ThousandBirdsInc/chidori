@@ -1,0 +1,329 @@
+From e4cb191be92ce622a0fb3fe62f77be7459dc6cad Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 02:13:28 +0000
+Subject: [PATCH] engine: deleting one of an object's last keys keeps it shaped
+
+Any delete turned the object into a dictionary, so every later read and
+write of it missed the inline caches and hashed the key. The benchmark
+deletes a recently added key from objects it goes on using.
+
+own_remove now keeps the object shaped when at most four keys follow the
+deleted one and the object has had fewer than four such deletes: the slot is
+removed and the shape replaced by Shape::without_slot, which replays the
+later keys from the deleted key's parent, so the object lands on the shape
+it would have had if the key had never been added. The result is memoized
+on the shape (one strong entry), so a site that deletes the same key from
+many objects walks the transitions once. Other deletes demote as before.
+delete_prop does one own lookup instead of two.
+
+console benchmark (callgrind, D1 48K/12, LL 2M/16):
+  I refs  16,422,235,671 -> 16,212,756,873  (-1.28%)
+  D1      136,696,329 -> 136,356,349
+  LLd     18,117,030 -> 17,484,989  (-3.5%)
+Without the memo the gain was 45M: the replayed shape's key index was
+rebuilt for every object.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs   |  9 ++---
+ crates/chidori-js/src/shape.rs  | 52 +++++++++++++++++++++++++++--
+ crates/chidori-js/src/value.rs  | 59 +++++++++++++++++++++++++++++----
+ crates/chidori-js/src/vm.rs     | 18 +++++-----
+ docs/js-object-shapes-design.md |  7 ++++
+ 5 files changed, 124 insertions(+), 21 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 4da5288..3a0ccb4 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -5727,10 +5727,11 @@ impl Vm {
+         let idx = frame.enumerators.len() - 1;
+         let (keys, cursor, target, guard) = &mut frame.enumerators[idx];
+         // Guarded fast path: while the target's shape is pointer-identical
+-        // to the snapshot shape, no key was added or deleted since the
+-        // snapshot (adds mint a new shape; deletes demote to dictionary
+-        // mode), so the key at the cursor is live without walking the
+-        // prototype chain. Publishing the (object, key, slot) hint lets the
++        // to the snapshot shape, the target has exactly the snapshot's keys
++        // (an add mints a new shape; a delete moves to another shape or to
++        // dictionary mode, and only re-adding the very key it removed, in
++        // place, leads back), so the key at the cursor is live without
++        // walking the prototype chain. Publishing the (object, key, slot) hint lets the
+         // loop body's `obj[k]` read the slot directly (see `elem_get`).
+         if let (Some(t), Some(g)) = (&target, &guard) {
+             if *cursor < keys.len()
+diff --git a/crates/chidori-js/src/shape.rs b/crates/chidori-js/src/shape.rs
+index d46de0e..3e1a04d 100644
+--- a/crates/chidori-js/src/shape.rs
++++ b/crates/chidori-js/src/shape.rs
+@@ -12,8 +12,10 @@
+ //!   attributes (writable / enumerable / configurable). Whether a property
+ //!   is a data or an accessor property, and its value, live in the
+ //!   per-object slots. Changing an attribute moves the object to the shape
+-//!   with that attribute changed (same keys, same slots); only key REMOVAL
+-//!   (which would shift slot indices) demotes to dictionary mode.
++//!   with that attribute changed (same keys, same slots). Removing one of
++//!   the last few keys moves it to the shape without that key
++//!   ([`Shape::without_slot`]); any other key REMOVAL (which would shift
++//!   the slot indices of a long tail) demotes to dictionary mode.
+ //! - Shapes derive purely from program behavior (keys in insertion order):
+ //!   no addresses, no RNG, nothing serialized — replay determinism is
+ //!   untouched. Shape identity (`Rc::ptr_eq`) is a pure cache-verification
+@@ -127,6 +129,13 @@ pub struct Shape {
+     /// spares each `for-in` the chain walk, the per-key `array_index`
+     /// digit parse, and the plan allocation.
+     forin: OnceCell<Option<Rc<[PropertyKey]>>>,
++    /// The last result of [`Shape::without_slot`]: the slot removed and the
++    /// shape that leaves. Held STRONGLY, unlike a transition: objects built
++    /// alike that later drop the same key pass through the result one at a
++    /// time, and it would otherwise be minted (and its key index built)
++    /// again for each. No cycle can form — the result has one key fewer, and
++    /// a shape's ancestors only ever have fewer still.
++    without: RefCell<Option<(u32, Rc<Shape>)>>,
+ }
+ 
+ impl std::fmt::Debug for Shape {
+@@ -171,6 +180,7 @@ impl Shape {
+             index_armed: std::cell::Cell::new(false),
+             lacks_to_json: OnceCell::new(),
+             forin: OnceCell::new(),
++            without: RefCell::new(None),
+             reach: std::cell::Cell::new(0),
+         })
+     }
+@@ -373,6 +383,43 @@ impl Shape {
+         out
+     }
+ 
++    /// The shape with the key at `slot` (in range) removed and every later
++    /// key one slot down, in the same order with the same attributes: the
++    /// keys after `slot` are re-appended to the shape before it. Each step
++    /// is memoized like any other transition, and the result is remembered
++    /// here, so objects that drop the same key from the same layout share
++    /// it.
++    pub fn without_slot(self: &Rc<Self>, slot: u32) -> Rc<Shape> {
++        if let Some((s, shape)) = &*self.without.borrow() {
++            if *s == slot {
++                return shape.clone();
++            }
++        }
++        let out = self.without_slot_walk(slot);
++        *self.without.borrow_mut() = Some((slot, out.clone()));
++        out
++    }
++
++    fn without_slot_walk(self: &Rc<Self>, slot: u32) -> Rc<Shape> {
++        let mut tail: Vec<(&PropertyKey, u8)> = Vec::new();
++        let mut cur: &Rc<Shape> = self;
++        while cur.slot > slot {
++            tail.push((&cur.key, cur.flags));
++            match &cur.parent {
++                Some(p) => cur = p,
++                None => break,
++            }
++        }
++        let mut out = match &cur.parent {
++            Some(p) => p.clone(),
++            None => return self.clone(),
++        };
++        for (k, f) in tail.into_iter().rev() {
++            out = out.transition_with(k.clone(), f);
++        }
++        out
++    }
++
+     /// The key stored at slot `i` and its attributes, if in range (one walk,
+     /// as [`Shape::key_at`]).
+     pub fn entry_at(&self, i: u32) -> Option<(&PropertyKey, u8)> {
+@@ -471,6 +518,7 @@ impl Shape {
+             index_armed: std::cell::Cell::new(false),
+             lacks_to_json: OnceCell::new(),
+             forin: OnceCell::new(),
++            without: RefCell::new(None),
+             reach: std::cell::Cell::new(self.len() as u32 + 1),
+         });
+         let weak = Rc::downgrade(&child);
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 26a76b7..ed60bca 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1613,8 +1613,9 @@ impl<'a> PropMut<'a> {
+ /// holds the [`PropertyKind`] (a value, or an accessor pair) for the key at
+ /// chain depth `i` — 16 bytes a property. An attribute change moves the
+ /// object to another shape and an accessor is just another slot content, so
+-/// neither demotes; the only edges that demote are the order-destroying
+-/// ones (`delete`) and integer-key spam (see [`Shape::can_append`]). `Dict`
++/// neither demotes; the only edges that demote are a `delete` that is not
++/// one of an object's first few of a key near the end (see
++/// [`SHAPED_DELETES`]) and integer-key spam (see [`Shape::can_append`]). `Dict`
+ /// is a private map of full [`Property`] records,
+ /// verbatim: the battle-tested path every demoted object falls back to
+ /// (objects never re-promote), and the birth mode for exotics/intrinsics.
+@@ -1660,6 +1661,16 @@ impl Default for PropStorage {
+     }
+ }
+ 
++/// A delete keeps the object shaped only when at most this many keys follow
++/// the deleted one (they are re-appended to the shape before it).
++const SHAPED_DELETE_TAIL: u32 = 4;
++
++/// Deletes an object may make and stay shaped. One that deletes more is
++/// being used as a map — keys come and go — and moves to a dictionary on
++/// the next, as every delete used to: each key set such an object passes
++/// through would otherwise mint a shape.
++const SHAPED_DELETES: u8 = 4;
++
+ /// Chain length up to which shaped iteration steps positions in place
+ /// (`key_at` per step: O(len²) parent hops total, ZERO allocation) rather
+ /// than pre-collecting the key list. Stringify/own-keys enumerate every
+@@ -1808,6 +1819,9 @@ pub struct ObjectData {
+     ic_watched: bool,
+     /// Whether the object's ONE property lives in `slot0` (see there).
+     one_inline: bool,
++    /// How many properties were deleted while the object stayed shaped (see
++    /// [`SHAPED_DELETES`]). Sits in padding before `internal`.
++    shaped_deletes: u8,
+     pub internal: Internal,
+     pub proto: Option<JsObject>,
+     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
+@@ -1856,6 +1870,7 @@ impl ObjectData {
+             has_idx_keys: false,
+             ic_watched: false,
+             one_inline: false,
++            shaped_deletes: 0,
+             internal: Internal::Ordinary,
+             privates: None,
+             slot0: PropertyKind::Data {
+@@ -1872,6 +1887,7 @@ impl ObjectData {
+             has_idx_keys: false,
+             ic_watched: false,
+             one_inline: false,
++            shaped_deletes: 0,
+             internal,
+             privates: None,
+             slot0: PropertyKind::Data {
+@@ -1894,6 +1910,7 @@ impl ObjectData {
+             has_idx_keys: false,
+             ic_watched: false,
+             one_inline: false,
++            shaped_deletes: 0,
+             internal: Internal::Ordinary,
+             privates: None,
+             slot0: PropertyKind::Data {
+@@ -1926,6 +1943,7 @@ impl ObjectData {
+             has_idx_keys,
+             ic_watched: false,
+             one_inline: false,
++            shaped_deletes: 0,
+             internal: Internal::Ordinary,
+             privates: None,
+             slot0: PropertyKind::Data {
+@@ -2199,11 +2217,38 @@ impl ObjectData {
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
+-        if let PropStorage::Shaped { shape, .. } = &self.props {
+-            // Deleting an absent key changes nothing: stay shaped. A hit
+-            // shifts the slot indices of everything after it — the one edge
+-            // shapes cannot represent — so demote first (docs §3.4).
+-            shape.lookup(key)?;
++        if let PropStorage::Shaped { shape, slots } = &mut self.props {
++            // Deleting an absent key changes nothing: stay shaped.
++            let (slot, _, flags) = shape.find(key)?;
++            // One of the last few keys, on an object that has not made a
++            // habit of it: move to the shape without the key (the keys
++            // after it are re-appended) and close the gap in the slots. An
++            // object that sheds the bookkeeping keys a library hung on it,
++            // as it is torn down, stays shaped for the rest of its life.
++            let after = shape.len() as u32 - 1 - slot;
++            if after <= SHAPED_DELETE_TAIL && self.shaped_deletes < SHAPED_DELETES {
++                self.shaped_deletes += 1;
++                let next = shape.without_slot(slot);
++                *shape = next;
++                let kind = if self.one_inline {
++                    self.one_inline = false;
++                    std::mem::replace(
++                        &mut self.slot0,
++                        PropertyKind::Data {
++                            value: Value::Undefined,
++                        },
++                    )
++                } else {
++                    slots.remove(slot as usize)
++                };
++                if self.has_idx_keys {
++                    self.has_idx_keys = self.own_keys_iter().any(|k| k.array_index().is_some());
++                }
++                return Some(Property::from_parts(kind, flags));
++            }
++            // Anything else shifts the slot indices of a long tail, or is
++            // an object used as a map: a private dictionary fits both
++            // better (docs §3.4).
+             self.demote();
+         }
+         let removed = match &mut self.props {
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 2261cad..5e8e45a 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -169,10 +169,11 @@ pub struct Frame {
+ }
+ 
+ /// Snapshot-time proof that a for-in enumerator's keys all live in the
+-/// target's own shape: while the target's shape stays pointer-identical (no
+-/// key added — that mints a new shape — and none deleted — that demotes to
+-/// dictionary mode), every snapshot key still exists, so `for_in_next` can
+-/// skip the per-key prototype-chain liveness walk. `slots[i]` is the
++/// target's own shape: while the target's shape stays pointer-identical (a
++/// shape is an exact key list: adding a key mints a new shape, and deleting
++/// one moves to another shape or to dictionary mode), every snapshot key
++/// still exists, so `for_in_next` can skip the per-key prototype-chain
++/// liveness walk. `slots[i]` is the
+ /// target's slot index for `keys[i]`, feeding the [`ForInHint`] that serves
+ /// the classic `obj[k]` read in the loop body as a direct slot load.
+ pub struct ForInGuard {
+@@ -2117,7 +2118,8 @@ impl Vm {
+         let mut b = obj.borrow_mut();
+         // A reified `props` entry for an index shadows the dense slot; honour its
+         // configurable flag and fall through to the ordinary delete below.
+-        let has_props_entry = b.own_contains_key(key);
++        let own_configurable = b.own_get(key).map(|p| p.configurable);
++        let has_props_entry = own_configurable.is_some();
+         if !has_props_entry {
+             if let Internal::Array(arr) = &mut b.internal {
+                 if let Some(idx) = key.array_index() {
+@@ -2148,9 +2150,9 @@ impl Vm {
+                 _ => {}
+             }
+         }
+-        match b.own_get(key) {
+-            Some(p) if !p.configurable => Ok(false),
+-            Some(_) => {
++        match own_configurable {
++            Some(false) => Ok(false),
++            Some(true) => {
+                 b.own_remove(key);
+                 // Removing a reified array-index override exposes the stale dense
+                 // slot it shadowed; clear it so the deleted index reads as a hole.
+diff --git a/docs/js-object-shapes-design.md b/docs/js-object-shapes-design.md
+index 143121d..c39b550 100644
+--- a/docs/js-object-shapes-design.md
++++ b/docs/js-object-shapes-design.md
+@@ -19,6 +19,13 @@ description: "Hidden-class (object shapes) design for the JS engine \u2014 imple
+ > slots) and still never demotes. Dictionary mode keeps whole `Property`
+ > records.
+ >
++> **Update (2026-12-16):** a `delete` no longer always demotes. Deleting one
++> of an object's last few keys moves it to the shape without that key (the
++> keys after it are re-appended, and the result is remembered on the shape
++> it left) and closes the gap in the slots. An object may do this four
++> times; a further delete, or one with a longer tail of keys behind it,
++> demotes as before, so an object used as a map still ends up a dictionary.
++>
+ > Original design note (2026-07-06): this answers the question
+ > [`js-performance-roadmap.md`](./js-performance-roadmap.md) §3.7 deferred —
+ > "revisit with fresh callgrind data; if `get_index_of` still dominates
+-- 
+2.43.0
+

@@ -1,0 +1,86 @@
+From 489ae108743bb42bc6e1487a5ff27f92d1e3d004 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 01:19:46 +0000
+Subject: [PATCH] engine: comparing with null or undefined reads the tag, for
+ == as well as ===
+
+`x == null`, `x === undefined` and their negations (7.3M in the console
+benchmark) went through an out-of-line helper that switched on the
+value's kind through a jump table and returned its answer in memory:
+25 instructions a compare. And only the strict forms were answered
+there; `x == null` (0.87M) built the constant and went on through
+cmp_values and loose_equals.
+
+Loose equality against null/undefined coerces nothing: it is true for
+exactly those two values (loose_equals' first arm) and false for every
+other kind (its last), so all four equality forms are a function of the
+tag. cmp_nil now says so, inline in the two ops that use it; only the
+relational forms (`x < null`), which do coerce, leave for cmp_values.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   16,071,858,978 -> 15,892,744,245  (-1.11%)
+  D1 miss     135,595,238 ->    134,467,449  (-0.83%)
+  LLd miss     18,124,450 ->     18,208,337  (+0.46%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 34 ++++++++++++++++++++--------------
+ 1 file changed, 20 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 3a0ccb4..f0abd75 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -10093,28 +10093,34 @@ impl Vm {
+     }
+ 
+     /// `a <cmp> null` (or `undefined`), identical to [`Vm::cmp_values`]
+-    /// against that value. The strict forms only look at the tag.
+-    #[inline]
++    /// against that value. The four equality forms only look at the tag:
++    /// strictly equal is "the same one of the two", loosely equal is
++    /// "either of the two" for every kind of value (`loose_equals` coerces
++    /// nothing against `null`/`undefined`: its first arm or its last).
++    #[inline(always)]
+     fn cmp_nil(&mut self, cmp: CmpOp, a: &Value, undef: bool) -> Result<bool, Value> {
+-        let same = match a {
+-            Value::Undefined => undef,
+-            Value::Null => !undef,
+-            Value::Number(_) | Value::String(_) | Value::Bool(_) | Value::Object(_) => false,
+-            _ => {
+-                let b = if undef { Value::Undefined } else { Value::Null };
+-                return self.cmp_values(cmp, a, &b);
+-            }
++        let (nil, same) = match a {
++            Value::Undefined => (true, undef),
++            Value::Null => (true, !undef),
++            _ => (false, false),
+         };
+         match cmp {
+             CmpOp::StrictEq => Ok(same),
+             CmpOp::StrictNe => Ok(!same),
+-            _ => {
+-                let b = if undef { Value::Undefined } else { Value::Null };
+-                self.cmp_values(cmp, a, &b)
+-            }
++            CmpOp::Eq => Ok(nil),
++            CmpOp::Ne => Ok(!nil),
++            CmpOp::Lt | CmpOp::Gt | CmpOp::Le | CmpOp::Ge => self.cmp_nil_ordered(cmp, a, undef),
+         }
+     }
+ 
++    /// The relational forms of [`Vm::cmp_nil`], which coerce.
++    #[cold]
++    #[inline(never)]
++    fn cmp_nil_ordered(&mut self, cmp: CmpOp, a: &Value, undef: bool) -> Result<bool, Value> {
++        let b = if undef { Value::Undefined } else { Value::Null };
++        self.cmp_values(cmp, a, &b)
++    }
++
+     pub fn cmp_values(&mut self, cmp: CmpOp, a: &Value, b: &Value) -> Result<bool, Value> {
+         Ok(match cmp {
+             CmpOp::Eq => self.loose_equals(a, b)?,
+-- 
+2.43.0
+

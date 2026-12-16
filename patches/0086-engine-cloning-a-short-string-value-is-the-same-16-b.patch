@@ -1,0 +1,62 @@
+From 0be4b75d51f21bd69f865271f9ec87be8c091cbf Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 01:03:04 +0000
+Subject: [PATCH] engine: cloning a short string value is the same 16-byte copy
+ as a number
+
+A string of up to 14 bytes is stored inline in the value and owns
+nothing, but cloning one took the out-of-line path: a call, a switch on
+the value's kind, a switch on the string's form, then a field-by-field
+copy (about 27 instructions; 8.6M of the benchmark's 72M value clones).
+Value::clone now recognises the inline form by its tag (two more
+compares after the ones for handles/numbers and null) and falls into the
+same copy. `undefined` (0.8% of clones) gives up its inline test for it.
+
+Console benchmark (callgrind, D1 48K/12, LL 2M/16), output hashes equal:
+  I refs   16,189,787,549 -> 16,071,858,978  (-0.73%)
+  D1 miss     135,660,393 ->    135,595,238  (-0.05%)
+  LLd miss     18,222,991 ->     18,124,450  (-0.54%)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/value.rs | 15 +++++++++++----
+ 1 file changed, 11 insertions(+), 4 deletions(-)
+
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 4f11bb3..fb43ae7 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -990,8 +990,9 @@ impl std::hash::Hasher for DiscriminantProbe {
+ 
+ impl Clone for Value {
+     /// Objects, numbers and booleans are one 16-byte copy behind one
+-    /// compare of the tag; `null` and `undefined` one more compare each;
+-    /// only the rest take the call.
++    /// compare of the tag; `null` is one more compare and a short string
++    /// (stored inline) two more, ending in the same copy; only the rest
++    /// take the call.
+     ///
+     /// A `match` alone cannot say that: its arms for the three payload
+     /// variants compile to the same copy, but stay three arms of a switch
+@@ -1016,9 +1017,15 @@ impl Clone for Value {
+                 Value::Null => Value::Null,
+                 _ => self.clone_counted(),
+             }
+-        } else if hint < 5 {
++        } else if hint >= 9 {
++            // A string stored inline owns nothing either: the same copy.
+             match self {
+-                Value::Undefined => Value::Undefined,
++                Value::String(JsString(Repr::Inline { meta, buf })) => {
++                    Value::String(JsString(Repr::Inline {
++                        meta: *meta,
++                        buf: *buf,
++                    }))
++                }
+                 _ => self.clone_counted(),
+             }
+         } else {
+-- 
+2.43.0
+

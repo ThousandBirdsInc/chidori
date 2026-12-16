@@ -85,6 +85,15 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0076 | Return-time register scrub overwrites without testing | Instructions −0.83% |
 | 0077 | A taken branch tests the collection-due flag first and alone | Instructions −0.68% |
 | 0078 | Lean call entry and `Arg` skip drop glue for values that own nothing | Instructions −0.91% |
+| 0079 | A register-tier read asks the site's cached entries before the general lookup | Instructions −1.78% |
+| 0080 | An object's first slot buffer is sized by what its shape has seen | Instructions −0.64%; slot-buffer growths 480K → 237K; peak memory +1.8 MB |
+| 0081 | Deleting one of an object's last keys keeps it shaped | Instructions −1.28%; LL data misses 18.1M → 17.5M |
+| 0082 | Slot append has an inlined fast path; add-transition prototype check unrolled | Instructions −0.50% |
+| 0083 | A shape remembers whether it has an enumerable string key | Instructions −0.24%; D1 misses −2.6% |
+| 0084 | `Object.keys`, `Object.assign` and spread take own keys from the shape's plan | Instructions −1.11% |
+| 0085 | Plain tag bytes in `Value`; cloning a handle, number or boolean is one compare and a copy | Instructions −3.85% |
+| 0086 | Cloning a short string value is the same 16-byte copy | Instructions −0.73% |
+| 0087 | Comparing with `null` or `undefined` reads the tag, for `==` as well as `===` | Instructions −1.11% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

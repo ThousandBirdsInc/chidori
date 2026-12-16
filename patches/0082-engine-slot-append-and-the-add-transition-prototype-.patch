@@ -1,0 +1,112 @@
+From 5ebf3cd3a2bbf70c33b4d59824116db2f0e961b8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 02:13:28 +0000
+Subject: [PATCH] engine: slot append and the add-transition prototype check
+ lose their loops
+
+push_slot is split into an always-inlined fast path (out-of-line buffer with
+room: one Vec push) and an out-of-line slow path for the inline slot and
+buffer growth. set_entry_ok checks the usual one or two prototype levels of
+an add transition with an unrolled protos_match_few instead of iterating the
+level array.
+
+console benchmark (callgrind, D1 48K/12, LL 2M/16):
+  I refs  16,212,756,873 -> 16,131,898,769  (-0.50%)
+  D1      136,356,349 -> 137,176,459  (+0.6%, within layout noise)
+  LLd     17,484,989 -> 17,474,259
+Measured one at a time on the full stack: push_slot split -64.7M I,
+prototype check -30M in ic_set_prop.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/ic.rs    | 34 +++++++++++++++++++++++++++++++++-
+ crates/chidori-js/src/value.rs | 19 ++++++++++++++++++-
+ 2 files changed, 51 insertions(+), 2 deletions(-)
+
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index dfabaab..03bcf98 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -288,6 +288,38 @@ fn protos_match<'a>(
+     cur.is_none()
+ }
+ 
++/// [`protos_match`] for the inline form of an add entry's levels (`None`
++/// only after every `Some`), written out level by level: it runs on every
++/// cached property add.
++#[inline(always)]
++fn protos_match_few(
++    first: Option<&JsObject>,
++    l0: &Option<ChainLevel>,
++    l1: &Option<ChainLevel>,
++) -> bool {
++    let Some(l0) = l0 else {
++        return first.is_none();
++    };
++    let Some(p0) = first else {
++        return false;
++    };
++    let second = {
++        let b = p0.borrow();
++        if !level_ok(l0, p0, &b) {
++            return false;
++        }
++        b.proto
++    };
++    let Some(l1) = l1 else {
++        return second.is_none();
++    };
++    let Some(p1) = second else {
++        return false;
++    };
++    let b = p1.borrow();
++    level_ok(l1, &p1, &b) && b.proto.is_none()
++}
++
+ /// Whether write entry `e` applies to a receiver at `shape` whose prototype
+ /// is `proto`.
+ #[inline(always)]
+@@ -300,7 +332,7 @@ fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<&JsObj
+         SetIcKind::Add { epoch, protos, .. } => {
+             (*epoch == NO_DICT_EPOCH || *epoch == dict_epoch())
+                 && match protos {
+-                    ProtoLevels::Few(l) => protos_match(proto, l.iter().flatten()),
++                    ProtoLevels::Few([l0, l1]) => protos_match_few(proto, l0, l1),
+                     ProtoLevels::Many(l) => protos_match(proto, l.iter()),
+                 }
+         }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index ed60bca..45802ce 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1989,8 +1989,25 @@ impl ObjectData {
+ 
+     /// Append a slot to a shaped object (the caller moves the shape).
+     /// `reach` is the property count to size a new buffer for.
+-    #[inline]
++    ///
++    /// Four appends in five find a buffer with room (every one after an
++    /// object's second property, until it is full), and that case is done
++    /// in the caller: a length check and a 16-byte store.
++    #[inline(always)]
+     fn push_slot(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
++        if let PropStorage::Shaped { slots, .. } = &mut self.props {
++            if !self.one_inline && slots.len() < slots.capacity() {
++                slots.push(kind);
++                return;
++            }
++        }
++        self.push_slot_slow(kind, reach, sized);
++    }
++
++    /// [`Self::push_slot`] for the first two properties and for a full
++    /// buffer.
++    #[inline(never)]
++    fn push_slot_slow(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
+         let PropStorage::Shaped { slots, .. } = &mut self.props else {
+             return;
+         };
+-- 
+2.43.0
+

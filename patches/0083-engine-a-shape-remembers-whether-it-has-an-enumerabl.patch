@@ -1,0 +1,75 @@
+From f406afe8e2d6a6575e218547dfbd6500cc7d7c66 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 02:13:32 +0000
+Subject: [PATCH] engine: a shape remembers whether it has an enumerable string
+ key
+
+for-in asks every object on the prototype chain whether it has an
+enumerable string key; for a shaped object that walked the shape's parent
+chain, touching one shape per key. The answer depends only on the shape and
+is now memoized on it.
+
+console benchmark (callgrind, D1 48K/12, LL 2M/16):
+  I refs  16,131,898,769 -> 16,093,546,659  (-0.24%)
+  D1      137,176,459 -> 133,573,669  (-2.6%)
+  LLd     17,474,259 -> 17,469,618
+Kept for the misses: for_in_enumerate alone loses 1.55M D1 misses.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/shape.rs | 16 +++++++++++++++-
+ 1 file changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/shape.rs b/crates/chidori-js/src/shape.rs
+index 3e1a04d..62eca66 100644
+--- a/crates/chidori-js/src/shape.rs
++++ b/crates/chidori-js/src/shape.rs
+@@ -111,6 +111,11 @@ pub struct Shape {
+     /// `toJSON` [[Get]] (a miss on plain objects is unobservable) with two
+     /// cell reads per level instead of a chain of key comparisons.
+     lacks_to_json: OnceCell<bool>,
++    /// Cached [`Shape::has_enumerable_str_key`]: a shape is immutable, so
++    /// the answer never changes. Every `for-in` asks it of each prototype
++    /// on the receiver's chain, and the walk it replaces visits every node
++    /// of that prototype's shape.
++    enumerable_str: OnceCell<bool>,
+     /// key → slot over the whole chain, built lazily once the chain is long
+     /// enough that walking beats hashing no more (see [`INDEX_THRESHOLD`]).
+     index: OnceCell<FxIndexMap<PropertyKey, u32>>,
+@@ -179,6 +184,7 @@ impl Shape {
+             index: OnceCell::new(),
+             index_armed: std::cell::Cell::new(false),
+             lacks_to_json: OnceCell::new(),
++            enumerable_str: OnceCell::new(),
+             forin: OnceCell::new(),
+             without: RefCell::new(None),
+             reach: std::cell::Cell::new(0),
+@@ -353,8 +359,15 @@ impl Shape {
+         self.all_enumerable
+     }
+ 
+-    /// Whether some property is enumerable and string-keyed.
++    /// Whether some property is enumerable and string-keyed (cached; the
++    /// first call per shape walks the chain).
+     pub fn has_enumerable_str_key(&self) -> bool {
++        *self
++            .enumerable_str
++            .get_or_init(|| self.has_enumerable_str_key_walk())
++    }
++
++    fn has_enumerable_str_key_walk(&self) -> bool {
+         let mut cur = self;
+         while cur.parent.is_some() {
+             if cur.flags & ATTR_ENUMERABLE != 0 && matches!(cur.key, PropertyKey::Str(_)) {
+@@ -517,6 +530,7 @@ impl Shape {
+             index: OnceCell::new(),
+             index_armed: std::cell::Cell::new(false),
+             lacks_to_json: OnceCell::new(),
++            enumerable_str: OnceCell::new(),
+             forin: OnceCell::new(),
+             without: RefCell::new(None),
+             reach: std::cell::Cell::new(self.len() as u32 + 1),
+-- 
+2.43.0
+
