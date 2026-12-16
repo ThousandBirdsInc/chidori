@@ -263,6 +263,12 @@ const CORPUS: &[&str] = &[
     // Negated and loose forms; literal on the left is NOT the fused shape
     // (Typeof lands as the K-fold operand) — must still agree.
     "const nn = (v) => typeof v !== 'number'; const lo = (v) => typeof v == 'string'; console.log(nn(1), nn('a'), lo('a'), lo(1), 'number' === typeof 5, 'x' === typeof 5);",
+    // The literal on the left in branch position, every tag, both
+    // polarities, loose and strict, over a local and over a dying temp.
+    "function id(x) { return x; } function tl(v) { var r = ''; if ('number' === typeof v) r += 'n'; if ('string' == typeof v) r += 's'; if ('boolean' !== typeof v) r += 'B'; if ('undefined' != typeof v) r += 'U'; if ('object' === typeof id(v)) r += 'o'; if ('function' === typeof id(v)) r += 'f'; if ('symbol' === typeof v) r += 'y'; if ('bigint' !== typeof id(v)) r += 'G'; return r; } console.log([1, 's', true, undefined, null, {}, tl, Symbol.iterator, 10n].map(tl).join(' '));",
+    // A flush before the fused branch (a lazy operand below it), and a
+    // join between the typeof and the compare (must NOT fuse).
+    "function g() { return 'number'; } function fl(a, v) { return [a, 'string' === typeof v ? 1 : 2, typeof v !== 'string' ? 3 : 4].join(''); } function jn(c, x) { if ((c ? g() : typeof x) === 'number') return 1; if ('number' === (c ? typeof x : g())) return 2; return 0; } console.log(fl('a', 's'), fl('b', 1), jn(true, 's'), jn(false, 's'), jn(false, 1), jn(true, 1));",
     // A literal OUTSIDE the eight names stays a generic (false) compare.
     "const w = (v) => typeof v === 'Number' || typeof v === 'numbre'; console.log(w(1), w('Number'));",
     // typeof result flowing into a NON-branch consumer (no fusion: stored,
@@ -506,6 +512,51 @@ fn op_budget_sweep_differential() {
     }
 }
 
+/// The fused typeof branch charges what the stack tier charges for the
+/// `typeof`, the constant and the compare-and-branch, at the same point: a
+/// full sweep of every budget from 0 to completion over both operand orders,
+/// a branch that needs a flush before it, and a join between the `typeof`
+/// and the compare (where the fusion must not apply).
+#[test]
+fn typeof_branch_budget_sweep() {
+    let src = r#"
+        function tag(v) { console.log("t:" + v); return v; }
+        function a(v) { if (typeof v === "number") return "n"; if ("string" === typeof v) return "s"; return "?"; }
+        function b(v, w) { return tag(w) + ("function" !== typeof v ? "x" : "f") + (typeof tag(v) == "object" ? "o" : "p"); }
+        function c(k, v) { if ((k ? tag("number") : typeof v) === "number") return 1; return 0; }
+        const vals = [1, "s", null, tag, undefined];
+        for (let i = 0; i < vals.length; i++) {
+            console.log(a(vals[i]) + b(vals[i], i) + c(i % 2, vals[i]));
+        }
+    "#;
+    let protos = [
+        Rc::new(compile_script_regs(src, false).expect("compiles")),
+        Rc::new(compile_script_regs(src, true).expect("compiles")),
+    ];
+    let run_budgeted = |proto: &Rc<FuncProto>, k: u64| {
+        let mut engine = Engine::new();
+        engine.vm.op_budget = Some(k);
+        let func = engine.vm.make_closure(proto.clone(), Vec::new());
+        let res = engine.vm.call(Value::Object(func), Value::Undefined, &[]);
+        let err = match res {
+            Ok(_) => String::new(),
+            Err(e) => engine.vm.error_to_string(&e),
+        };
+        (engine.console().to_vec(), err, engine.vm.op_budget)
+    };
+    let big = 1_000_000u64;
+    let (out, err, left) = run_budgeted(&protos[0], big);
+    assert!(err.is_empty(), "must complete under a large budget: {err}");
+    assert_eq!(out.len(), 5 + 5 * 2 + 2, "{out:?}");
+    let total = big - left.expect("budget still installed");
+    assert!(total > 50 && total < 10_000, "sane sweep bound: {total}");
+    for k in 0..=total + 2 {
+        let stack = run_budgeted(&protos[0], k);
+        let reg = run_budgeted(&protos[1], k);
+        assert_eq!(stack, reg, "budget {k} diverged");
+    }
+}
+
 /// Budget differential over the WHOLE corpus at strategic budget values
 /// (start, midpoints, and the exhaustion/completion boundary): every
 /// translated op shape must charge exactly. A full 0..=total sweep per
@@ -592,6 +643,38 @@ fn typeof_branches_fuse() {
         count_ops(&proto, &|op| matches!(op, ROp::TypeofBr { .. })),
         0,
         "non-typeof-name literals must stay generic"
+    );
+    // The literal written first, as minifiers emit it, fuses the same way;
+    // and with nothing to flush before the branch, the branch stands where
+    // the `typeof` op stood, with no budget landing left behind.
+    let proto = compile_script_regs(
+        "function m(v) { if ('function' === typeof v) return 1; if ('object' != typeof v) return 2; return 3; }",
+        true,
+    )
+    .expect("compiles");
+    assert_eq!(
+        count_ops(&proto, &|op| matches!(op, ROp::TypeofBr { .. })),
+        2,
+        "a typeof compare with the literal on the left must fuse"
+    );
+    assert_eq!(
+        count_ops(&proto, &|op| matches!(
+            op,
+            ROp::Charge | ROp::Unary { .. } | ROp::CmpBrK { .. }
+        )),
+        0,
+        "the fused branch replaces the typeof op outright"
+    );
+    // An ordering compare is not a type test, on either side.
+    let proto = compile_script_regs(
+        "function o(v) { if ('number' < typeof v) return 1; if (typeof v >= 'object') return 2; return 3; }",
+        true,
+    )
+    .expect("compiles");
+    assert_eq!(
+        count_ops(&proto, &|op| matches!(op, ROp::TypeofBr { .. })),
+        0,
+        "ordering compares against a typeof name stay generic"
     );
     // The operand is a DYING TEMP (a call result), not a local: the
     // fused-away `Unary` read it through the take-aware `rd!`, so its `src`

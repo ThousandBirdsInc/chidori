@@ -1055,6 +1055,10 @@ struct Emitter<'a> {
     /// of window units up to and including the anchor. `None` = the anchor
     /// is the window's last unit.
     anchor_units: Option<u32>,
+    /// Set by a fusion that rewrote an already-emitted op into the window's
+    /// anchor instead of emitting one (the `TypeofBr` fusion): the index of
+    /// that op, which takes the window's units on top of its own.
+    folded_into: Option<usize>,
     /// `code.len()` at the most recent label: ops before it ran on the
     /// fall-through path only, so a rewrite that reaches back to an emitted
     /// op (the `TypeofBr` fusion) must find it at or after this index.
@@ -1375,6 +1379,7 @@ pub fn regify(
         costs: Vec::with_capacity(code.len()),
         pending: 0,
         anchor_units: None,
+        folded_into: None,
         label_floor: 0,
     };
     // rpc of each stack ip (branch targets remapped through this at the end).
@@ -1718,6 +1723,12 @@ impl Emitter<'_> {
     /// window units re-enter `pending`. An all-pure emission accumulates
     /// all of its units into `pending` for the next anchor.
     fn assign_cost(&mut self, start: usize, consumed: u32) {
+        if let Some(i) = self.folded_into.take() {
+            debug_assert_eq!(start, self.code.len(), "a folded window emits nothing");
+            self.costs[i] += self.pending + consumed;
+            self.pending = 0;
+            return;
+        }
         let anchor_units = self.anchor_units.take().unwrap_or(consumed);
         for i in start..self.code.len() {
             if !rop_budget_pure(&self.code[i]) {
@@ -2794,75 +2805,10 @@ impl Emitter<'_> {
                 };
                 match konst {
                     Some(k) => {
-                        // `TypeofBr` fusion — the dispatch idiom
-                        // `typeof x === "number"`. Conditions: an equality
-                        // compare against a string literal that IS one of
-                        // the eight typeof names, whose left operand is the
-                        // Temp defined by the immediately preceding
-                        // `Unary{Typeof}` into this position's canonical
-                        // register (`code.last()` — any interleaving
-                        // materialization or flush would have emitted a
-                        // later op, and a consumed/aliased result would not
-                        // sit here as a Temp), with no label between the
-                        // two: a jump landing after the `typeof` brings its
-                        // own value in that register, and the fused branch
-                        // would test the `typeof` operand instead. The popped op's charge moves
-                        // to `pending` so the fused branch charges both
-                        // stack ops' units before the edge. A literal
-                        // outside the eight names (`typeof x === "Number"`)
-                        // keeps the generic compare — it is reachable but
-                        // cold.
-                        let eq_kind = matches!(cmp, CmpOp::StrictEq | CmpOp::Eq);
-                        let ne_kind = matches!(cmp, CmpOp::StrictNe | CmpOp::Ne);
-                        let tag = if eq_kind || ne_kind {
-                            match self.consts.get(k as usize) {
-                                Some(crate::bytecode::Const::String(s)) => {
-                                    TypeofTag::of(s.as_str())
-                                }
-                                _ => None,
-                            }
-                        } else {
-                            None
-                        };
                         let p = self.entries.len().wrapping_sub(1);
-                        let fusable = tag.is_some()
-                            && self.code.len() > self.label_floor
-                            && matches!(self.entries.last(), Some(Entry::Temp))
-                            && matches!(
-                                self.code.last(),
-                                Some(ROp::Unary { kind: RUnary::Typeof, dst, .. })
-                                    if *dst == self.canon(p)
-                            );
-                        if fusable {
-                            // The fused-away Unary becomes a `Charge`
-                            // carrying its already-assigned units, so a
-                            // budgeted run drains at exactly the stack
-                            // tier's points (deferring the units to the
-                            // branch would misattribute them across the
-                            // edge — the sweep differentials catch it).
-                            let unary_idx = self.code.len() - 1;
-                            // The fused-away `Unary` read its operand through
-                            // the take-aware `rd!`, so its `src` may carry
-                            // [`TAKE`]. `TypeofBr` tests by reference and
-                            // indexes the field raw, so the bit is stripped
-                            // here: leaving it on indexed past the register
-                            // file and panicked. Dropping the take only keeps
-                            // the dying temp's value alive until its register
-                            // is rewritten — the branch never needed to own it.
-                            let src = match self.code[unary_idx] {
-                                ROp::Unary { src, .. } => src & !TAKE,
-                                _ => unreachable!("checked above"),
-                            };
-                            self.code[unary_idx] = ROp::Charge;
+                        if let Some(tag) = self.typeof_test(*cmp, k, p) {
                             self.entries.pop();
-                            self.last_def = None;
-                            self.flush_all();
-                            self.push_op(ROp::TypeofBr {
-                                src,
-                                tag: tag.expect("checked above"),
-                                br_on_eq: if eq_kind { if_true } else { !if_true },
-                                target: *target,
-                            });
+                            self.typeof_br(tag, *cmp, if_true, *target);
                         } else {
                             let a = self.pop_reg();
                             self.flush_all();
@@ -2894,6 +2840,15 @@ impl Emitter<'_> {
                             Entry::K(_) | Entry::Null | Entry::Undef
                         ) =>
                     {
+                        // `"function" === typeof x`, as minifiers write it.
+                        let n = self.entries.len();
+                        if let Entry::K(k) = self.entries[n - 2] {
+                            if let Some(tag) = self.typeof_test(*cmp, k, n - 1) {
+                                self.entries.truncate(n - 2);
+                                self.typeof_br(tag, *cmp, if_true, *target);
+                                return Some((true, 1));
+                            }
+                        }
                         let a = self.pop_reg();
                         let lazy = self.entries.pop().expect("checked above");
                         self.last_def = None;
@@ -3022,6 +2977,80 @@ impl Emitter<'_> {
             _ => return None,
         }
         Some((true, 1))
+    }
+
+    /// Whether a compare-and-branch of the value at `entries[p]` against
+    /// constant `k` is the dispatch idiom `typeof x === "number"`, and if so
+    /// the type tag to test. Conditions: an equality compare against a
+    /// string literal that IS one of the eight typeof names, whose other
+    /// operand is the Temp defined by the immediately preceding
+    /// `Unary{Typeof}` into this position's canonical register
+    /// (`code.last()` — any interleaving materialization or flush would
+    /// have emitted a later op, and a consumed/aliased result would not sit
+    /// here as a Temp), with no label between the two: a jump landing after
+    /// the `typeof` brings its own value in that register, and the fused
+    /// branch would test the `typeof` operand instead. A literal outside
+    /// the eight names (`typeof x === "Number"`) keeps the generic compare —
+    /// it is reachable but cold.
+    fn typeof_test(&self, cmp: CmpOp, k: u32, p: usize) -> Option<TypeofTag> {
+        if !matches!(
+            cmp,
+            CmpOp::StrictEq | CmpOp::Eq | CmpOp::StrictNe | CmpOp::Ne
+        ) {
+            return None;
+        }
+        let tag = match self.consts.get(k as usize) {
+            Some(crate::bytecode::Const::String(s)) => TypeofTag::of(s.as_str())?,
+            _ => return None,
+        };
+        let fusable = self.code.len() > self.label_floor
+            && matches!(self.entries.get(p), Some(Entry::Temp))
+            && matches!(
+                self.code.last(),
+                Some(ROp::Unary { kind: RUnary::Typeof, dst, .. })
+                    if *dst == self.canon(p)
+            );
+        fusable.then_some(tag)
+    }
+
+    /// Emit the [`ROp::TypeofBr`] that [`Self::typeof_test`] found, in place
+    /// of the `Unary{Typeof}` just emitted and the compare-and-branch being
+    /// translated. The caller has popped the compare's operands.
+    ///
+    /// When the branch needs no flush before it, the `Unary` itself is
+    /// rewritten into the branch: it keeps the units it was charged, and
+    /// takes this window's on top (`folded_into`) — `typeof` and the constant
+    /// load are effect-free, so charging all of them before the branch is
+    /// what the stack tier does. Otherwise the `Unary` becomes a `Charge`
+    /// carrying its units where they were, and the branch follows the flush.
+    fn typeof_br(&mut self, tag: TypeofTag, cmp: CmpOp, if_true: bool, target: u32) {
+        let eq_kind = matches!(cmp, CmpOp::StrictEq | CmpOp::Eq);
+        let unary_idx = self.code.len() - 1;
+        // The fused-away `Unary` read its operand through the take-aware
+        // `rd!`, so its `src` may carry [`TAKE`]. `TypeofBr` tests by
+        // reference and indexes the field raw, so the bit is stripped here:
+        // leaving it on indexed past the register file and panicked.
+        // Dropping the take only keeps the dying temp's value alive until
+        // its register is rewritten — the branch never needed to own it.
+        let src = match self.code[unary_idx] {
+            ROp::Unary { src, .. } => src & !TAKE,
+            _ => unreachable!("typeof_test matched it"),
+        };
+        let br = ROp::TypeofBr {
+            src,
+            tag,
+            br_on_eq: if eq_kind { if_true } else { !if_true },
+            target,
+        };
+        self.last_def = None;
+        if self.entries.iter().all(|e| *e == Entry::Temp) {
+            self.code[unary_idx] = br;
+            self.folded_into = Some(unary_idx);
+        } else {
+            self.code[unary_idx] = ROp::Charge;
+            self.flush_all();
+            self.push_op(br);
+        }
     }
 
     fn add(&mut self) {
