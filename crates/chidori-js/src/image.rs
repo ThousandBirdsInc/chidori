@@ -2687,7 +2687,7 @@ pub(crate) fn decode(vm: &mut Vm, img: &VmImage) -> R<()> {
         }
         let target = dec.objs[i];
         let mut data = target.borrow_mut();
-        data.proto = proto;
+        data.set_proto(proto);
         data.extensible = o.extensible;
         data.internal = internal;
         data.privates = privates;
@@ -2721,7 +2721,7 @@ pub(crate) fn decode(vm: &mut Vm, img: &VmImage) -> R<()> {
         }
         let mut data = target.borrow_mut();
         data.own_clear();
-        data.proto = proto;
+        data.set_proto(proto);
         data.extensible = ov.extensible;
         data.privates = privates;
         for (k, p) in props {

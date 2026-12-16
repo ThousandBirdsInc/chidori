@@ -1731,10 +1731,10 @@ pub(crate) enum PropStorage {
 }
 
 thread_local! {
-    /// Bumped whenever a dictionary-mode object that an inline cache watches
-    /// (see `ObjectData::ic_watched`) gains or loses a key. Prototype-chain
-    /// caches that passed through such an object record the epoch they were
-    /// filled at and miss once it moves. Purely a cache-validity signal: it
+    /// Bumped whenever an object that an inline cache watches (see
+    /// `ObjectData::ic_watched`) gains or loses a key or is given another
+    /// prototype. Prototype-chain caches that lean on such an object record
+    /// the epoch they were filled at and miss once it moves. Purely a cache-validity signal: it
     /// is never observable and never serialized.
     static DICT_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
@@ -1912,11 +1912,14 @@ pub struct ObjectData {
     /// scan); drift could only ever be toward `true`, which merely declines
     /// a fast path — never toward an unsound `false`.
     has_idx_keys: bool,
-    /// Set once an inline cache records this DICTIONARY-mode object as a
-    /// level of a prototype-chain lookup (see [`dict_epoch`]). A watched
-    /// object bumps the epoch whenever its key set changes, which is what
-    /// invalidates those caches. Never set on shaped objects — their shape
-    /// identity already pins the key set.
+    /// Set once an inline cache leans on this object as a level of a
+    /// prototype chain without re-checking it on every use (see
+    /// [`dict_epoch`]): a DICTIONARY-mode object a cached lookup walked
+    /// through (a shaped one is pinned by its shape there), or an object of
+    /// either mode on the chain of a cached property-adding write. A watched
+    /// object bumps the epoch whenever it gains or loses a key and whenever
+    /// its prototype is replaced ([`ObjectData::set_proto`]), which is what
+    /// invalidates those caches.
     ic_watched: bool,
     /// Whether the object's ONE property lives in `slot0` (see there).
     one_inline: bool,
@@ -1924,6 +1927,8 @@ pub struct ObjectData {
     /// [`SHAPED_DELETES`]). Sits in padding before `internal`.
     shaped_deletes: u8,
     pub internal: Internal,
+    /// The `[[Prototype]]`. Read freely; an object that may already be in
+    /// use is given another one only through [`ObjectData::set_proto`].
     pub proto: Option<JsObject>,
     /// The spec `[[PrivateElements]]` list, keyed by [`PrivateName::id`].
     /// Boxed so the common no-privates object pays one pointer. Attached
@@ -2317,6 +2322,9 @@ impl ObjectData {
                     // step before: size the buffer as the cached path does.
                     let sized = Rc::strong_count(&next) > 1;
                     *shape = next;
+                    if self.ic_watched {
+                        bump_dict_epoch();
+                    }
                     self.push_slot(prop.kind, reach, sized);
                     return None;
                 }
@@ -2457,6 +2465,9 @@ impl ObjectData {
                 // lineage that branches wastes little) instead of 4-8-16-32.
                 let reach = from.note_step(to);
                 *shape = to.clone();
+                if self.ic_watched {
+                    bump_dict_epoch();
+                }
                 self.push_slot(PropertyKind::Data { value }, reach, true);
                 Ok(())
             }
@@ -2643,6 +2654,24 @@ impl ObjectData {
             PropStorage::Dict(m) => m.reserve(n),
             PropStorage::Shaped { slots, .. } => slots.reserve(n),
         }
+    }
+
+    /// Mark this object, of either mode, as part of the prototype chain of a
+    /// cached property-adding write: from now on a key it gains, or another
+    /// prototype it is given, moves the epoch.
+    #[inline]
+    pub fn watch_chain_level(&mut self) {
+        self.ic_watched = true;
+    }
+
+    /// Replace the `[[Prototype]]`. Caches that pinned a prototype chain by
+    /// the identity of its first object rely on this to hear of the change.
+    #[inline]
+    pub fn set_proto(&mut self, proto: Option<JsObject>) {
+        if self.ic_watched {
+            bump_dict_epoch();
+        }
+        self.proto = proto;
     }
 
     /// Allocated capacity of the storage (0 ⇔ nothing allocated yet).

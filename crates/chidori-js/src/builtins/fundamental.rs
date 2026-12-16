@@ -1779,7 +1779,7 @@ pub(crate) fn ordinary_set_prototype_of(vm: &Vm, o: &JsObject, proto: Option<JsO
                 );
         }
     }
-    o.borrow_mut().proto = proto;
+    o.borrow_mut().set_proto(proto);
     true
 }
 
@@ -2533,7 +2533,7 @@ fn install_errors(vm: &mut Vm) {
         } else if let Some(ec) = &error_ctor {
             // A NativeError constructor's [[Prototype]] is the Error constructor
             // (e.g. `Object.getPrototypeOf(RangeError) === Error`).
-            ctor.borrow_mut().proto = Some(*ec);
+            ctor.borrow_mut().set_proto(Some(*ec));
         }
     }
 
@@ -2546,7 +2546,7 @@ fn install_errors(vm: &mut Vm) {
         let ctor = install_error_kind(vm, &proto, name);
         // Subtype ctor inherits from the Error constructor.
         if let Some(ec) = &error_ctor {
-            ctor.borrow_mut().proto = Some(*ec);
+            ctor.borrow_mut().set_proto(Some(*ec));
         }
     }
 
@@ -2665,7 +2665,7 @@ fn install_suppressed_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
         move |vm, t, args| build(vm, t, args),
     );
     if let Some(ec) = error_ctor {
-        ctor.borrow_mut().proto = Some(*ec);
+        ctor.borrow_mut().set_proto(Some(*ec));
     }
     vm.install_ctor("SuppressedError", &ctor, &proto);
 }
@@ -2825,7 +2825,7 @@ fn install_aggregate_error(vm: &mut Vm, error_ctor: Option<&JsObject>) {
         move |vm, t, args| build(vm, t, args),
     );
     if let Some(ec) = error_ctor {
-        ctor.borrow_mut().proto = Some(*ec);
+        ctor.borrow_mut().set_proto(Some(*ec));
     }
     vm.install_ctor("AggregateError", &ctor, &proto);
 }

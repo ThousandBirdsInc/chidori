@@ -329,7 +329,7 @@ fn install_kind_function(
         move |vm, _t, args| compile_kind_function(vm, src_prefix, args),
     );
     // [[Prototype]] of the constructor is %Function% (the Function constructor).
-    ctor.borrow_mut().proto = Some(*function_ctor);
+    ctor.borrow_mut().set_proto(Some(*function_ctor));
     // Constructor.prototype = func_proto (non-writable, non-enumerable, non-config).
     ctor.borrow_mut().own_insert(
         PropertyKey::str("prototype"),

@@ -350,16 +350,35 @@ pub struct IcEntry {
 }
 
 /// The part of an inline-cache site that a cached own-property hit does not
-/// read (see [`IcEntry`]). `repr(C)`: the polymorphic caches come first, so
-/// that their inline first entries start the allocation, and the record is
-/// aligned to a cache line so that each of the two sits within one line of
-/// it as far as its size allows (see [`IcExt`]).
+/// read (see [`IcEntry`]).
+///
+/// Layout (`repr(C)`, aligned to a cache line): a site is a read or a write,
+/// and each kind finds what it consults in ONE line of this record. The
+/// first line is the read side — a borrow flag and the first read entry,
+/// stored inline, so a site that settled on one outcome (a method found on
+/// the prototype of same-shaped receivers is the usual one) answers from it
+/// without following a pointer to an entry list. The second line is the
+/// write side: its own borrow flag, the first write entry inline, and the
+/// list of further ones. The sizes are asserted below.
 #[derive(Default)]
 #[repr(C, align(64))]
 pub struct IcCold {
-    /// Polymorphic caches for everything the monomorphic fields do not
-    /// cover. See [`IcExt`].
-    ext: std::cell::RefCell<IcExt>,
+    /// The first read-side entry; `None` exactly when the site has no read
+    /// entries at all. Read-side entries cover everything the monomorphic
+    /// fields do not: further receiver shapes, properties found any number
+    /// of levels up the prototype chain, getters, keys absent from the
+    /// whole chain, and receivers that are not plain objects (functions,
+    /// arrays, primitives).
+    pub chain0: std::cell::RefCell<Option<ChainIc>>,
+    /// Write-side entries. See [`SetExt`].
+    pub sets: std::cell::RefCell<SetExt>,
+    /// Read-side entries after the first.
+    pub chain: std::cell::RefCell<Vec<ChainIc>>,
+    /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
+    /// site is megamorphic and stops caching.
+    pub fills: std::cell::Cell<u16>,
+    /// Next write entry to replace once the list is full.
+    pub victim: std::cell::Cell<u8>,
     /// As [`IcEntry::own_id`], for `proto_shape`.
     proto_id: std::cell::Cell<usize>,
     holder: std::cell::Cell<Option<crate::value::JsObject>>,
@@ -371,11 +390,21 @@ pub struct IcCold {
     proto_shape: std::cell::Cell<Option<Rc<crate::shape::Shape>>>,
 }
 
+/// The write-side entries of a site: further receiver shapes for in-place
+/// writes, and shape transitions for writes that ADD a property. `set0` is
+/// the first entry; it is `None` exactly when there are no entries at all.
+#[derive(Default)]
+#[repr(C)]
+pub struct SetExt {
+    pub set0: Option<SetIc>,
+    pub more: Vec<SetIc>,
+}
+
 impl std::fmt::Debug for IcCold {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("IcCold")
             .field("proto_id", &self.proto_id.get())
-            .field("ext", &self.ext)
+            .field("fills", &self.fills.get())
             .finish_non_exhaustive()
     }
 }
@@ -441,62 +470,13 @@ impl IcEntry {
     }
     /// The site's polymorphic caches, if it has any.
     #[inline]
-    pub fn ext(&self) -> Option<std::cell::Ref<'_, IcExt>> {
-        self.cold().map(|c| c.ext.borrow())
-    }
-    /// The site's polymorphic caches, if it has any, for a lookup that may
-    /// reorder them.
-    #[inline]
-    pub fn ext_reorder(&self) -> Option<std::cell::RefMut<'_, IcExt>> {
-        self.cold().map(|c| c.ext.borrow_mut())
+    pub fn poly(&self) -> Option<&IcCold> {
+        self.cold()
     }
     /// The site's polymorphic caches, for filling.
     #[inline]
-    pub fn ext_mut(&self) -> std::cell::RefMut<'_, IcExt> {
-        self.cold_or_init().ext.borrow_mut()
-    }
-}
-
-/// The polymorphic part of an inline-cache site.
-///
-/// Layout (`repr(C)`): the first read-side entry is stored inline and comes
-/// first, so a site that settled on one outcome — a method found on the
-/// prototype of same-shaped receivers is the usual one — answers from this
-/// record alone, without following a pointer to an entry list. The first
-/// write-side entry follows it, inline as well: a site is a read or a write,
-/// so a write site finds its entry in the second cache line of the record
-/// (the sizes are asserted below) where it used to follow a pointer to the
-/// entry list and another to the entry's prototype levels.
-#[derive(Default)]
-#[repr(C)]
-pub struct IcExt {
-    /// Read-side entries: further receiver shapes, properties found any
-    /// number of levels up the prototype chain, getters, keys absent from
-    /// the whole chain, and receivers that are not plain objects
-    /// (functions, arrays, primitives). `chain0` is the first entry; it is
-    /// `None` exactly when there are no entries at all.
-    pub chain0: Option<ChainIc>,
-    /// Write-side entries: further receiver shapes for in-place writes, and
-    /// shape transitions for writes that ADD a property. `set0` is the
-    /// first entry; it is `None` exactly when there are no entries at all.
-    pub set0: Option<SetIc>,
-    pub chain: Vec<ChainIc>,
-    pub sets: Vec<SetIc>,
-    /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
-    /// site is megamorphic and stops caching.
-    pub fills: u16,
-    /// Next entry to replace once a list is full.
-    pub victim: u8,
-}
-
-impl std::fmt::Debug for IcExt {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "IcExt({} reads, {} writes)",
-            self.chain.len() + usize::from(self.chain0.is_some()),
-            self.sets.len() + usize::from(self.set0.is_some())
-        )
+    pub fn poly_or_init(&self) -> &IcCold {
+        self.cold_or_init()
     }
 }
 
@@ -585,58 +565,31 @@ pub struct SetIc {
 pub enum SetIcKind {
     /// The receiver owns the key at this slot.
     Own(u32),
-    /// The receiver lacks the key and so does its whole prototype chain
-    /// (`protos`, starting at the receiver's prototype): the write appends
-    /// the property, moving the receiver to shape `to`. `epoch` is
-    /// `value::dict_epoch()` at fill when some level is a dictionary-mode
-    /// object, and [`NO_DICT_EPOCH`] when none is (nothing to check).
+    /// The receiver lacks the key and so does its whole prototype chain: the
+    /// write appends the property, moving the receiver to shape `to`.
+    ///
+    /// The chain is pinned by the IDENTITY of its first object, `proto` (the
+    /// receiver's prototype, `None` for an object without one), and by
+    /// `epoch`, the value of `value::dict_epoch()` at fill. Every object of
+    /// the chain was marked watched when the entry was recorded, and the
+    /// epoch moves whenever a watched object gains a key or is given another
+    /// prototype (and whenever the collector frees anything, so the address
+    /// cannot have been reused). An unmoved epoch therefore says that the
+    /// chain hanging off `proto` is the one that was walked and that the key
+    /// is still absent from all of it — checked without reading any object
+    /// of the chain.
     Add {
         to: Rc<crate::shape::Shape>,
+        proto: Option<crate::value::JsObject>,
         epoch: u64,
-        protos: ProtoLevels,
     },
 }
 
-/// [`SetIcKind::Add::epoch`] of an entry with no dictionary-mode level. The
-/// live epoch counts key-set changes up from zero and never gets here.
-pub const NO_DICT_EPOCH: u64 = u64::MAX;
-
-/// The prototype levels of a [`SetIcKind::Add`] entry. Up to two are stored
-/// in the entry itself — an object made by a constructor has its
-/// constructor's prototype and `Object.prototype` above it, an object
-/// literal just the latter — so checking them reads no other allocation.
-pub enum ProtoLevels {
-    /// `None` only after every `Some`.
-    Few([Option<ChainLevel>; 2]),
-    Many(Box<[ChainLevel]>),
-}
-
-impl ProtoLevels {
-    pub fn new(levels: Vec<ChainLevel>) -> ProtoLevels {
-        if levels.len() > 2 {
-            return ProtoLevels::Many(levels.into_boxed_slice());
-        }
-        let mut it = levels.into_iter();
-        ProtoLevels::Few([it.next(), it.next()])
-    }
-
-    /// The levels in order (fill-time comparisons; a lookup matches on the
-    /// two forms itself).
-    pub fn to_vec(&self) -> Vec<&ChainLevel> {
-        match self {
-            ProtoLevels::Few(l) => l.iter().flatten().collect(),
-            ProtoLevels::Many(l) => l.iter().collect(),
-        }
-    }
-}
-
-// An inline write entry must end where the second cache line of its site's
-// `IcCold` does: the borrow flag, the inline read entry, then this.
-const _: () = assert!(
-    std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() + std::mem::size_of::<SetIc>()
-        <= 128
-);
-const _: () = assert!(std::mem::offset_of!(IcExt, set0) == std::mem::size_of::<Option<ChainIc>>());
+// The read side of a site is one cache line of its `IcCold` and the write
+// side the next one.
+const _: () = assert!(std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() == 64);
+const _: () = assert!(std::mem::size_of::<std::cell::RefCell<SetExt>>() == 64);
+const _: () = assert!(std::mem::offset_of!(IcCold, sets) == 64);
 
 impl FuncProto {
     /// Source position (byte offset) recorded for the op at `ip`, or `None`

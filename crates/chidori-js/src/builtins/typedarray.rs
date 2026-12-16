@@ -185,7 +185,7 @@ fn install_array_buffer(vm: &mut Vm, species: &JsSymbol) {
             return Err(vm.throw_range("ArrayBuffer allocation exceeds engine limit"));
         }
         let buf = vm.new_array_buffer(len);
-        buf.borrow_mut().proto = Some(proto);
+        buf.borrow_mut().set_proto(Some(proto));
         if let Some(max) = max {
             buf.borrow_mut().own_insert(
                 PropertyKey::str(AB_MAX),
@@ -431,7 +431,7 @@ fn install_shared_array_buffer(vm: &mut Vm, species: &JsSymbol) {
             return Err(vm.throw_range("SharedArrayBuffer allocation exceeds engine limit"));
         }
         let buf = vm.new_shared_array_buffer(len, max);
-        buf.borrow_mut().proto = Some(proto);
+        buf.borrow_mut().set_proto(Some(proto));
         Ok(Value::Object(buf))
     };
     let ctor = vm.new_native_ctor(
@@ -2006,7 +2006,7 @@ fn install_kind_ctors(vm: &mut Vm, ta_ctor: &JsObject) {
             construct,
         );
         // Concrete ctor inherits from %TypedArray%.
-        ctor.borrow_mut().proto = Some(*ta_ctor);
+        ctor.borrow_mut().set_proto(Some(*ta_ctor));
         vm.install_ctor(name, &ctor, &proto);
         // Record the INTRINSIC ctor on the base proto so TypedArraySpeciesCreate
         // can use it as the default even after `prototype.constructor` is

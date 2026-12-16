@@ -33,8 +33,8 @@
 use std::rc::Rc;
 
 use crate::bytecode::{
-    ChainIc, ChainLevel, ChainRest, IcEntry, IcExt, ProtoLevels, SetIc, SetIcKind, IC_MAX_DEPTH,
-    IC_MAX_FILLS, IC_WAYS, NO_DICT_EPOCH,
+    ChainIc, ChainLevel, ChainRest, IcCold, IcEntry, SetIc, SetIcKind, IC_MAX_DEPTH, IC_MAX_FILLS,
+    IC_WAYS,
 };
 use crate::value::{
     dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
@@ -121,40 +121,47 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
     }
 }
 
-/// Consult the read entries for a lookup starting at `start`.
+/// Consult the read entries of site `ic` for a lookup starting at `start`.
 ///
 /// The entries are searched in order, and one that answers moves a place
 /// toward the front: a site that sees many receiver shapes (a field read on
 /// every kind of tree node, say) still sees a few of them most of the time,
 /// and those end up being the first ones compared.
 #[inline]
-pub(crate) fn chain_lookup(start: &JsObject, ext: &mut IcExt) -> ChainHit {
-    let Some(first) = &ext.chain0 else {
+pub(crate) fn chain_lookup(start: &JsObject, ic: &IcEntry) -> ChainHit {
+    let Some(cold) = ic.poly() else {
         return ChainHit::Miss;
     };
     // The receiver is borrowed once; most entries are rejected by the
     // pointer compare on their first level.
     let sb = start.borrow();
     let epoch = dict_epoch();
-    match entry_lookup(first, start, &sb, epoch) {
-        ChainHit::Miss => {}
-        hit => return hit,
+    {
+        let first = cold.chain0.borrow();
+        let Some(first) = &*first else {
+            return ChainHit::Miss;
+        };
+        match entry_lookup(first, start, &sb, epoch) {
+            ChainHit::Miss => {}
+            hit => return hit,
+        }
     }
-    later_entries(start, &sb, ext, epoch)
+    later_entries(start, &sb, cold, epoch)
 }
 
 /// [`chain_lookup`] over the entries after the first.
 #[inline]
-fn later_entries(start: &JsObject, sb: &ObjectData, ext: &mut IcExt, epoch: u64) -> ChainHit {
-    for (i, e) in ext.chain.iter().enumerate() {
+fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -> ChainHit {
+    let mut chain = cold.chain.borrow_mut();
+    for (i, e) in chain.iter().enumerate() {
         match entry_lookup(e, start, sb, epoch) {
             ChainHit::Miss => {}
             hit => {
                 match i.checked_sub(1) {
-                    Some(prev) => ext.chain.swap(prev, i),
+                    Some(prev) => chain.swap(prev, i),
                     None => {
-                        if let Some(first) = &mut ext.chain0 {
-                            std::mem::swap(first, &mut ext.chain[0]);
+                        if let Some(first) = &mut *cold.chain0.borrow_mut() {
+                            std::mem::swap(first, &mut chain[0]);
                         }
                     }
                 }
@@ -176,10 +183,11 @@ fn later_entries(start: &JsObject, sb: &ObjectData, ext: &mut IcExt, epoch: u64)
 /// chain that short. The checks are [`entry_lookup`]'s.
 #[inline(never)]
 pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
-    let mut ext = ic.ext_reorder()?;
+    let cold = ic.poly()?;
     let b = o.borrow();
     {
-        let e = ext.chain0.as_ref()?;
+        let first = cold.chain0.borrow();
+        let e = first.as_ref()?;
         if level_ok(&e.first, o, &b) && !(e.has_dict && e.epoch != dict_epoch()) {
             match &e.rest {
                 ChainRest::None => return slot_value(&b, e.slot),
@@ -198,16 +206,13 @@ pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
             }
         }
     }
-    if ext.chain.is_empty() {
-        return None;
-    }
-    later_entry_value(o, &b, &mut ext)
+    later_entry_value(o, &b, cold)
 }
 
 /// The entries after the first, for [`first_entry_value`].
 #[inline(never)]
-fn later_entry_value(o: &JsObject, b: &ObjectData, ext: &mut IcExt) -> Option<Value> {
-    hit_value(later_entries(o, b, ext, dict_epoch()))
+fn later_entry_value(o: &JsObject, b: &ObjectData, cold: &IcCold) -> Option<Value> {
+    hit_value(later_entries(o, b, cold, dict_epoch()))
 }
 
 #[inline(always)]
@@ -266,100 +271,49 @@ fn entry_lookup(e: &ChainIc, start: &JsObject, sb: &ObjectData, epoch: u64) -> C
     ChainHit::Miss
 }
 
-/// Whether the live chain starting at `first` is exactly `levels` and then
-/// ends — the "key is absent from every prototype" half of an add entry.
-#[inline]
-fn protos_match<'a>(
-    first: Option<&JsObject>,
-    levels: impl Iterator<Item = &'a ChainLevel>,
-) -> bool {
-    let mut cur = first.cloned();
-    for level in levels {
-        let Some(c) = cur else { return false };
-        let next = {
-            let b = c.borrow();
-            if !level_ok(level, &c, &b) {
-                return false;
-            }
-            b.proto
-        };
-        cur = next;
-    }
-    cur.is_none()
-}
-
-/// [`protos_match`] for the inline form of an add entry's levels (`None`
-/// only after every `Some`), written out level by level: it runs on every
-/// cached property add.
 #[inline(always)]
-fn protos_match_few(
-    first: Option<&JsObject>,
-    l0: &Option<ChainLevel>,
-    l1: &Option<ChainLevel>,
-) -> bool {
-    let Some(l0) = l0 else {
-        return first.is_none();
-    };
-    let Some(p0) = first else {
-        return false;
-    };
-    let second = {
-        let b = p0.borrow();
-        if !level_ok(l0, p0, &b) {
-            return false;
-        }
-        b.proto
-    };
-    let Some(l1) = l1 else {
-        return second.is_none();
-    };
-    let Some(p1) = second else {
-        return false;
-    };
-    let b = p1.borrow();
-    level_ok(l1, &p1, &b) && b.proto.is_none()
+fn same_proto(a: Option<JsObject>, b: Option<JsObject>) -> bool {
+    match (a, b) {
+        (Some(a), Some(b)) => a.ptr_eq(&b),
+        (None, None) => true,
+        _ => false,
+    }
 }
 
 /// Whether write entry `e` applies to a receiver at `shape` whose prototype
-/// is `proto`.
+/// is `proto` (see [`SetIcKind::Add`] for why the prototype's identity and
+/// the epoch stand for the whole chain).
 #[inline(always)]
-fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<&JsObject>) -> bool {
+fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<JsObject>) -> bool {
     if !Rc::ptr_eq(&e.from, shape) {
         return false;
     }
     match &e.kind {
         SetIcKind::Own(_) => true,
-        SetIcKind::Add { epoch, protos, .. } => {
-            (*epoch == NO_DICT_EPOCH || *epoch == dict_epoch())
-                && match protos {
-                    ProtoLevels::Few([l0, l1]) => protos_match_few(proto, l0, l1),
-                    ProtoLevels::Many(l) => protos_match(proto, l.iter()),
-                }
-        }
+        SetIcKind::Add {
+            proto: p, epoch, ..
+        } => same_proto(*p, proto) && *epoch == dict_epoch(),
     }
 }
 
-/// Consult the write entries for a plain-object receiver (already mutably
-/// borrowed as `b`). `true` means the write was performed.
+/// Consult the write entries of a site for a plain-object receiver (already
+/// mutably borrowed as `b`). `true` means the write was performed.
 #[inline]
-pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool {
-    let Some(first) = &ext.set0 else {
+pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bool {
+    let sets = cold.sets.borrow();
+    let Some(first) = &sets.set0 else {
         return false;
     };
     let Some(shape) = b.own_shape() else {
         return false;
     };
-    // Entries that share `from` differ in the prototype chain they were
-    // recorded against (one constructor body run for several classes).
+    // Entries that share `from` differ in the prototype they were recorded
+    // against (one constructor body run for several classes).
     let proto = b.proto;
-    let e = if set_entry_ok(first, shape, proto.as_ref()) {
+    let e = if set_entry_ok(first, shape, proto) {
         first
     } else {
-        match ext
-            .sets
-            .iter()
-            .find(|e| set_entry_ok(e, shape, proto.as_ref()))
-        {
+        match later_set_entry(&sets.more, shape, proto) {
             Some(e) => e,
             None => return false,
         }
@@ -382,6 +336,16 @@ pub(crate) fn set_lookup(b: &mut ObjectData, ext: &IcExt, value: &Value) -> bool
     }
 }
 
+/// The write entry after the first that applies, for [`set_lookup`].
+#[inline(never)]
+fn later_set_entry<'a>(
+    more: &'a [SetIc],
+    shape: &Rc<crate::shape::Shape>,
+    proto: Option<JsObject>,
+) -> Option<&'a SetIc> {
+    more.iter().find(|e| set_entry_ok(e, shape, proto))
+}
+
 /// A cached property-ADDING write through a computed string key
 /// (`props[name] = value`, the copy loop of an object spread or of an
 /// element factory): assigning `key` to a plain object at shape `from`
@@ -393,9 +357,8 @@ pub(crate) struct KeyedAdd {
     from: Rc<crate::shape::Shape>,
     key: JsString,
     to: Rc<crate::shape::Shape>,
-    protos: Box<[ChainLevel]>,
+    proto: Option<JsObject>,
     epoch: u64,
-    has_dict: bool,
 }
 
 /// Entries in the keyed-add table (a power of two).
@@ -424,46 +387,44 @@ fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
 }
 
-/// Run `f` on the site's extension if it may still take new entries.
-fn with_fillable(ic: &IcEntry, f: impl FnOnce(&mut IcExt)) {
-    let mut ext = ic.ext_mut();
-    if ext.fills >= IC_MAX_FILLS {
+/// Run `f` on the site's polymorphic caches if they may still take new
+/// entries.
+fn with_fillable(ic: &IcEntry, f: impl FnOnce(&IcCold)) {
+    let cold = ic.poly_or_init();
+    let fills = cold.fills.get();
+    if fills >= IC_MAX_FILLS {
         return;
     }
-    ext.fills += 1;
-    if ext.fills == IC_MAX_FILLS {
+    cold.fills.set(fills + 1);
+    if fills + 1 == IC_MAX_FILLS {
         // Megamorphic: stop paying for entries that keep missing.
-        ext.chain0 = None;
-        ext.chain = Vec::new();
-        ext.set0 = None;
-        ext.sets = Vec::new();
+        *cold.chain0.borrow_mut() = None;
+        *cold.chain.borrow_mut() = Vec::new();
+        *cold.sets.borrow_mut() = Default::default();
         return;
     }
-    f(&mut ext);
+    f(cold);
 }
 
 fn fillable(ic: &IcEntry) -> bool {
-    ic.ext().is_none_or(|e| e.fills < IC_MAX_FILLS)
+    ic.poly().is_none_or(|c| c.fills.get() < IC_MAX_FILLS)
 }
 
 fn push_chain(ic: &IcEntry, entry: ChainIc) {
-    with_fillable(ic, |ext| {
+    with_fillable(ic, |cold| {
         let same = |o: &ChainIc| {
             same_level(&o.first, &entry.first)
                 && same_levels(o.rest.as_slice(), entry.rest.as_slice())
         };
-        if let Some(old) = ext
-            .chain0
-            .iter_mut()
-            .chain(ext.chain.iter_mut())
-            .find(|o| same(o))
-        {
+        let mut chain0 = cold.chain0.borrow_mut();
+        let mut chain = cold.chain.borrow_mut();
+        if let Some(old) = chain0.iter_mut().chain(chain.iter_mut()).find(|o| same(o)) {
             *old = entry;
-        } else if ext.chain0.is_none() {
-            ext.chain0 = Some(entry);
-        } else if ext.chain.len() + 1 < IC_WAYS {
-            ext.chain.push(entry);
-        } else if let Some(last) = ext.chain.last_mut() {
+        } else if chain0.is_none() {
+            *chain0 = Some(entry);
+        } else if chain.len() + 1 < IC_WAYS {
+            chain.push(entry);
+        } else if let Some(last) = chain.last_mut() {
             // Full: hits move entries toward the front, so the last one is
             // the one that has gone longest without answering.
             *last = entry;
@@ -471,36 +432,50 @@ fn push_chain(ic: &IcEntry, entry: ChainIc) {
     });
 }
 
+/// Whether `a` and `b` describe the same write: one of them replaces the
+/// other at a site.
+fn same_set(a: &SetIc, b: &SetIc) -> bool {
+    Rc::ptr_eq(&a.from, &b.from)
+        && match (&a.kind, &b.kind) {
+            (SetIcKind::Add { proto: x, .. }, SetIcKind::Add { proto: y, .. }) => {
+                same_proto(*x, *y)
+            }
+            _ => true,
+        }
+}
+
 fn push_set(ic: &IcEntry, entry: SetIc) {
-    with_fillable(ic, |ext| {
-        let same = |o: &SetIc| {
-            Rc::ptr_eq(&o.from, &entry.from)
-                && match (&o.kind, &entry.kind) {
-                    (SetIcKind::Add { protos: a, .. }, SetIcKind::Add { protos: b, .. }) => {
-                        let (a, b) = (a.to_vec(), b.to_vec());
-                        a.len() == b.len() && a.iter().zip(&b).all(|(x, y)| same_level(x, y))
-                    }
-                    _ => true,
-                }
-        };
-        if let Some(old) = ext
+    // An entry whose epoch moved is recorded again as it was (the collector
+    // moves the epoch every time it frees something). That is a refresh and
+    // not a further outcome of the site, so it is not counted towards the
+    // site's fill budget: a long-running program would otherwise turn every
+    // one of its property-adding sites megamorphic.
+    if let Some(cold) = ic.poly() {
+        let mut sets = cold.sets.borrow_mut();
+        let sets = &mut *sets;
+        if let Some(old) = sets
             .set0
             .iter_mut()
-            .chain(ext.sets.iter_mut())
-            .find(|o| same(o))
+            .chain(sets.more.iter_mut())
+            .find(|o| same_set(o, &entry))
         {
             *old = entry;
-        } else if ext.set0.is_none() {
-            ext.set0 = Some(entry);
-        } else if ext.sets.len() + 1 < IC_WAYS {
-            ext.sets.push(entry);
+            return;
+        }
+    }
+    with_fillable(ic, |cold| {
+        let mut sets = cold.sets.borrow_mut();
+        if sets.set0.is_none() {
+            sets.set0 = Some(entry);
+        } else if sets.more.len() + 1 < IC_WAYS {
+            sets.more.push(entry);
         } else {
             // Full: replace the entries in turn, the inline one included.
-            let v = ext.victim as usize % IC_WAYS;
-            ext.victim = ext.victim.wrapping_add(1);
+            let v = cold.victim.get() as usize % IC_WAYS;
+            cold.victim.set(cold.victim.get().wrapping_add(1));
             match v.checked_sub(1) {
-                Some(i) => ext.sets[i] = entry,
-                None => ext.set0 = Some(entry),
+                Some(i) => sets.more[i] = entry,
+                None => sets.set0 = Some(entry),
             }
         }
     });
@@ -639,14 +614,13 @@ impl Vm {
         } else {
             self.set_prop(&base, &key, value)?;
         }
-        if let Some((from, protos, dicts)) = plan {
+        if let Some((from, chain)) = plan {
             let to = match o.borrow().own_shape() {
                 Some(s) if s.appends(&from, &key) => s.clone(),
                 _ => return Ok(()),
             };
-            let has_dict = !dicts.is_empty();
-            for d in &dicts {
-                d.borrow_mut().watch_for_ic();
+            for level in &chain {
+                level.borrow_mut().watch_chain_level();
             }
             push_set(
                 ic,
@@ -654,12 +628,8 @@ impl Vm {
                     from,
                     kind: SetIcKind::Add {
                         to,
-                        epoch: if has_dict {
-                            dict_epoch()
-                        } else {
-                            NO_DICT_EPOCH
-                        },
-                        protos: ProtoLevels::new(protos),
+                        proto: chain.first().copied(),
+                        epoch: dict_epoch(),
                     },
                 },
             );
@@ -683,8 +653,8 @@ impl Vm {
         };
         Rc::ptr_eq(&e.from, shape)
             && e.key == *name
-            && (!e.has_dict || e.epoch == dict_epoch())
-            && protos_match(b.proto.as_ref(), e.protos.iter())
+            && e.epoch == dict_epoch()
+            && same_proto(e.proto, b.proto)
             && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
     }
 
@@ -708,14 +678,13 @@ impl Vm {
         } else {
             self.set_prop(&base, &key, value)?;
         }
-        if let Some((from, protos, dicts)) = plan {
+        if let Some((from, chain)) = plan {
             let to = match o.borrow().own_shape() {
                 Some(s) if s.appends(&from, &key) => s.clone(),
                 _ => return Ok(()),
             };
-            let has_dict = !dicts.is_empty();
-            for d in &dicts {
-                d.borrow_mut().watch_for_ic();
+            for level in &chain {
+                level.borrow_mut().watch_chain_level();
             }
             if self.keyed_adds.is_empty() {
                 self.keyed_adds.resize_with(KEYED_ADDS, || None);
@@ -725,23 +694,23 @@ impl Vm {
                 from,
                 key: name.clone(),
                 to,
-                protos: protos.into_boxed_slice(),
+                proto: chain.first().copied(),
                 epoch: dict_epoch(),
-                has_dict,
             });
         }
         Ok(())
     }
 
     /// The cacheable description of "assigning `key` to `o` appends an own
-    /// property": the receiver's current shape and its prototype chain, none
-    /// of whose levels holds the key. `None` when the write is anything else.
+    /// property": the receiver's current shape and the objects of its
+    /// prototype chain, none of which holds the key. `None` when the write
+    /// is anything else.
     fn set_add_plan(
         &self,
         o: &JsObject,
         key: &PropertyKey,
         ic: Option<&IcEntry>,
-    ) -> Option<(Rc<crate::shape::Shape>, Vec<ChainLevel>, Vec<JsObject>)> {
+    ) -> Option<(Rc<crate::shape::Shape>, Vec<JsObject>)> {
         let plain = match key {
             PropertyKey::Str(name) => plain_key(name),
             PropertyKey::Sym(_) => false,
@@ -760,19 +729,18 @@ impl Vm {
             }
             (from, b.proto)
         };
-        let mut levels = Vec::new();
-        let mut dicts = Vec::new();
+        let mut chain = Vec::new();
         while let Some(c) = cur {
             let next = {
                 let b = c.borrow();
-                if exotic_lookup(&b) || levels.len() >= IC_MAX_DEPTH || b.own_contains_key(key) {
+                if exotic_lookup(&b) || chain.len() >= IC_MAX_DEPTH || b.own_contains_key(key) {
                     return None;
                 }
-                record_level(&c, &b, &mut levels, &mut dicts);
                 b.proto
             };
+            chain.push(c);
             cur = next;
         }
-        Some((from, levels, dicts))
+        Some((from, chain))
     }
 }

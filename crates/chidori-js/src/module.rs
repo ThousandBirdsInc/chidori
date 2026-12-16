@@ -327,7 +327,7 @@ impl Vm {
             if let Some(cell) = meta_cell {
                 if matches!(*cell.borrow(), Value::Uninitialized) {
                     let meta = self.new_object();
-                    meta.borrow_mut().proto = None;
+                    meta.borrow_mut().set_proto(None);
                     *cell.borrow_mut() = Value::Object(meta);
                 }
             }

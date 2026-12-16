@@ -4041,7 +4041,7 @@ impl Vm {
                         if !echoes_arg && !is_proxy && matches!(new_target, Value::Object(_)) {
                             let p = self.get_prop(new_target, &PropertyKey::str("prototype"))?;
                             if let Value::Object(po) = p {
-                                res.borrow_mut().proto = Some(po);
+                                res.borrow_mut().set_proto(Some(po));
                             }
                         }
                     }
@@ -4839,11 +4839,7 @@ impl Vm {
                     // shape, a getter) would otherwise pay a full — and
                     // failing — own-property lookup on every visit before
                     // reaching the entry that answers it.
-                    let poly = match ic.ext_reorder() {
-                        Some(mut ext) => crate::ic::chain_lookup(o, &mut ext),
-                        None => crate::ic::ChainHit::Miss,
-                    };
-                    match poly {
+                    match crate::ic::chain_lookup(o, ic) {
                         crate::ic::ChainHit::Value(v) => return Ok(v),
                         crate::ic::ChainHit::Getter(g) => {
                             drop(b);
@@ -4901,10 +4897,7 @@ impl Vm {
                 let hit = if poly_missed {
                     crate::ic::ChainHit::Miss
                 } else {
-                    match ic.ext_reorder() {
-                        Some(mut ext) => crate::ic::chain_lookup(&start, &mut ext),
-                        None => crate::ic::ChainHit::Miss,
-                    }
+                    crate::ic::chain_lookup(&start, ic)
                 };
                 return match hit {
                     crate::ic::ChainHit::Value(v) => Ok(v),
@@ -4969,8 +4962,8 @@ impl Vm {
                     }
                     // Polymorphic entries (src/ic.rs): further shapes, and
                     // cached transitions for writes that add the property.
-                    if let Some(ext) = ic.ext() {
-                        if crate::ic::set_lookup(&mut b, &ext, &value) {
+                    if let Some(cold) = ic.poly() {
+                        if crate::ic::set_lookup(&mut b, cold, &value) {
                             return Ok(value);
                         }
                     }
@@ -5759,8 +5752,8 @@ impl Vm {
     pub(crate) fn set_proto_from_literal(obj: &Value, v: Value) {
         if let Value::Object(o) = obj {
             match v {
-                Value::Object(p) => o.borrow_mut().proto = Some(p),
-                Value::Null => o.borrow_mut().proto = None,
+                Value::Object(p) => o.borrow_mut().set_proto(Some(p)),
+                Value::Null => o.borrow_mut().set_proto(None),
                 // Non-object, non-null values are silently ignored.
                 _ => {}
             }
@@ -9455,7 +9448,7 @@ impl Vm {
                         // constructor itself still inherits %Function.prototype%.
                         let p = self.get_prop(&ctor, &PropertyKey::str("prototype"))?;
                         if let Value::Object(po) = p {
-                            po.borrow_mut().proto = None;
+                            po.borrow_mut().set_proto(None);
                         }
                     }
                     _ => {
@@ -9479,9 +9472,9 @@ impl Vm {
                             };
                         let p = self.get_prop(&ctor, &PropertyKey::str("prototype"))?;
                         if let Value::Object(po) = p {
-                            po.borrow_mut().proto = proto_parent;
+                            po.borrow_mut().set_proto(proto_parent);
                         }
-                        ctor_obj.borrow_mut().proto = Some(so);
+                        ctor_obj.borrow_mut().set_proto(Some(so));
                     }
                 }
             }

@@ -419,7 +419,7 @@ impl Realm {
 
 /// Set the `[[Prototype]]` link of `obj`.
 fn set_proto(obj: &JsObject, proto: &JsObject) {
-    obj.borrow_mut().proto = Some(*proto);
+    obj.borrow_mut().set_proto(Some(*proto));
 }
 
 pub fn init_realm(vm: &mut Vm) {
