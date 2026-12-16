@@ -763,6 +763,27 @@ pub enum CmpOp {
     Ge,
 }
 
+impl CmpOp {
+    /// One of `==`, `!=`, `===`, `!==`.
+    #[inline(always)]
+    pub fn is_equality(self) -> bool {
+        matches!(
+            self,
+            CmpOp::Eq | CmpOp::Ne | CmpOp::StrictEq | CmpOp::StrictNe
+        )
+    }
+    /// `===` or `!==`.
+    #[inline(always)]
+    pub fn is_strict(self) -> bool {
+        matches!(self, CmpOp::StrictEq | CmpOp::StrictNe)
+    }
+    /// `!=` or `!==`.
+    #[inline(always)]
+    pub fn is_negated(self) -> bool {
+        matches!(self, CmpOp::Ne | CmpOp::StrictNe)
+    }
+}
+
 /// The instruction set. Jump targets are absolute indices into `code`, patched
 /// by the compiler.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]

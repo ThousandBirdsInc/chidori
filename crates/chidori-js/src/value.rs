@@ -24,8 +24,26 @@ use std::rc::Rc;
 /// `Rc<str>` model: cheap clone, `as_str()` borrows directly, zero overhead.
 /// Only strings that actually contain an unpaired surrogate pay for the `Wtf8`
 /// arm. See [`crate::wtf8`].
-#[derive(Clone)]
 pub struct JsString(Repr);
+
+impl Clone for JsString {
+    /// An inline string is copied whole and a plain heap string bumps its
+    /// count, each behind one compare of the form's tag; the two rare
+    /// forms go out of line. (The derived impl switched on the form
+    /// through a jump table first, and copied the inline bytes field by
+    /// field.)
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn clone(&self) -> JsString {
+        match &self.0 {
+            Repr::Inline { meta, buf } => JsString(Repr::Inline {
+                meta: *meta,
+                buf: *buf,
+            }),
+            Repr::Utf8(h) => JsString(Repr::Utf8(Rc::clone(h))),
+            _ => self.clone_rare(),
+        }
+    }
+}
 
 // A string holds no object handle (its only interior mutability is the
 // rope's flatten cache), so a native closure may capture one freely. See
@@ -120,6 +138,34 @@ const INLINE_CAP: usize = 14;
 /// Bit in `Repr::Inline::meta` marking a pure-ASCII buffer (unit count ==
 /// byte count, and byte index == unit index). The low bits hold the length.
 const INLINE_ASCII: u8 = 0x80;
+
+/// A short ASCII string in the inline representation, built at compile
+/// time (what [`inline_repr`] builds at run time).
+const fn inline_ascii(s: &str) -> JsString {
+    let bytes = s.as_bytes();
+    assert!(bytes.len() <= INLINE_CAP);
+    let mut buf = [0u8; INLINE_CAP];
+    let mut i = 0;
+    while i < bytes.len() {
+        assert!(bytes[i].is_ascii());
+        buf[i] = bytes[i];
+        i += 1;
+    }
+    JsString(Repr::Inline {
+        meta: bytes.len() as u8 | INLINE_ASCII,
+        buf,
+    })
+}
+
+// The eight `typeof` names, for [`Value::typeof_value`].
+const TYPEOF_UNDEFINED: JsString = inline_ascii("undefined");
+const TYPEOF_OBJECT: JsString = inline_ascii("object");
+const TYPEOF_BOOLEAN: JsString = inline_ascii("boolean");
+const TYPEOF_NUMBER: JsString = inline_ascii("number");
+const TYPEOF_STRING: JsString = inline_ascii("string");
+const TYPEOF_SYMBOL: JsString = inline_ascii("symbol");
+const TYPEOF_FUNCTION: JsString = inline_ascii("function");
+const TYPEOF_BIGINT: JsString = inline_ascii("bigint");
 
 /// Decode an inline `meta` byte into the byte length.
 fn inline_len(meta: u8) -> usize {
@@ -709,14 +755,53 @@ impl PartialEq for JsString {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
             (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
-                a == b && ab == bb
+                inline_eq(*a, ab, *b, bb)
             }
             _ => self.eq_general(other),
         }
     }
 }
 
+/// Whether two inline strings are equal: the 14 buffer bytes compared as
+/// two overlapping words (bytes 0..8 and 6..14) with no branch between
+/// them, and the `meta` bytes. Buffers are zero past their length (see
+/// [`JsString::eq_general`]), so this is content equality. Comparing the
+/// arrays with `==` splits them 8 + 6 and assembles the six-byte tail from
+/// two loads, a shift and a mask on each side.
+#[inline(always)]
+fn inline_eq(a: u8, ab: &[u8; INLINE_CAP], b: u8, bb: &[u8; INLINE_CAP]) -> bool {
+    #[inline(always)]
+    fn words(buf: &[u8; INLINE_CAP]) -> (u64, u64) {
+        match (buf.split_first_chunk::<8>(), buf.split_last_chunk::<8>()) {
+            (Some((lo, _)), Some((_, hi))) => (u64::from_le_bytes(*lo), u64::from_le_bytes(*hi)),
+            // `INLINE_CAP` is at least 8.
+            _ => (0, 0),
+        }
+    }
+    let (a0, a1) = words(ab);
+    let (b0, b1) = words(bb);
+    (a == b) & (((a0 ^ b0) | (a1 ^ b1)) == 0)
+}
+
 impl JsString {
+    /// Whether two strings both stored inline are equal; `None` when
+    /// either is stored another way (and `==` has more to do).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn eq_if_inline(&self, other: &Self) -> Option<bool> {
+        match (&self.0, &other.0) {
+            (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
+                Some(inline_eq(*a, ab, *b, bb))
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Clone`] for the forms it does not handle inline.
+    #[inline(never)]
+    fn clone_rare(&self) -> JsString {
+        JsString(self.0.clone())
+    }
+
     #[inline(never)]
     fn eq_general(&self, other: &Self) -> bool {
         // Pointer-equality fast path: strings are shared by `Rc`, and the hot
@@ -733,7 +818,7 @@ impl JsString {
             // general slice path calls `memcmp` — this pair dominates the
             // property-key and for-in-key compares of glue code.
             (Repr::Inline { meta: a, buf: ab }, Repr::Inline { meta: b, buf: bb }) => {
-                a == b && ab == bb
+                inline_eq(*a, ab, *b, bb)
             }
             (Repr::Utf8(a), Repr::Utf8(b)) if Rc::ptr_eq(&a.s, &b.s) => true,
             (Repr::Wtf8(a), Repr::Wtf8(b)) if Rc::ptr_eq(a, b) => true,
@@ -1080,6 +1165,52 @@ impl Value {
         probe.finish()
     }
 
+    /// `ToBoolean`. Objects, booleans and numbers are answered behind one
+    /// range test of [`Value::kind_hint`], the empty values behind a
+    /// second; a single `match` over every variant is a table jump instead.
+    /// As in [`Value::clone`], the hint only chooses which `match` runs.
+    #[cfg(not(feature = "jit"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn truthy(&self) -> bool {
+        let hint = self.kind_hint();
+        if hint < 3 {
+            match self {
+                Value::Object(_) => true,
+                Value::Bool(b) => *b,
+                Value::Number(n) => *n != 0.0 && !n.is_nan(),
+                _ => self.truthy_general(),
+            }
+        } else if hint < 7 {
+            match self {
+                Value::Null | Value::Undefined | Value::Hole | Value::Uninitialized => false,
+                _ => self.truthy_general(),
+            }
+        } else {
+            self.truthy_general()
+        }
+    }
+
+    /// `ToBoolean`.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn truthy(&self) -> bool {
+        self.truthy_general()
+    }
+
+    /// `ToBoolean` for every kind of value.
+    #[cfg_attr(not(feature = "jit"), inline(never))]
+    fn truthy_general(&self) -> bool {
+        match self {
+            Value::Undefined | Value::Uninitialized | Value::Hole | Value::Null => false,
+            Value::Bool(b) => *b,
+            Value::Number(n) => *n != 0.0 && !n.is_nan(),
+            Value::String(s) => s.byte_len() != 0,
+            Value::Symbol(_) => true,
+            Value::BigInt(n) => !num_traits::Zero::is_zero(n.as_ref()),
+            Value::Object(_) => true,
+        }
+    }
+
     #[inline(never)]
     fn clone_counted(&self) -> Value {
         match self {
@@ -1194,6 +1325,54 @@ impl Value {
             _ => None,
         }
     }
+    /// The `typeof` operator's result as a string value, equal to
+    /// [`Value::type_of`]'s name. The eight names are short enough to be
+    /// stored inline, so each is a constant sixteen bytes: nothing is
+    /// looked up, compared or counted. An object (where the answer needs a
+    /// look at it) is tested for first; see [`Value::clone`] on the hint.
+    #[cfg(not(feature = "jit"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn typeof_value(&self) -> Value {
+        if self.kind_hint() < 1 {
+            if let Value::Object(o) = self {
+                return Value::String(if o.borrow().is_callable() {
+                    TYPEOF_FUNCTION
+                } else {
+                    TYPEOF_OBJECT
+                });
+            }
+        }
+        self.typeof_value_general()
+    }
+
+    /// The `typeof` operator's result as a string value.
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn typeof_value(&self) -> Value {
+        self.typeof_value_general()
+    }
+
+    /// [`Value::typeof_value`] for every kind of value.
+    #[cfg_attr(not(feature = "jit"), inline(never))]
+    fn typeof_value_general(&self) -> Value {
+        Value::String(match self {
+            Value::Undefined | Value::Uninitialized | Value::Hole => TYPEOF_UNDEFINED,
+            Value::Null => TYPEOF_OBJECT,
+            Value::Bool(_) => TYPEOF_BOOLEAN,
+            Value::Number(_) => TYPEOF_NUMBER,
+            Value::String(_) => TYPEOF_STRING,
+            Value::Symbol(_) => TYPEOF_SYMBOL,
+            Value::BigInt(_) => TYPEOF_BIGINT,
+            Value::Object(o) => {
+                if o.borrow().is_callable() {
+                    TYPEOF_FUNCTION
+                } else {
+                    TYPEOF_OBJECT
+                }
+            }
+        })
+    }
+
     /// `typeof` operator.
     pub fn type_of(&self) -> &'static str {
         match self {
@@ -3288,6 +3467,81 @@ pub fn same_value(a: &Value, b: &Value) -> bool {
     }
 }
 
+/// Whether two values are of the same kind (the same variant).
+#[inline(always)]
+pub fn same_kind(a: &Value, b: &Value) -> bool {
+    std::mem::discriminant(a) == std::mem::discriminant(b)
+}
+
+/// `Some(a === b)` for two values of the same kind where that takes only
+/// a look at both: objects, numbers, booleans, `null`, `undefined` and
+/// strings stored inline. `None` for every other pair, whose answer is
+/// [`strict_equals_general`]'s. (For two values of the same kind `==` and
+/// `===` agree, so this serves both.)
+///
+/// Objects, numbers and booleans sit behind one range test of
+/// [`Value::kind_hint`], then the two empty values, then strings; a `match`
+/// over all the pairs is a table jump. As in [`Value::clone`], the hint
+/// only chooses which `match` runs.
+#[cfg(not(feature = "jit"))]
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub fn equals_same_kind(a: &Value, b: &Value) -> Option<bool> {
+    let hint = a.kind_hint();
+    if hint < 3 {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => Some(x.same(y)),
+            (Value::Number(x), Value::Number(y)) => Some(x == y),
+            (Value::Bool(x), Value::Bool(y)) => Some(x == y),
+            _ => None,
+        }
+    } else if hint < 5 {
+        match (a, b) {
+            (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => Some(true),
+            _ => None,
+        }
+    } else if hint >= 9 {
+        match (a, b) {
+            (Value::String(x), Value::String(y)) => x.eq_if_inline(y),
+            _ => None,
+        }
+    } else {
+        None
+    }
+}
+
+/// `Some(a === b)` for two values of the same kind where that takes only
+/// a look at both; `None` for every other pair.
+#[cfg(feature = "jit")]
+#[inline]
+pub fn equals_same_kind(a: &Value, b: &Value) -> Option<bool> {
+    match (a, b) {
+        (Value::Object(x), Value::Object(y)) => Some(x.same(y)),
+        (Value::Number(x), Value::Number(y)) => Some(x == y),
+        (Value::Bool(x), Value::Bool(y)) => Some(x == y),
+        (Value::Null, Value::Null) | (Value::Undefined, Value::Undefined) => Some(true),
+        (Value::String(x), Value::String(y)) => x.eq_if_inline(y),
+        _ => None,
+    }
+}
+
+/// `===`. Values of different kinds are never equal.
+#[cfg_attr(not(debug_assertions), inline(always))]
+pub fn strict_equals(a: &Value, b: &Value) -> bool {
+    match equals_same_kind(a, b) {
+        Some(eq) => eq,
+        None => same_kind(a, b) && strict_equals_general(a, b),
+    }
+}
+
+/// `===` for every pair of values.
+#[inline(never)]
+fn strict_equals_general(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y,
+        _ => strict_equals_nonnumeric(a, b),
+    }
+}
+
 /// The non-numeric portion of `===` (numbers handled by callers).
 pub fn strict_equals_nonnumeric(a: &Value, b: &Value) -> bool {
     match (a, b) {
@@ -3394,6 +3648,86 @@ mod layout_tests {
             let c = v.clone();
             assert_eq!(c.kind_hint(), *hint, "{v:?}");
             assert_eq!(format!("{c:?}"), format!("{v:?}"));
+        }
+    }
+}
+
+#[cfg(test)]
+mod kind_fast_path_tests {
+    use super::*;
+
+    fn samples() -> Vec<Value> {
+        let sym = JsSymbol(Rc::new(SymbolData {
+            id: 0,
+            description: None,
+        }));
+        let callable = JsObject::new(ObjectData::new(
+            None,
+            Internal::Function(FunctionInner::Native(Box::new(NativeFunction {
+                name: Rc::from("f"),
+                length: 0,
+                func: Rc::new(|_, _, _| Ok(Value::Undefined)),
+                construct: None,
+            }))),
+        ));
+        let obj = JsObject::ordinary(None);
+        vec![
+            Value::Object(obj),
+            Value::Object(obj),
+            Value::Object(JsObject::ordinary(None)),
+            Value::Object(callable),
+            Value::Number(0.0),
+            Value::Number(-0.0),
+            Value::Number(1.5),
+            Value::Number(f64::NAN),
+            Value::Bool(true),
+            Value::Bool(false),
+            Value::Null,
+            Value::Undefined,
+            Value::Hole,
+            Value::Uninitialized,
+            Value::Symbol(sym.clone()),
+            Value::Symbol(sym),
+            Value::bigint(BigInt::from(0)),
+            Value::bigint(BigInt::from(7)),
+            Value::bigint(BigInt::from(7)),
+            Value::str(""),
+            Value::str("short"),
+            Value::str("short"),
+            Value::str("a string too long to be stored inline"),
+            Value::str("a string too long to be stored inline"),
+        ]
+    }
+
+    /// The paths chosen by kind agree with the plain `match` over every
+    /// variant, for every value and every pair.
+    #[test]
+    fn agree_with_the_general_forms() {
+        let values = samples();
+        for a in &values {
+            assert_eq!(a.truthy(), a.truthy_general(), "{a:?}");
+            let name = a.typeof_value();
+            assert_eq!(name.as_str(), Some(a.type_of()), "{a:?}");
+            assert!(strict_equals(&name, &Value::str(a.type_of())), "{a:?}");
+            assert_eq!(
+                equals_same_kind(&name, &Value::str(a.type_of())),
+                Some(true)
+            );
+            for b in &values {
+                assert_eq!(
+                    strict_equals(a, b),
+                    strict_equals_general(a, b),
+                    "{a:?} === {b:?}"
+                );
+                if let Some(eq) = equals_same_kind(a, b) {
+                    assert!(same_kind(a, b), "{a:?} {b:?}");
+                    assert_eq!(eq, strict_equals_general(a, b), "{a:?} === {b:?}");
+                }
+                assert_eq!(same_kind(a, b), same_kind(b, a));
+                if !same_kind(a, b) {
+                    assert!(!strict_equals_general(a, b), "{a:?} === {b:?}");
+                }
+            }
         }
     }
 }

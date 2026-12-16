@@ -93,24 +93,6 @@ pub fn key_to_string() -> PropertyKey {
     PropertyKey::Str(to_string())
 }
 
-/// The interned string for a [`Value::type_of`](crate::value::Value::type_of)
-/// result. `t` is one of the eight static `typeof` strings; anything else
-/// (there is none today) falls back to a fresh allocation rather than
-/// panicking.
-pub fn typeof_result(t: &'static str) -> JsString {
-    match t {
-        "undefined" => tof_undefined(),
-        "object" => tof_object(),
-        "boolean" => tof_boolean(),
-        "number" => tof_number(),
-        "string" => tof_string(),
-        "symbol" => tof_symbol(),
-        "function" => tof_function(),
-        "bigint" => tof_bigint(),
-        _ => JsString::new(t),
-    }
-}
-
 /// The interned typeof-name string for an arbitrary `&str`, or `None` when
 /// it is not one of the eight. Lets the compiler build `"number"`-class
 /// STRING CONSTANTS from the same allocation the interpreter's `typeof`

@@ -1222,16 +1222,9 @@ impl Vm {
     // Conversions (abstract operations)
     // ---------------------------------------------------------------------
 
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn to_boolean(&self, v: &Value) -> bool {
-        match v {
-            Value::Undefined | Value::Uninitialized | Value::Hole | Value::Null => false,
-            Value::Bool(b) => *b,
-            Value::Number(n) => *n != 0.0 && !n.is_nan(),
-            Value::String(s) => s.byte_len() != 0,
-            Value::Symbol(_) => true,
-            Value::BigInt(n) => !num_traits::Zero::is_zero(n.as_ref()),
-            Value::Object(_) => true,
-        }
+        v.truthy()
     }
 
     /// ToPrimitive with a hint. May call user code (Symbol.toPrimitive / valueOf

@@ -6661,7 +6661,7 @@ impl Vm {
                     } => {
                         let taken;
                         let v: &Value = rref!(*src, taken);
-                        let r = Value::String(crate::names::typeof_result(v.type_of()));
+                        let r = v.typeof_value();
                         wr!(*dst, r);
                     }
                     ROp::Unary { kind, dst, src } => {
@@ -6689,9 +6689,7 @@ impl Vm {
                             },
                             RUnary::BitNot => tryv!(self.unary_arith(a, UnaryKind::BitNot)),
                             RUnary::Not => Value::Bool(!self.to_boolean(&a)),
-                            RUnary::Typeof => {
-                                Value::String(crate::names::typeof_result(a.type_of()))
-                            }
+                            RUnary::Typeof => a.typeof_value(),
                             RUnary::ToStr => Value::String(tryv!(self.to_js_string(&a))),
                             RUnary::ToKey => match tryv!(self.to_property_key(&a)) {
                                 PropertyKey::Str(s) => Value::String(s),
@@ -8299,7 +8297,7 @@ impl Vm {
             Op::UShr => bin_arith(self, frame, ArithKind::UShr)?,
             Op::TypeofExpr => {
                 let a = pop!();
-                push!(Value::String(crate::names::typeof_result(a.type_of())));
+                push!(a.typeof_value());
             }
 
             // ---- comparison ----
@@ -10218,11 +10216,9 @@ impl Vm {
         }
     }
 
+    #[cfg_attr(not(debug_assertions), inline(always))]
     pub fn strict_equals(&self, a: &Value, b: &Value) -> bool {
-        match (a, b) {
-            (Value::Number(x), Value::Number(y)) => x == y,
-            _ => strict_equals_nonnumeric(a, b),
-        }
+        strict_equals(a, b)
     }
 
     pub fn loose_equals(&mut self, a: &Value, b: &Value) -> Result<bool, Value> {
@@ -10275,7 +10271,13 @@ impl Vm {
     /// [`Vm::cmp_values`] on the materialized constant. Strict (in)equality
     /// against a string or number constant is decided against the const
     /// table directly.
-    #[inline]
+    ///
+    /// The answers that need nothing but a look at the operands (a number
+    /// against a number constant; a string against a string constant, both
+    /// stored inline, for the four equality forms, which agree on two
+    /// strings) are all this function does itself, so it keeps no frame;
+    /// the rest is [`Vm::cmp_const_general`].
+    #[inline(never)]
     fn cmp_const(
         &mut self,
         cmp: CmpOp,
@@ -10283,15 +10285,34 @@ impl Vm {
         consts: &[Const],
         konst: u32,
     ) -> Result<bool, Value> {
-        Ok(match (cmp, a, &consts[konst as usize]) {
-            (CmpOp::StrictEq, Value::String(x), Const::String(k)) => x == k,
-            (CmpOp::StrictNe, Value::String(x), Const::String(k)) => x != k,
-            (c, Value::Number(x), Const::Number(k)) => cmp_numbers(c, *x, *k),
-            _ => {
-                let b = const_of(consts, konst);
-                self.cmp_values(cmp, a, &b)?
+        match (a, &consts[konst as usize]) {
+            (Value::Number(x), Const::Number(k)) => return Ok(cmp_numbers(cmp, *x, *k)),
+            (Value::String(x), Const::String(k)) if cmp.is_equality() => {
+                if let Some(eq) = x.eq_if_inline(k) {
+                    return Ok(eq != cmp.is_negated());
+                }
             }
-        })
+            _ => {}
+        }
+        self.cmp_const_general(cmp, a, consts, konst)
+    }
+
+    /// [`Vm::cmp_const`] for every pair it does not answer itself.
+    #[inline(never)]
+    fn cmp_const_general(
+        &mut self,
+        cmp: CmpOp,
+        a: &Value,
+        consts: &[Const],
+        konst: u32,
+    ) -> Result<bool, Value> {
+        if let (Value::String(x), Const::String(k)) = (a, &consts[konst as usize]) {
+            if cmp.is_equality() {
+                return Ok((x == k) != cmp.is_negated());
+            }
+        }
+        let b = const_of(consts, konst);
+        self.cmp_values_general(cmp, a, &b)
     }
 
     /// `a <cmp> null` (or `undefined`), identical to [`Vm::cmp_values`]
@@ -10323,7 +10344,29 @@ impl Vm {
         self.cmp_values(cmp, a, &b)
     }
 
+    /// Evaluate one of the eight comparison operators.
+    ///
+    /// The equality forms on two values of the same kind (where `==` is
+    /// `===`: `loose_equals` coerces only across kinds), and the strict
+    /// ones on two of different kinds, cannot throw or run user code. The
+    /// usual ones are answered here, with no frame; everything else is
+    /// [`Vm::cmp_values_general`].
+    #[inline(never)]
     pub fn cmp_values(&mut self, cmp: CmpOp, a: &Value, b: &Value) -> Result<bool, Value> {
+        if cmp.is_equality() {
+            if let Some(eq) = equals_same_kind(a, b) {
+                return Ok(eq != cmp.is_negated());
+            }
+            if cmp.is_strict() && !same_kind(a, b) {
+                return Ok(cmp.is_negated());
+            }
+        }
+        self.cmp_values_general(cmp, a, b)
+    }
+
+    /// [`Vm::cmp_values`] for every operator and pair of operands.
+    #[inline(never)]
+    fn cmp_values_general(&mut self, cmp: CmpOp, a: &Value, b: &Value) -> Result<bool, Value> {
         Ok(match cmp {
             CmpOp::Eq => self.loose_equals(a, b)?,
             CmpOp::Ne => !self.loose_equals(a, b)?,
