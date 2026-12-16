@@ -2052,6 +2052,65 @@ impl Default for PropStorage {
     }
 }
 
+/// Property buffers of dead objects, kept for the objects allocated next.
+///
+/// A collection leaves most dead objects in their heap slots, and they are
+/// torn down a batch at a time as the allocator reaches those slots
+/// (`Vm::collect`, `Vm::alloc`). So buffers come free at the rate objects
+/// are made, and one batch's worth per capacity is enough to pass them on:
+/// the general allocator is asked only when a capacity runs dry, and given
+/// a buffer back only when one is full.
+struct SpareSlots {
+    by_cap: [Vec<Vec<PropertyKind>>; SPARE_SLOTS_MAX + 1],
+}
+
+/// The capacities of the property buffers that are passed on.
+const SPARE_SLOTS_MIN: usize = 2;
+const SPARE_SLOTS_MAX: usize = 32;
+/// How many buffers of one capacity are held.
+const SPARE_SLOTS_DEPTH: usize = 256;
+
+thread_local! {
+    static SPARE_SLOTS: RefCell<SpareSlots> = const {
+        RefCell::new(SpareSlots {
+            by_cap: [const { Vec::new() }; SPARE_SLOTS_MAX + 1],
+        })
+    };
+}
+
+/// An empty property buffer of exactly `cap` slots: a dead object's when
+/// one is at hand, a new allocation otherwise.
+#[inline]
+pub(crate) fn spare_slots(cap: usize) -> Vec<PropertyKind> {
+    if (SPARE_SLOTS_MIN..=SPARE_SLOTS_MAX).contains(&cap) {
+        let got = SPARE_SLOTS.try_with(|p| p.try_borrow_mut().ok()?.by_cap[cap].pop());
+        if let Ok(Some(buf)) = got {
+            return buf;
+        }
+    }
+    Vec::with_capacity(cap)
+}
+
+/// Keep the (emptied) property buffer of a dead object, if there is room
+/// for one of its capacity; it is freed otherwise.
+#[inline]
+fn keep_spare_slots(buf: Vec<PropertyKind>) {
+    debug_assert!(buf.is_empty());
+    let cap = buf.capacity();
+    // The thread's store may already be gone (thread teardown).
+    let _ = SPARE_SLOTS.try_with(|p| {
+        if let Ok(mut p) = p.try_borrow_mut() {
+            let held = &mut p.by_cap[cap];
+            if held.len() < SPARE_SLOTS_DEPTH {
+                if held.capacity() == 0 {
+                    held.reserve_exact(SPARE_SLOTS_DEPTH);
+                }
+                held.push(buf);
+            }
+        }
+    });
+}
+
 /// A delete keeps the object shaped only when at most this many keys follow
 /// the deleted one (they are re-appended to the shape before it).
 const SHAPED_DELETE_TAIL: u32 = 4;
@@ -2275,15 +2334,28 @@ impl ObjectData {
         }
     }
 
-    /// Let go of the contents of a free heap slot that is being given to a
-    /// new object. They are [`ObjectData::dead`]'s, which own a reference
-    /// to the root shape and nothing else, so that is all there is to
-    /// release: the general drop glue (one out-of-line pass over every
-    /// field, for every object allocated) is kept for contents that turn
-    /// out to be anything else.
+    /// Whether a collection may leave this object, found dead, in its heap
+    /// slot until the slot is given out again (see the sweep in
+    /// `Vm::collect`). True where the teardown only releases memory: a
+    /// plain object, an array, a script function. Anything else goes at
+    /// once: a native function's captures are roots until they are
+    /// dropped, and the other kinds are few and may own a lot (buffers,
+    /// suspended frames, collections).
     #[inline]
-    pub(crate) fn discard_dead(self) {
-        let shell = !self.one_inline
+    pub(crate) fn teardown_can_wait(&self) -> bool {
+        match &self.internal {
+            Internal::Ordinary | Internal::Array(_) => true,
+            Internal::Function(f) => matches!(f, FunctionInner::Bytecode(_)),
+            _ => false,
+        }
+    }
+
+    /// Whether these are the contents of a free heap slot that has nothing
+    /// to tear down ([`ObjectData::dead`]'s): they own a reference to a
+    /// shape and nothing else.
+    #[inline]
+    fn is_shell(&self) -> bool {
+        !self.one_inline
             && self.privates.is_none()
             && matches!(self.internal, Internal::Ordinary)
             && matches!(
@@ -2292,9 +2364,34 @@ impl ObjectData {
                     value: Value::Undefined
                 }
             )
-            && matches!(&self.props, PropStorage::Shaped { slots, .. } if slots.capacity() == 0);
-        if !shell {
-            drop(self);
+            && matches!(&self.props, PropStorage::Shaped { slots, .. } if slots.capacity() == 0)
+    }
+
+    /// Tear down a dead object a collection left in its heap slot, leaving
+    /// [`ObjectData::dead`] there. Its property buffer is kept for an
+    /// object to come ([`SPARE_SLOTS`]).
+    pub(crate) fn retire(&mut self) {
+        if let PropStorage::Shaped { slots, .. } = &mut self.props {
+            if (SPARE_SLOTS_MIN..=SPARE_SLOTS_MAX).contains(&slots.capacity()) {
+                slots.clear();
+                keep_spare_slots(std::mem::take(slots));
+            }
+        }
+        *self = ObjectData::dead();
+    }
+
+    /// Put `new` in a free heap slot, whose contents are `cur`.
+    ///
+    /// Those have nothing to tear down but a shape reference (a collection
+    /// may leave a dead object in a free slot, but it is torn down before
+    /// the slot is given out), and the general drop glue (one out-of-line
+    /// pass over every field, for every object allocated) is not run for
+    /// it. It is still there for contents that turn out to be anything
+    /// else.
+    #[inline]
+    pub(crate) fn install(cur: &mut ObjectData, new: ObjectData) {
+        if !cur.is_shell() {
+            *cur = new;
             return;
         }
         let ObjectData {
@@ -2303,7 +2400,7 @@ impl ObjectData {
             privates,
             slot0,
             ..
-        } = self;
+        } = std::mem::replace(cur, new);
         // None of these owns anything (checked above).
         std::mem::forget(internal);
         std::mem::forget(privates);
@@ -2463,7 +2560,7 @@ impl ObjectData {
                 // buffer is made for it at once, where growing into it would
                 // reallocate once or twice more per object.
                 let want = if sized { reach.clamp(2, 32) } else { 4 };
-                slots.reserve_exact(want);
+                *slots = spare_slots(want);
             }
             slots.push(first);
             slots.push(kind);

@@ -79,6 +79,12 @@ pub(crate) const GC_AUTO_FLOOR: usize = 8192;
 /// this rises, and the heap's high-water mark rises with it.
 const GC_GROWTH: usize = 2;
 
+/// How many dead objects left in free slots are torn down at a time, as
+/// the first of them is about to be reused. Enough of them that the
+/// processor overlaps their reads; few enough that what the batch touched
+/// is still in the cache when the last of its slots is given out.
+const TEARDOWN_BATCH: usize = 256;
+
 /// Slots allocated at a time when the free lists are empty.
 const CHUNK: usize = 256;
 
@@ -176,8 +182,14 @@ fn next_heap_id() -> u32 {
 pub(crate) struct HeapLists {
     /// Every object this VM owns.
     objects: Vec<JsObject>,
-    /// Free slots ready for allocation.
+    /// Free slots ready for allocation, taken from the end. A slot here
+    /// may still hold what its last object left behind (see `stale`).
     free: Vec<&'static GcBox>,
+    /// The part of `free` whose slots still hold the contents of the dead
+    /// objects they were reclaimed from: the last collection left those to
+    /// be torn down, from the end, as the allocator reaches them
+    /// (`Vm::tear_down_batch`), or by `Vm::purge_stale`.
+    stale: std::ops::Range<usize>,
     /// Stress mode only: reclaimed slots that are never reused, so a stale
     /// handle is caught by the liveness assertion instead of silently
     /// observing a new object.
@@ -480,24 +492,65 @@ impl Vm {
     /// funnel here.
     #[inline]
     pub fn alloc(&self, data: ObjectData) -> JsObject {
-        let o = {
+        let slot;
+        let torn_from = {
             let mut lists = self.gc_lists.borrow_mut();
-            let slot = match lists.free.pop() {
+            slot = match lists.free.pop() {
                 Some(s) => s,
                 None => {
                     refill(&mut lists.free);
+                    lists.stale = 0..0;
                     lists.free.pop().expect("refill yields at least one slot")
                 }
             };
-            slot.cell.replace(data).discard_dead();
-            slot.heap.set(self.heap_id);
-            slot.mark.set(0);
-            let o = JsObject(slot);
-            lists.objects.push(o);
-            o
+            lists.objects.push(JsObject(slot));
+            // Its position is in the part of the list not torn down yet.
+            (lists.free.len() < lists.stale.end).then_some(slot)
         };
+        if let Some(first) = torn_from {
+            self.tear_down_batch(first);
+        }
+        ObjectData::install(&mut slot.cell.borrow_mut(), data);
+        slot.heap.set(self.heap_id);
+        slot.mark.set(0);
+        let o = JsObject(slot);
         self.note_alloc(o);
         o
+    }
+
+    /// Tear down the dead object in `first`, a slot just taken off the free
+    /// list, and those in the slots that will be taken next (see the sweep
+    /// in [`Vm::collect`]).
+    ///
+    /// A batch at a time, not one object per allocation: the reads of the
+    /// dead objects, their property buffers and what those refer to do not
+    /// depend on one another, so in one loop the processor has several
+    /// under way at once, and the slots it leaves behind are in the cache
+    /// when the allocations that follow write them.
+    #[cold]
+    #[inline(never)]
+    fn tear_down_batch(&self, first: &'static GcBox) {
+        let mut batch = [first; TEARDOWN_BATCH];
+        let n = {
+            let mut lists = self.gc_lists.borrow_mut();
+            let end = lists.free.len();
+            let start = end
+                .saturating_sub(TEARDOWN_BATCH - 1)
+                .max(lists.stale.start)
+                .min(end);
+            batch[1..=end - start].copy_from_slice(&lists.free[start..end]);
+            lists.stale.end = start;
+            if lists.stale.is_empty() {
+                lists.stale = 0..0;
+            }
+            end - start + 1
+        };
+        // Not under the borrow of the lists: destructors run here.
+        for slot in &batch[..n] {
+            if let Ok(mut b) = slot.cell.try_borrow_mut() {
+                b.retire();
+            }
+        }
     }
 
     #[inline]
@@ -593,7 +646,10 @@ impl Vm {
         if !self.gc_auto || !self.gc_due.get() {
             return 0;
         }
-        self.collect_garbage()
+        if self.gc_block != 0 || self.gc_running_frames != 0 || !self.gc_parked.is_empty() {
+            return 0;
+        }
+        self.collect(None)
     }
 
     /// Collect now, if the VM is quiescent: no interpreter frame is running
@@ -603,7 +659,11 @@ impl Vm {
         if self.gc_block != 0 || self.gc_running_frames != 0 || !self.gc_parked.is_empty() {
             return 0;
         }
-        self.collect(None)
+        let swept = self.collect(None);
+        // Asked for by name: the memory is wanted back now, and the VM may
+        // sit idle after this.
+        self.purge_stale();
+        swept
     }
 
     /// The interpreter's safepoint: called by a running frame (at entry and
@@ -720,55 +780,106 @@ impl Vm {
             }
         }
 
+        // Slots the previous collection left holding their dead objects
+        // and that were not given out since (fewer objects were allocated
+        // than it reclaimed): nothing is kept past a second collection.
+        self.purge_stale();
+
         // Sweep, in two steps so that no dead object still counts as live
         // while a destructor runs: first every unmarked slot leaves the
-        // object list and is flagged free, then each one's contents are
-        // dropped where they sit.
-        let mut freed: Vec<&'static GcBox> = Vec::new();
-        self.gc_lists.borrow_mut().objects.retain(|o| {
-            if o.0.mark.get() == epoch {
-                return true;
-            }
-            // Still borrowed by someone: it stays (unmarked objects are
-            // reconsidered by the next collection).
-            if o.0.cell.try_borrow_mut().is_err() {
-                return true;
-            }
-            o.0.heap.set(HEAP_FREE);
-            freed.push(o.0);
-            false
-        });
-        for slot in &freed {
+        // object list and is flagged free, then the contents that are to
+        // go now are dropped where they sit.
+        //
+        // Most are not dropped now. A dead plain object, array or script
+        // function is left in its slot until the allocator is about to
+        // give the slot out again (`Vm::tear_down_batch`): the allocations
+        // then find the slots in the cache and take the dead objects'
+        // property buffers for the new ones, where tearing them down here
+        // would read every dead object once more, cold, and send each
+        // buffer through the allocator and back. Nothing can observe the
+        // difference: no live handle refers to a free slot.
+        // What is left this way and not reused goes when the VM next comes
+        // to rest (`Vm::purge_stale`), and at the latest with the next
+        // collection; an object whose teardown has effects outside the
+        // heap (see `ObjectData::teardown_can_wait`) never waits.
+        let stress = self.gc_stress > 0;
+        let mut urgent: Vec<&'static GcBox> = Vec::new();
+        let (first, end, live) = {
+            let mut lists = self.gc_lists.borrow_mut();
+            let HeapLists {
+                objects,
+                free,
+                quarantine,
+                stale: _,
+            } = &mut *lists;
+            let into = if stress { quarantine } else { free };
+            let first = into.len();
+            objects.retain(|o| {
+                if o.0.mark.get() == epoch {
+                    return true;
+                }
+                // Still borrowed by someone: it stays (unmarked objects are
+                // reconsidered by the next collection).
+                let Ok(b) = o.0.cell.try_borrow_mut() else {
+                    return true;
+                };
+                if stress || !b.teardown_can_wait() {
+                    urgent.push(o.0);
+                }
+                o.0.heap.set(HEAP_FREE);
+                into.push(o.0);
+                false
+            });
+            (first, into.len(), objects.len())
+        };
+        let swept = end - first;
+        let threshold = (live * GC_GROWTH).max(GC_AUTO_FLOOR);
+        for slot in &urgent {
             if let Ok(mut b) = slot.cell.try_borrow_mut() {
                 *b = ObjectData::dead();
             }
         }
-        let swept = freed.len();
+        drop(urgent);
+        if !stress {
+            self.gc_lists.borrow_mut().stale = first..end;
+        }
         if swept > 0 {
             // A dictionary-mode prototype cached by an inline cache may have
             // been reclaimed; a new object in its slot must not match.
             crate::value::bump_dict_epoch();
-            let mut lists = self.gc_lists.borrow_mut();
-            if self.gc_stress > 0 {
-                lists.quarantine.append(&mut freed);
-            } else {
-                lists.free.append(&mut freed);
-            }
         }
 
         self.gc_collections.set(self.gc_collections.get() + 1);
         self.gc_allocs_since_collect.set(0);
-        if self.gc_stress == 0 {
-            let live = self.gc_lists.borrow().objects.len();
-            self.gc_auto_threshold
-                .set((live * GC_GROWTH).max(GC_AUTO_FLOOR));
+        if !stress {
+            self.gc_auto_threshold.set(threshold);
         }
         swept
+    }
+
+    /// Tear down what is left in the free slots the last collection did
+    /// not empty (see the sweep in [`Vm::collect`]). Called where the VM
+    /// comes to rest, so that an idle VM holds no more than its live
+    /// objects and what it allocated since the last collection.
+    pub(crate) fn purge_stale(&self) {
+        let (range, len) = {
+            let mut lists = self.gc_lists.borrow_mut();
+            (std::mem::take(&mut lists.stale), lists.free.len())
+        };
+        for i in range.start..range.end.min(len) {
+            // One slot at a time, and not under the borrow of the lists: a
+            // destructor runs here.
+            let slot = self.gc_lists.borrow().free[i];
+            if let Ok(mut b) = slot.cell.try_borrow_mut() {
+                *b = ObjectData::dead();
+            }
+        }
     }
 
     /// Reclaim every object this VM owns and hand its slots back to the
     /// thread's pool. Runs when the VM is disposed or dropped.
     pub(crate) fn release_heap(&mut self) {
+        self.purge_stale();
         let mut lists = std::mem::take(&mut *self.gc_lists.borrow_mut());
         // In two steps, as in a collection: every slot is flagged free
         // before the first destructor runs, and each object is then dropped

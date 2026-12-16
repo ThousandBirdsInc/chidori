@@ -875,7 +875,7 @@ impl Vm {
                 ));
             }
         }
-        let mut slots = Vec::with_capacity(tpl.map.len());
+        let mut slots = crate::value::spare_slots(tpl.map.len());
         slots.extend(values.map(|value| PropertyKind::Data { value }));
         debug_assert_eq!(slots.len(), tpl.map.len(), "template arity");
         self.alloc(ObjectData::new_shaped_with(

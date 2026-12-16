@@ -9984,7 +9984,7 @@ impl Vm {
                 | FuncKind::AsyncGeneratorMethod
         );
         let has_prototype = ctor_like || generator_like;
-        let mut slots = Vec::with_capacity(2 + usize::from(has_prototype));
+        let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
         slots.push(hidden(Value::Number(length as f64)));
         slots.push(hidden(Value::str(&name)));
         // A CLASS constructor's `prototype` is read-only (spec

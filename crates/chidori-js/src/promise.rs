@@ -467,6 +467,11 @@ impl Vm {
         // The queue is drained: collect if a collection is due and nothing
         // else is on the Rust stack.
         self.maybe_collect_garbage();
+        // The VM is about to sit idle: dead objects a collection left in
+        // their slots are not kept across that.
+        if self.gc_block == 0 && self.gc_running_frames == 0 && self.gc_entry_depth == 0 {
+            self.purge_stale();
+        }
         if let Some((id, _)) = self.pending_host.first() {
             return RunOutcome::BlockedOnHost(*id);
         }
