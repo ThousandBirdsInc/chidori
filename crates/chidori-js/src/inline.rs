@@ -104,6 +104,10 @@ struct Callee {
     /// callee's code may read before it writes them.
     entry_init: u16,
     entry_mask: u64,
+    /// Per local: whether the code writes it only with its one leading
+    /// argument load (`ROp::Arg`), so a copy may read the argument's own
+    /// register in its place ([`read_only_params`]).
+    ro_params: Vec<bool>,
     ic_len: usize,
     direct_args: Vec<u16>,
     consts: Vec<Const>,
@@ -542,6 +546,60 @@ fn regs_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u16)) -> Option<()> {
     Some(())
 }
 
+/// Per local below `num_locals`: whether `code` writes it only with one
+/// argument load (`ROp::Arg`). An op [`regs_mut`] visits writes the first
+/// register it visits unless it is one of the pure readers listed here, and
+/// a read that consumes a temp (`TAKE`) counts as a write; so this errs
+/// only toward `false`.
+fn read_only_params(code: &[ROp], num_locals: u32) -> Vec<bool> {
+    let n = num_locals as usize;
+    let mut args = vec![0u32; n];
+    let mut writes = vec![0u32; n];
+    for op in code {
+        let reader = matches!(
+            op,
+            ROp::CmpBr { .. }
+                | ROp::CmpBrK { .. }
+                | ROp::CmpBrNil { .. }
+                | ROp::Switch { .. }
+                | ROp::TypeofBr { .. }
+                | ROp::BrTrue { .. }
+                | ROp::BrFalse { .. }
+                | ROp::BrFalsyKeep { .. }
+                | ROp::BrTruthyKeep { .. }
+                | ROp::BrNotNullishKeep { .. }
+                | ROp::Ret { .. }
+                | ROp::Throw { .. }
+                | ROp::StoreUpvalue { .. }
+                | ROp::StoreUpvalueChecked { .. }
+                | ROp::StoreGlobal { .. }
+                | ROp::RequireObjectCoercible { .. }
+                | ROp::RequireCoercible { .. }
+                | ROp::TdzCheck { .. }
+        );
+        let mut first = true;
+        let mut op = op.clone();
+        let copyable = regs_mut(&mut op, &mut |r| {
+            let i = (*r & !TAKE) as usize;
+            let written = (first && !reader) || *r & TAKE != 0;
+            first = false;
+            if written && i < n {
+                writes[i] += 1;
+            }
+        });
+        if copyable.is_none() {
+            return vec![false; n];
+        }
+        if let ROp::Arg { dst, .. } = op {
+            if let Some(c) = args.get_mut(dst as usize) {
+                *c += 1;
+            }
+        }
+    }
+    // The argument load is counted among the writes too.
+    (0..n).map(|l| args[l] == 1 && writes[l] == 1).collect()
+}
+
 /// Visit every const-table index of an op.
 fn consts_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u32)) {
     match op {
@@ -607,6 +665,7 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
         num_locals: p.num_locals,
         entry_init: reg.entry_init,
         entry_mask: reg.entry_mask,
+        ro_params: read_only_params(&reg.code, p.num_locals),
         ic_len: reg.ic.len(),
         direct_args: reg.direct_args.as_deref().unwrap_or(&[]).to_vec(),
         obj_tpls: p.obj_tpls.clone(),
@@ -969,12 +1028,29 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         let site = inlines.len() as u32;
         let plan = &cp.plan;
         let has_cut = plan.cut.iter().any(|&c| c);
-        let m = |r: u16| (cbase + (r & !TAKE)) | (r & TAKE);
         // An argument moves out of a dying temp only when the copy reads it
         // once (a leading argument load) and no cut may re-run the call.
         let arg_reg = |i: usize| -> Option<u16> {
             let take = !has_cut && i < cp.direct_args.len();
             args.get(i).map(|&a| if take { a } else { a & !TAKE })
+        };
+        // A parameter the callee only reads is the argument's register
+        // itself: the copy writes nothing below `cbase` before it returns,
+        // so that register holds the argument throughout (and still does
+        // for the original call, should a cut run it).
+        let read_first =
+            |l: u16| l < cp.entry_init && (cp.entry_init > 64 || cp.entry_mask >> l & 1 != 0);
+        let mut renamed: Vec<Option<u16>> = vec![None; cp.ro_params.len()];
+        for op in &cp.code {
+            if let ROp::Arg { dst, idx } = *op {
+                if cp.ro_params.get(dst as usize) == Some(&true) && !read_first(dst) {
+                    renamed[dst as usize] = args.get(idx as usize).map(|&a| a & !TAKE);
+                }
+            }
+        }
+        let m = |r: u16| match renamed.get((r & !TAKE) as usize) {
+            Some(&Some(a)) => a,
+            _ => (cbase + (r & !TAKE)) | (r & TAKE),
         };
         let this_reg = has_this.then_some(this & !TAKE);
         let code = &cp.code;
@@ -991,8 +1067,6 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         // frame, except parameters bound by the leading argument loads and
         // those the code writes before it reads them (the registers the
         // lean entry leaves alone, `RegProto::entry_init`).
-        let read_first =
-            |l: u16| l < cp.entry_init && (cp.entry_init > 64 || cp.entry_mask >> l & 1 != 0);
         for l in 0..cp.num_locals.min(cp.num_regs as u32) as u16 {
             if read_first(l) && !cp.direct_args.contains(&l) {
                 body.push(ROp::Undef { dst: m(l) });
@@ -1028,6 +1102,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             };
             match op {
                 ROp::Charge => {}
+                ROp::Arg { dst, .. } if renamed.get(dst as usize).is_some_and(|r| r.is_some()) => {}
                 ROp::Arg { dst, idx } => match arg_reg(idx as usize) {
                     Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
                     None => emit(&mut body, ROp::Undef { dst: m(dst) }),
