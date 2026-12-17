@@ -100,6 +100,10 @@ struct Callee {
     pos: Box<[u32]>,
     num_regs: u16,
     num_locals: u32,
+    /// [`crate::reg::RegProto::entry_init`]/`entry_mask`: the locals the
+    /// callee's code may read before it writes them.
+    entry_init: u16,
+    entry_mask: u64,
     ic_len: usize,
     direct_args: Vec<u16>,
     consts: Vec<Const>,
@@ -601,6 +605,8 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
         pos: reg.pos.clone(),
         num_regs: reg.num_regs,
         num_locals: p.num_locals,
+        entry_init: reg.entry_init,
+        entry_mask: reg.entry_mask,
         ic_len: reg.ic.len(),
         direct_args: reg.direct_args.as_deref().unwrap_or(&[]).to_vec(),
         obj_tpls: p.obj_tpls.clone(),
@@ -982,9 +988,13 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             INLINE_POS | (inline_pos.len() as u32 - 1)
         };
         // The callee's own variables start `undefined`, as in a fresh
-        // frame, except parameters bound by the leading argument loads.
+        // frame, except parameters bound by the leading argument loads and
+        // those the code writes before it reads them (the registers the
+        // lean entry leaves alone, `RegProto::entry_init`).
+        let read_first =
+            |l: u16| l < cp.entry_init && (cp.entry_init > 64 || cp.entry_mask >> l & 1 != 0);
         for l in 0..cp.num_locals.min(cp.num_regs as u32) as u16 {
-            if !cp.direct_args.contains(&l) {
+            if read_first(l) && !cp.direct_args.contains(&l) {
                 body.push(ROp::Undef { dst: m(l) });
                 bpos.push(mark(&mut inline_pos, 0));
             }
