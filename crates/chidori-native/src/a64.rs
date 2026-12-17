@@ -16,7 +16,7 @@
 //! Jumps may land only on the first word of a unit.
 
 use crate::asm::{Arith, Cc, Label};
-use crate::check::{control_flow, CheckError, Kind, Mark};
+use crate::check::{certified_unit, certify, control_flow, Buf, CheckError, Kind, Mark};
 
 const LDR_D0: u32 = 0xFD40_0000; // ldr d0, [x0, #imm12*8]
 const LDR_D1: u32 = 0xFD40_0001;
@@ -237,12 +237,22 @@ fn sign_extend(v: u32, bits: u32) -> i64 {
 }
 
 /// Decode the unit starting at word `i`: its length in words and kind.
-fn decode(words: &[u32], i: usize, slots: usize) -> Result<(usize, Kind), CheckError> {
+fn decode<B: Buf<u32> + ?Sized>(
+    words: &B,
+    i: usize,
+    slots: usize,
+) -> Result<(usize, Kind), CheckError> {
     let at = i * 4;
     let unknown = CheckError::UnknownInstruction(at);
-    let w = words[i];
+    let w = words.item(i);
     let target = |rel: i64| usize::try_from(i as i64 + rel).map_err(|_| CheckError::JumpTarget(at));
-    let next = |n: usize| words.get(i + n).copied().ok_or(unknown);
+    let next = |n: usize| {
+        if n < words.size() - i {
+            Ok(words.item(i + n))
+        } else {
+            Err(unknown)
+        }
+    };
 
     let mem = w & !IMM12_MASK;
     if mem == LDR_D0 || mem == LDR_D1 || mem == STR_D0 {
@@ -311,8 +321,38 @@ pub fn check(code: &[u8], slots: usize) -> Result<(), CheckError> {
 /// The checker proper, on whole words. `marks` (all [`Mark::Inside`] on
 /// entry) and `units` are scratch space as long as `words`; it allocates
 /// nothing, which is what lets the model checker in `proofs` cover it
-/// exhaustively.
+/// exhaustively. Two stages, as in [`crate::check::check_bytes`].
 fn check_words(
+    words: &[u32],
+    slots: usize,
+    marks: &mut [Mark],
+    units: &mut [(usize, Kind)],
+) -> Result<(), CheckError> {
+    rules(words, slots, marks, units)?;
+    certify(marks, 4, |q| certified(words, &*marks, q, slots))
+}
+
+/// [`certified_unit`] for arm64: a return is one unit, so no unit is the
+/// first half of one; the longest unit is five words.
+fn certified<C: Buf<u32> + ?Sized, M: Buf<Mark> + ?Sized>(
+    words: &C,
+    marks: &M,
+    q: usize,
+    slots: usize,
+) -> bool {
+    certified_unit(
+        words,
+        marks,
+        q,
+        |c, i| decode(c, i, slots).ok(),
+        |_, _| false,
+        5,
+    )
+}
+
+/// The first stage: decode linearly from word 0, mark the unit starts and
+/// returns, and apply [`control_flow`].
+fn rules(
     words: &[u32],
     slots: usize,
     marks: &mut [Mark],
@@ -337,61 +377,28 @@ fn check_words(
     control_flow(&units[..count], marks, 4)
 }
 
-/// Machine-checked proofs of [`check_words`], run with
-/// `cargo kani -p chidori-native`. They follow `check::proofs`, which
-/// explains the method; only the differences are described here.
-///
-/// A step is one unit (at most five words) of a separate model of the
-/// processor (its own decoder, below). On top of the x86-64 properties,
-/// *safety* here includes: the window pointer is not used after it was
-/// overwritten, the constant register is not read before it was written,
-/// and `ret` runs only after the whole result was written. The invariant
-/// adds that at a unit start the window pointer is intact and the
-/// constant register is stale. Every taken branch lands on a unit start.
-///
-/// - `unit_keeps_invariant_and_lowers_rank`: the whole checker, end to
-///   end, on EVERY sequence of up to `WORDS` words, for every window size
-///   (any `usize`), budget value (any `u64`) and branch outcome. It also
-///   shows the checker cannot panic on any such sequence.
-/// - `decode_agrees_with_model`: `decode` alone, at every word of every
-///   sequence of up to 16 words. With the shared
-///   `control_flow_keeps_invariant_and_lowers_rank` in `check::proofs`
-///   this is a second route to the same result, split at the decoder as
-///   explained there.
-/// - `accepted_code_is_safe`: an older, independent cross-check that does
-///   unroll: whole executions from word 0, for up to `RUN_WORDS` words, a
-///   window of up to 3 slots and a budget up to `RUN_BUDGET`.
-///
-/// Bounds as verified (Kani 0.68, CBMC 6.11; solver time on four shared
-/// cores): `WORDS` = 16, 7 to 10 minutes and 6 GB; the decoder lemma,
-/// 10 seconds; `RUN_WORDS` = 7 with `RUN_BUDGET` = 2, which has room for
-/// a polled loop, about 6 minutes and 6.5 GB.
-///
-/// Not covered: sequences beyond these bounds; that the words mean what
-/// the model says (see `tests/a64.rs`); the loader. Float values are not
-/// modelled: a conditional branch on float flags may go either way.
-#[cfg(kani)]
-mod proofs {
-    use super::{check_words, decode, Kind, Mark};
+/// A model of the processor for the arm64 templates, written apart from
+/// [`decode`]: what the proofs check the checker against, and what the
+/// randomized test runs. One step is one word. `choose` stands for what
+/// the model does not track (the outcome of a float comparison).
+#[cfg(any(test, kani))]
+pub(crate) mod model {
+    use crate::check::{Buf, Mark};
 
-    const WORDS: usize = 16;
-    const RUN_WORDS: usize = 7;
-    const RUN_BUDGET: u64 = 2;
-
-    #[derive(Clone, Copy)]
-    struct Machine {
-        pc: usize,
-        x1: u64,
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Machine {
+        pub(crate) pc: usize,
+        pub(crate) x1: u64,
         /// Z flag when the flags came from `subs x1`; `None`: unknown.
-        z: Option<bool>,
+        pub(crate) z: Option<bool>,
         /// Writes to `w0` so far: 0 (it is the window pointer), 1 (`movz`
         /// done), 2 (`movk` done: the whole result is written).
-        w0: u8,
+        pub(crate) w0: u8,
         /// `x9` was written since the last `fmov` read it.
-        x9_fresh: bool,
+        pub(crate) x9_fresh: bool,
     }
 
-    enum Step {
+    pub(crate) enum Step {
         /// Fall through to the next word.
         Next,
         /// A taken branch to this word.
@@ -406,11 +413,16 @@ mod proofs {
     }
 
     /// One word of the processor, as far as safety depends on it.
-    fn step(words: &[u32], slots: usize, m: &mut Machine) -> Step {
-        if m.pc >= words.len() {
+    pub(crate) fn step<C: Buf<u32> + ?Sized>(
+        words: &C,
+        slots: usize,
+        m: &mut Machine,
+        choose: &mut impl FnMut() -> bool,
+    ) -> Step {
+        if m.pc >= words.size() {
             return Step::Bad; // ran off the buffer
         }
-        let i = words[m.pc];
+        let i = words.item(m.pc);
         let (rd, rn, rm) = (i & 31, (i >> 5) & 31, (i >> 16) & 31);
         if i & 0xFFC0_0000 == 0xFD40_0000 || i & 0xFFC0_0000 == 0xFD00_0000 {
             // ldr / str Dt, [Xn, #imm12*8]
@@ -474,7 +486,7 @@ mod proofs {
             let taken = match (i & 0xF, m.z) {
                 (0, Some(z)) => z,
                 (1, Some(z)) => !z,
-                _ => kani::any(),
+                _ => choose(),
             };
             if taken {
                 let t = m.pc as i64 + sext((i >> 5) & 0x7FFFF, 19);
@@ -497,36 +509,119 @@ mod proofs {
         Step::Next
     }
 
-    fn is_start(marks: &[Mark], at: usize) -> bool {
-        at < marks.len() && marks[at] != Mark::Inside
+    pub(crate) fn is_start<M: Buf<Mark> + ?Sized>(marks: &M, at: usize) -> bool {
+        at < marks.size() && marks.item(at) != Mark::Inside
     }
 
-    fn invariant(words: &[u32], marks: &[Mark], m: &Machine) -> bool {
+    /// At a unit start the window pointer is intact and the constant
+    /// register stale; and the budget is at least 1, or a return unit
+    /// begins here, or the last unit was a spend that reached zero.
+    pub(crate) fn invariant<C: Buf<u32> + ?Sized, M: Buf<Mark> + ?Sized>(
+        words: &C,
+        marks: &M,
+        m: &Machine,
+    ) -> bool {
         is_start(marks, m.pc)
             && m.w0 == 0
             && !m.x9_fresh
             && (m.x1 >= 1
                 // a return unit begins with `movz w0`
-                || words[m.pc] & 0xFFE0_001F == 0x5280_0000
+                || words.item(m.pc) & 0xFFE0_001F == 0x5280_0000
                 || (m.z == Some(true)
                     && m.pc >= 1
                     && is_start(marks, m.pc - 1)
-                    && words[m.pc - 1] == 0xF100_0421))
+                    && words.item(m.pc - 1) == 0xF100_0421))
     }
 
     /// A `b` at word `at` that does not go forward.
-    fn back_b(words: &[u32], at: usize) -> bool {
-        at < words.len()
-            && words[at] & 0xFC00_0000 == 0x1400_0000
-            && sext(words[at] & 0x03FF_FFFF, 26) <= 0
+    fn back_b<C: Buf<u32> + ?Sized>(words: &C, at: usize) -> bool {
+        at < words.size()
+            && words.item(at) & 0xFC00_0000 == 0x1400_0000
+            && sext(words.item(at) & 0x03FF_FFFF, 26) <= 0
     }
 
     /// First part of the rank: the budget, plus one between a spend and
-    /// its backward jump (on the `b.eq` or on the `b`).
-    fn rank(words: &[u32], m: &Machine) -> u128 {
+    /// its backward jump (on the `b.eq` or on the `b`). The second part is
+    /// the words left.
+    pub(crate) fn rank<C: Buf<u32> + ?Sized>(words: &C, m: &Machine) -> u128 {
         let pending = back_b(words, m.pc) || back_b(words, m.pc + 1);
         m.x1 as u128 + pending as u128
     }
+
+    /// Run one unit: words until the next unit start, a return, or a
+    /// bad step (at most five words, the longest unit). `None`: a bad
+    /// step, or a unit that is longer than five words.
+    #[cfg(test)]
+    pub(crate) fn unit<C: Buf<u32> + ?Sized, M: Buf<Mark> + ?Sized>(
+        words: &C,
+        marks: &M,
+        slots: usize,
+        m: &mut Machine,
+        choose: &mut impl FnMut() -> bool,
+    ) -> Option<bool> {
+        for _ in 0..5 {
+            match step(words, slots, m, choose) {
+                Step::Bad => return None,
+                Step::Return => return Some(true),
+                Step::Jump(t) => {
+                    if !is_start(marks, t) {
+                        return None;
+                    }
+                    m.pc = t;
+                }
+                Step::Next => m.pc += 1,
+            }
+            if is_start(marks, m.pc) {
+                return Some(false);
+            }
+        }
+        None
+    }
+}
+
+/// Machine-checked proofs of [`check_words`], run with
+/// `cargo kani -p chidori-native`. They follow `check::proofs`, which
+/// states the theorem and the induction; only the differences are
+/// described here.
+///
+/// A step is one unit (at most five words) of [`model`]. On top of the
+/// x86-64 properties, *safety* here includes: the window pointer is not
+/// used after it was overwritten, the constant register is not read before
+/// it was written, and `ret` runs only after the whole result was written.
+/// At every unit start the window pointer is intact and the constant
+/// register is stale.
+///
+/// The induction for sequences of any length (up to 2^62 words) is the
+/// one in `check::proofs`, with: acceptance giving [`certified`] at every
+/// marked word and a mark on word 0 (read off [`certify`]);
+/// `decode_agrees_with_model` here as the decoder lemma, at any word of a
+/// sequence of any length; and the shared unit-level step
+/// `any_length_flow_a64_{plain,spend,jcc,jmp}` in `check::proofs`, with
+/// units of up to five words.
+///
+/// - `rules_pass_certify`: the checker's second stage accepts whatever its
+///   first stage does, on EVERY sequence of up to `WORDS` words.
+/// - `unit_keeps_invariant_and_lowers_rank`: an independent bounded
+///   cross-check, end to end on EVERY sequence of up to `WORDS` words
+///   against the word-level model with its own invariant and rank. It also
+///   shows the checker cannot panic on any such sequence.
+/// - `accepted_code_is_safe`: an older, independent cross-check that does
+///   unroll: whole executions from word 0, for up to `RUN_WORDS` words, a
+///   window of up to 3 slots and a budget up to `RUN_BUDGET`.
+///
+/// Not covered: that the words mean what the model says (see
+/// `tests/a64.rs`; not run on arm64 hardware); the loader. Float values
+/// are not modelled: a conditional branch on float flags may go either
+/// way.
+#[cfg(kani)]
+mod proofs {
+    use super::model::{invariant, is_start, rank, step, Machine, Step};
+    use super::{certified, check_words, decode, rules, Kind, Mark};
+    use crate::check::sparse::Sparse;
+
+    const WORDS: usize = 16;
+    const RUN_WORDS: usize = 7;
+    const RUN_BUDGET: u64 = 2;
 
     /// Any accepted buffer, with the checker's marks.
     fn accepted() -> ([u32; WORDS], usize, usize, [Mark; WORDS]) {
@@ -562,7 +657,7 @@ mod proofs {
         // The longest unit is five words.
         let mut arrived = false;
         for _ in 0..5 {
-            match step(words, slots, &mut m) {
+            match step(words, slots, &mut m, &mut || kani::any()) {
                 Step::Bad => panic!("unsafe step"),
                 Step::Return => return,
                 Step::Jump(t) => {
@@ -586,28 +681,46 @@ mod proofs {
         kani::cover!(m.x1 == 0 && m.pc > before.pc + 1, "the poll exit is taken");
     }
 
-    /// The decoder lemma: whatever `decode` accepts at any word of any
-    /// buffer up to `DECODE_WORDS` long, the model runs as one harmless
-    /// unit of the same length whose effect is what the returned [`Kind`]
-    /// says, and which leaves the window pointer intact and the constant
-    /// register stale. This is all `control_flow` is told about the words
-    /// (see `control_flow_keeps_invariant_and_lowers_rank` in
-    /// `check::proofs`).
+    /// The checker's second stage accepts whatever its first stage does.
+    #[kani::proof]
+    #[kani::unwind(18)]
+    fn rules_pass_certify() {
+        let words: [u32; WORDS] = kani::any();
+        let len: usize = kani::any();
+        kani::assume(len >= 1 && len <= WORDS);
+        let slots: usize = kani::any();
+        let mut marks = [Mark::Inside; WORDS];
+        let mut units = [(0, Kind::Plain); WORDS];
+        let (words, marks) = (&words[..len], &mut marks[..len]);
+        if rules(words, slots, marks, &mut units[..len]).is_ok() {
+            assert!(is_start(&*marks, 0));
+            for q in 0..len {
+                assert!(marks[q] == Mark::Inside || certified(words, &*marks, q, slots));
+            }
+        }
+    }
+
+    /// The decoder lemma: whatever `decode` accepts at any word of a
+    /// sequence of any length, the model runs as one harmless unit of the
+    /// same length whose effect is what the returned [`Kind`] says, and
+    /// which leaves the window pointer intact and the constant register
+    /// stale. This is all the control-flow lemmas are told about the words
+    /// (see `any_length_flow_a64` in `check::proofs`). The sequence is a
+    /// [`Sparse`] with one window at the unit, which is all that `decode`
+    /// and the model read.
     #[kani::proof]
     #[kani::unwind(6)]
     fn decode_agrees_with_model() {
-        const DECODE_WORDS: usize = 16;
-        let words: [u32; DECODE_WORDS] = kani::any();
         let len: usize = kani::any();
-        kani::assume(len >= 1 && len <= DECODE_WORDS);
-        let words = &words[..len];
+        kani::assume(len >= 1 && len <= 1 << 62);
         let at: usize = kani::any();
         kani::assume(at < len);
+        let words = &Sparse::<u32, 5>::new(len, at);
         let slots: usize = kani::any();
         let Ok((n, kind)) = decode(words, at, slots) else {
             return;
         };
-        assert!(n >= 1 && n <= 5 && at + n <= len);
+        assert!(n >= 1 && n <= 5 && n <= len - at);
         let before = Machine {
             pc: at,
             x1: kani::any(),
@@ -618,11 +731,14 @@ mod proofs {
         let mut m = before;
         // All words but the last fall through and leave budget and flags.
         for _ in 1..n {
-            assert!(matches!(step(words, slots, &mut m), Step::Next));
+            assert!(matches!(
+                step(words, slots, &mut m, &mut || kani::any()),
+                Step::Next
+            ));
             m.pc += 1;
             assert!(m.x1 == before.x1 && m.z == before.z);
         }
-        let step = step(words, slots, &mut m);
+        let step = step(words, slots, &mut m, &mut || kani::any());
         let same = m.x1 == before.x1 && m.z == before.z;
         let intact = m.pc + 1 == at + n && m.w0 == 0 && !m.x9_fresh;
         match kind {
@@ -671,7 +787,7 @@ mod proofs {
             x9_fresh: false,
         };
         for _ in 0..RUN_WORDS * (RUN_BUDGET as usize + 1) {
-            match step(words, slots, &mut m) {
+            match step(words, slots, &mut m, &mut || kani::any()) {
                 Step::Bad => return false,
                 Step::Return => return true,
                 Step::Jump(t) => m.pc = t,
@@ -697,5 +813,139 @@ mod proofs {
         if check_words(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
             assert!(safe(words, slots, budget));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::model::{invariant, rank, unit, Machine};
+    use super::{certified, certify, check, rules, Asm, Kind, Mark};
+    use crate::asm::{Arith, Cc};
+
+    /// xorshift, so the test is the same on every run.
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// A long random valid program: up to 300 blocks of templates, joined
+    /// by forward conditional jumps and polled back-edges.
+    fn long_program(rng: &mut Rng, slots: u32) -> Vec<u8> {
+        let mut a = Asm::new();
+        let nblocks = 1 + rng.below(300) as usize;
+        let blocks: Vec<_> = (0..nblocks).map(|_| a.label()).collect();
+        let (exit, poll) = (a.label(), a.label());
+        let ccs = [Cc::B, Cc::Ae, Cc::E, Cc::Ne, Cc::Be, Cc::A, Cc::P, Cc::Np];
+        let ops = [Arith::Add, Arith::Sub, Arith::Mul, Arith::Div];
+        for b in 0..nblocks {
+            a.bind(blocks[b]);
+            for _ in 0..rng.below(8) {
+                match rng.below(7) {
+                    0 => a.load0(rng.below(slots as u64) as u32),
+                    1 => a.load1(rng.below(slots as u64) as u32),
+                    2 => a.store0(rng.below(slots as u64) as u32),
+                    3 => a.arith(ops[rng.below(4) as usize]),
+                    4 => a.const0(rng.below(100) as f64),
+                    5 => a.const1(rng.below(100) as f64),
+                    _ => a.cmp01(),
+                }
+            }
+            if rng.below(2) == 0 {
+                let to = if b + 1 < nblocks && rng.below(3) != 0 {
+                    blocks[b + 1 + rng.below((nblocks - b - 1) as u64) as usize]
+                } else {
+                    exit
+                };
+                a.cmp10();
+                a.jcc(ccs[rng.below(8) as usize], to);
+            }
+            if rng.below(3) == 0 {
+                a.spend();
+                a.jcc(Cc::E, poll);
+                a.jmp(blocks[rng.below(b as u64 + 1) as usize]);
+            }
+        }
+        a.bind(exit);
+        a.ret_imm(1);
+        a.bind(poll);
+        a.ret_imm(0);
+        a.finish().unwrap()
+    }
+
+    /// Cross-check of the proofs on long sequences, as the x86-64 test in
+    /// `check::tests`: the second stage agrees with the first, and every
+    /// accepted sequence runs safely on the proofs' model, unit by unit,
+    /// with the invariant holding and the rank going down.
+    #[test]
+    fn long_random_code_is_safe_on_the_model() {
+        let mut rng = Rng(0x2545_F491_4F6C_DD1D);
+        let (mut accepted, mut mutants, mut longest) = (0, 0, 0);
+        for round in 0..2000 {
+            let slots = 1 + rng.below(8) as usize;
+            let mut code = long_program(&mut rng, slots as u32);
+            if round % 4 != 0 {
+                for _ in 0..1 + rng.below(2) {
+                    let i = rng.below(code.len() as u64) as usize;
+                    code[i] = rng.next() as u8;
+                }
+            }
+            let words: Vec<u32> = code
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                .collect();
+            let mut marks = vec![Mark::Inside; words.len()];
+            let mut units = vec![(0, Kind::Plain); words.len()];
+            let first = rules(&words, slots, &mut marks, &mut units).is_ok();
+            let both = certify(&marks, 4, |q| certified(&words[..], &marks[..], q, slots)).is_ok();
+            assert!(!first || both, "certify rejects what the rules accept");
+            assert_eq!(check(&code, slots).is_ok(), first);
+            if !first {
+                continue;
+            }
+            accepted += 1;
+            mutants += (round % 4 != 0) as u32;
+            longest = longest.max(words.len());
+            for _ in 0..3 {
+                let budget = 1 + rng.below(20);
+                let mut m = Machine {
+                    pc: 0,
+                    x1: budget,
+                    z: None,
+                    w0: 0,
+                    x9_fresh: false,
+                };
+                let limit = (budget as usize + 2) * words.len();
+                let mut returned = false;
+                for _ in 0..=limit {
+                    assert!(invariant(&words[..], &marks[..], &m), "invariant at {m:?}");
+                    let before = m;
+                    let mut choose = || rng.next() & 1 == 0;
+                    match unit(&words[..], &marks[..], slots, &mut m, &mut choose) {
+                        None => panic!("bad step in the unit at {before:?}"),
+                        Some(true) => {
+                            returned = true;
+                            break;
+                        }
+                        Some(false) => {}
+                    }
+                    let (r0, r1) = (rank(&words[..], &before), rank(&words[..], &m));
+                    assert!(
+                        r1 < r0 || (r1 == r0 && m.pc > before.pc),
+                        "rank at {before:?}"
+                    );
+                }
+                assert!(returned, "did not return within {limit} units");
+            }
+        }
+        assert!(accepted >= 500 && mutants >= 100 && longest >= 1000);
     }
 }
