@@ -2721,10 +2721,89 @@ fn inlined_calls_read_their_callee_in_the_guard() {
     let base = run_budgeted(&stack, None);
     assert_eq!(
         base.0,
-        ["-4,1,neg-2,0,neg-2,true,-2,2,neg-1,0,neg-1,true,0,3,1,0,1,2,4,2,1,2,\
+        [
+            "-4,1,neg-2,0,neg-2,true,-2,2,neg-1,0,neg-1,true,0,3,1,0,1,2,4,2,1,2,\
           4,5,3,3,3,6,6,4,6,4,8,7,5,10,5 \
           x-2,x-2,neg-2,0,neg-2,true,x-1,x-1,neg-1,0,neg-1,true,x0,x0,1,0,1 \
-          -6,1,neg-2,0,neg-2,true,-3,2,neg-1,0,neg-1,true,0,3,1,0,1"],
+          -6,1,neg-2,0,neg-2,true,-3,2,neg-1,0,neg-1,true,0,3,1,0,1"
+        ],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(7) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// The argument moves in front of an expanded call run only for the
+/// original call: the copy reads what they would have moved, and a failing
+/// guard or a throwing block that leaves the copy for the call runs them
+/// first. Missing arguments, a binding that holds another function for a
+/// while, recursion through the copy and a throw's message and stack all
+/// stay as the call has them. Both tiers agree, under every op budget too.
+#[test]
+fn inlined_calls_read_their_arguments_where_they_are() {
+    let src = r#"
+        var out = [];
+        (function () {
+            function four(a, b, c, d) { return a * 1000 + b * 100 + c * 10 + (d === undefined ? 9 : d); }
+            function chk(a, b, c, d) { if (a > b) throw new Error(a + ">" + b + c + d); return b - a + c - d; }
+            function fib(n, a, b, c) { return n < 2 ? n : fib2(n - 1, a, b, c) + fib2(n - 2, c, b, a); }
+            function fib2(n, a, b, c) { return fib(n, b, c, a); }
+            function user(n) {
+                var s = [];
+                for (var i = 0; i < n; i++) {
+                    var x = i, y = i * 2, z = n - i;
+                    s.push(four(x, y, z, i), four(z, x, y), four(y, y, y, y));
+                    try { s.push(chk(z, y, x, i)); } catch (e) { s.push(e.message, /at chk/.test(e.stack)); }
+                    s.push(fib(x % 7, x, y, z));
+                }
+                return s.join(",");
+            }
+            out.push(user(6));
+            var keep = four;
+            four = function (a, b, c, d) { return [a, b, c, d].join("/"); };
+            out.push(user(2));
+            four = keep;
+            out.push(user(2));
+        })();
+        console.log(out.join(" "));
+    "#;
+    fn moved(p: &chidori_js::bytecode::FuncProto) -> bool {
+        use chidori_js::reg::ROp;
+        let here = p.reg.as_ref().is_some_and(|reg| {
+            reg.code.iter().any(|op| match op {
+                ROp::InlineCall { fail, .. } | ROp::InlineCallUp { fail, .. } => {
+                    matches!(reg.code.get(*fail as usize), Some(ROp::Mov { .. }))
+                }
+                _ => false,
+            })
+        });
+        here || p.consts.iter().any(|c| match c {
+            chidori_js::bytecode::Const::Func(f) => moved(f),
+            _ => false,
+        })
+    }
+    let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
+    assert!(moved(&proto), "no argument move went behind a copy");
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        [
+            "60,6009,0,6>000,true,0,1251,5129,2222,5>211,true,1,2442,4249,4444,0,1,\
+          3633,3369,6666,3,2,4824,2489,8888,6,3,6015,1609,11110,9,5 \
+          0/0/2/0,2/0/0/,0/0/0/0,2>000,true,0,1/2/1/1,1/1/2/,2/2/2/2,1,1 \
+          20,2009,0,2>000,true,0,1211,1129,2222,1,1"
+        ],
         "{base:?}"
     );
     assert_eq!(run_budgeted(&reg, None), base);

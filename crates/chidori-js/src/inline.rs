@@ -828,6 +828,9 @@ struct Site {
     pos: Vec<u32>,
     /// The body's switch tables (in the caller's table list).
     tables: std::ops::Range<usize>,
+    /// How many argument `Mov`s just before the call move behind the
+    /// copy, in front of the call (the copy reads their sources).
+    moved: usize,
 }
 
 /// Rewrite `f`'s call sites (`chain.last()` is `f`'s own level).
@@ -867,9 +870,15 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         | ROp::InlineCallUp { fail, .. }
         | ROp::InlineNew { fail, .. } = op
         {
-            fallback.insert(*fail as usize);
+            // Past the argument moves that run only for it.
+            let mut f = *fail as usize;
+            while matches!(reg.code.get(f), Some(ROp::Mov { .. })) {
+                f += 1;
+            }
+            fallback.insert(f);
         }
     }
+    let targeted = targeted(&reg.code, &switches, &reg.kernel_resume);
     let mut sites: Vec<Site> = Vec::new();
     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
@@ -1054,6 +1063,49 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                 }
             };
             ups.push((i, k as u32));
+        }
+        // The `Mov`s that put arguments in place just before the call (no
+        // branch landing among them or on the call) need only run for the
+        // original call: the copy reads each one's source instead, a
+        // register of the caller it writes nothing to.
+        let mut args = args;
+        let moved;
+        {
+            let mut srcs: Vec<(usize, u16)> = Vec::new();
+            let mut dsts: Vec<u16> = Vec::new();
+            let mut b = pc;
+            while b > 0 && !targeted[b] {
+                let ROp::Mov { dst, src } = reg.code[b - 1] else {
+                    break;
+                };
+                // Only into a temp the call consumes (`Call`'s window is).
+                let Some(i) = args.iter().position(|&a| a == dst | TAKE) else {
+                    break;
+                };
+                if u32::from(dst) < num_locals {
+                    break;
+                }
+                let s = src & !TAKE;
+                if dsts.contains(&dst)
+                    || s >= cbase
+                    || s == fr
+                    || args.iter().any(|&a| a & !TAKE == s)
+                    || srcs.iter().any(|&(_, x)| x & !TAKE == s)
+                {
+                    break;
+                }
+                dsts.push(dst);
+                srcs.push((i, src));
+                b -= 1;
+            }
+            // Nor on the first of them.
+            if targeted[b] {
+                srcs.pop();
+            }
+            for (i, src) in srcs.iter().copied() {
+                args[i] = src;
+            }
+            moved = srcs.len();
         }
         let site = inlines.len() as u32;
         let plan = &cp.plan;
@@ -1308,6 +1360,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             body,
             pos: bpos,
             tables: first_table..switches.len(),
+            moved,
         });
     }
     if sites.is_empty() {
@@ -1316,7 +1369,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         reg.inline_pos = inline_pos.into_boxed_slice();
         return;
     }
-    splice(reg, sites, &mut switches);
+    splice(reg, sites, &mut switches, &targeted);
     reg.switches = switches.into_boxed_slice();
     reg.num_regs = num_regs;
     reg.ic = (0..ic_len)
@@ -1376,7 +1429,7 @@ fn targeted(code: &[ROp], switches: &[SwitchTable], resume: &[(u32, u32)]) -> Ve
 
 /// Put each site's guard and body in front of its call op, and move every
 /// original target to where its op went.
-fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], targeted: &[bool]) {
     let old = std::mem::take(&mut reg.code);
     let old_costs = std::mem::take(&mut reg.costs);
     let old_pos = std::mem::take(&mut reg.pos);
@@ -1388,12 +1441,20 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
     let mut costs: Vec<u32> = Vec::with_capacity(out.capacity());
     let mut pos: Vec<u32> = Vec::with_capacity(out.capacity());
     let mut orig: Vec<bool> = Vec::with_capacity(out.capacity());
-    let targeted = targeted(&old, &switches[..first_site_table], &reg.kernel_resume);
     let mut sites = sites.into_iter().peekable();
     for (pc, op) in old.into_iter().enumerate() {
         map[pc] = out.len() as u32;
         if sites.peek().is_some_and(|s| s.pc == pc) {
             let s = sites.next().expect("peeked");
+            // The argument moves go behind the copy, in front of the call.
+            let at = out.len() - s.moved;
+            let moved: Vec<(ROp, u32, u32)> = out
+                .drain(at..)
+                .zip(costs.drain(at..))
+                .zip(pos.drain(at..))
+                .map(|((o, c), p)| (o, c, p))
+                .collect();
+            orig.truncate(at);
             // A call whose callee is loaded from an upvalue just before it
             // (and consumed by it) has the load fused into the guard
             // (`ROp::InlineCallUp`): the guard takes the load's place, its
@@ -1403,7 +1464,7 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
                     if s.new_this.is_none()
                         && s.func & TAKE != 0
                         && dst == s.func & !TAKE
-                        && !targeted[pc] =>
+                        && !targeted[pc - s.moved] =>
                 {
                     Some(idx)
                 }
@@ -1419,24 +1480,25 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
                 None => (0, old_pos[pc]),
             };
             let start = out.len() as u32 + 1;
-            let call = start + s.body.len() as u32;
+            let fallback = start + s.body.len() as u32;
+            let call = fallback + s.moved as u32;
             out.push(match (s.new_this, fused) {
                 (Some(this), _) => ROp::InlineNew {
                     func: s.func,
                     this,
                     site: s.site,
-                    fail: call,
+                    fail: fallback,
                 },
                 (None, Some(idx)) => ROp::InlineCallUp {
                     func: s.func & !TAKE,
                     idx,
                     site: s.site,
-                    fail: call,
+                    fail: fallback,
                 },
                 (None, None) => ROp::InlineCall {
                     func: s.func,
                     site: s.site,
-                    fail: call,
+                    fail: fallback,
                 },
             });
             costs.push(cost);
@@ -1445,7 +1507,7 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
             for (mut bop, p) in s.body.into_iter().zip(s.pos) {
                 if let Some(t) = rop_target_mut(&mut bop) {
                     *t = match *t {
-                        FALLBACK => call,
+                        FALLBACK => fallback,
                         CONT => call + 1,
                         local => start + local,
                     };
@@ -1463,6 +1525,13 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
                     arm.target += start;
                 }
             }
+            for (o, c, p) in moved {
+                out.push(o);
+                costs.push(c);
+                pos.push(p);
+                orig.push(true);
+            }
+            debug_assert_eq!(out.len() as u32, call);
         }
         out.push(op);
         costs.push(old_costs[pc]);
