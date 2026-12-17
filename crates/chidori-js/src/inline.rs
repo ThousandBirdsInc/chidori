@@ -1156,6 +1156,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             ups: ups.into_boxed_slice(),
             call_pos: reg.pos[pc],
             seen: Default::default(),
+            seen_at: Default::default(),
         });
         sites.push(Site {
             pc,

@@ -250,6 +250,10 @@ pub struct InlineSite {
         std::rc::Weak<crate::value::BytecodeFunction>,
         std::rc::Weak<crate::value::BytecodeFunction>,
     )>,
+    /// The addresses of `seen`'s pair, for the guard to compare without a
+    /// borrow (`seen` keeps both allocations, so no other closure can come
+    /// to have either address while they are here).
+    pub seen_at: std::cell::Cell<(usize, usize)>,
 }
 
 /// Marks a [`RegProto::pos`] entry of an expanded body's op.

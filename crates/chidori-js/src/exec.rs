@@ -93,11 +93,7 @@ fn inline_guard(
     let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
         return false;
     };
-    let hit = {
-        let seen = site.seen.borrow();
-        std::ptr::eq(seen.0.as_ptr(), Rc::as_ptr(bf))
-            && std::ptr::eq(seen.1.as_ptr(), Rc::as_ptr(caller))
-    };
+    let hit = site.seen_at.get() == (Rc::as_ptr(bf) as usize, Rc::as_ptr(caller) as usize);
     if hit {
         site.cell_ups == 0 || inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
     } else {
@@ -123,6 +119,8 @@ fn inline_guard_full(
         && inline_ups_match(&site.ups, bf, caller, cells);
     if ok {
         *site.seen.borrow_mut() = (Rc::downgrade(bf), Rc::downgrade(caller));
+        site.seen_at
+            .set((Rc::as_ptr(bf) as usize, Rc::as_ptr(caller) as usize));
     }
     ok
 }
