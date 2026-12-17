@@ -142,6 +142,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0133 | A lean call leaves its registers; the next call resets only the registers it reads first | Instructions −1.37% |
 | 0134 | A lean exit resets only the frame fields a plain call sets | Instructions −0.52%, D1 read misses +0.6% |
 | 0135 | Small hot callees declared in an enclosing scope are inlined in the register tier behind an identity guard | Instructions −2.4% (on top of 0133–0134), D1 read misses −3.5% |
+| 0136 | A function with captured bindings takes the lean call path too | Instructions −0.29% to −0.41% (two builds) |
+| 0137 | The lean entry resets only the registers read first (bit mask); its exit asks before clearing | Instructions −0.31% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

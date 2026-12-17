@@ -1,0 +1,462 @@
+From fb44390fde3192ad0c50d647f27a631f2cec1058 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:55:50 +0000
+Subject: [PATCH] engine: a function with captured bindings takes the lean call
+ path too
+
+A register-tier function with cells was always entered the ordinary way
+(take_frame, init_frame, the whole scrub on exit). It now has a lean class
+of its own, LEAN_CELLS: the lean entry gives the frame its cells as
+init_frame does, and the lean exit gives them back to the pool. What the
+entry does besides binding the arguments (resetting the registers read
+before written, and the cells) is behind one flag, RegProto::entry_work,
+and one out-of-line call.
+
+console-bench full.js: Ir 11,606.7M -> 11,573.4M (-0.29%), D1mr 93.99M ->
+93.33M. (On top of an entry-mask variant: -0.41%.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/compiler.rs |   7 +-
+ crates/chidori-js/src/exec.rs     |  95 ++++++++++++++------
+ crates/chidori-js/src/reg.rs      |  33 ++++---
+ crates/chidori-js/tests/smoke.rs  | 144 ++++++++++++++++++++++++++++++
+ 4 files changed, 239 insertions(+), 40 deletions(-)
+
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 126ffdb..83518d6 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2686,8 +2686,10 @@ impl Compiler {
+         // `RegProto::lean`); the translator judged the code.
+         let reg = reg.map(|mut r| {
+             r.entry_init = r.entry_init.min(loc.entry_init as u16);
+-            if cells_live != 0
+-                || fc.uses_arguments
++            if cells_live != 0 && r.lean != crate::reg::LEAN_NONE {
++                r.lean = crate::reg::LEAN_CELLS;
++            }
++            if fc.uses_arguments
+                 || fn_kernel.is_some()
+                 || !matches!(
+                     fc.kind,
+@@ -2700,6 +2702,7 @@ impl Compiler {
+             {
+                 r.lean = crate::reg::LEAN_NONE;
+             }
++            r.entry_work = r.entry_init != 0 || r.lean == crate::reg::LEAN_CELLS;
+             std::rc::Rc::new(r)
+         });
+         // Definition-site position for stack traces (0 = unknown: synthetic
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index a333c76..76951b0 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3675,16 +3675,7 @@ impl Vm {
+         let live = used.min(frame.locals.len());
+         scrub_registers(&mut frame.locals[..live]);
+         if !frame.cells.is_empty() {
+-            for cell in frame.cells.drain(..) {
+-                // A localized binding's slot is the shared placeholder (see
+-                // `init_frame`): never poolable (its count is never 1), so
+-                // skip the pool probe — this was one out-of-line call per
+-                // cell per return, on every call of a function with
+-                // localized bindings.
+-                if !Rc::ptr_eq(&cell, &self.dummy_cell) {
+-                    self.recycle_cell(cell);
+-                }
+-            }
++            self.release_frame_cells(&mut frame);
+         }
+         // Clears guarded by "already clear": each unconditional `= Undefined`
+         // / `= None` was an out-of-line drop-glue call per field per return,
+@@ -3733,7 +3724,10 @@ impl Vm {
+     /// but what its class names.
+     #[inline]
+     fn recycle_lean_frame(&mut self, mut frame: Box<Frame>, used: usize) {
+-        if frame.lean == crate::reg::LEAN_FRAME {
++        if frame.lean >= crate::reg::LEAN_FRAME {
++            if frame.lean == crate::reg::LEAN_CELLS {
++                self.release_lean_cells(&mut frame);
++            }
+             clear_lean_frame_parts(&mut frame);
+         }
+         debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
+@@ -3765,6 +3759,12 @@ impl Vm {
+         self.frame_pool.push(frame);
+     }
+ 
++    /// The lean exit's half of [`crate::reg::LEAN_CELLS`].
++    #[inline(never)]
++    fn release_lean_cells(&mut self, frame: &mut Frame) {
++        self.release_frame_cells(frame);
++    }
++
+     /// Clear what lean calls left in the pooled frames (`Frame::stale`,
+     /// and the function they ran). The pool is not traced, so an object
+     /// only a stale register refers to is reclaimed; the collector calls
+@@ -3779,6 +3779,55 @@ impl Vm {
+         }
+     }
+ 
++    /// A frame's binding cells: only the leading slots up to the last live
++    /// cell (`cells_live`); a localized index among them gets the shared
++    /// never-read placeholder.
++    #[inline]
++    fn push_frame_cells(&mut self, f: &mut Frame, proto: &crate::bytecode::FuncProto) {
++        for i in 0..proto.cells_live as usize {
++            let c = if proto.localized.get(i).copied().unwrap_or(false) {
++                self.dummy_cell.clone()
++            } else {
++                self.take_cell(Value::Undefined)
++            };
++            f.cells.push(c);
++        }
++    }
++
++    /// What the lean entry does besides binding the arguments
++    /// (`RegProto::entry_work`): reset the registers the code may read
++    /// before writing them (`Frame::stale`), and for a
++    /// [`crate::reg::LEAN_CELLS`] function give the frame its cells, as the
++    /// ordinary entry does (`Vm::init_frame`).
++    #[inline(never)]
++    fn lean_entry_work(&mut self, f: &mut Frame, proto: &crate::bytecode::FuncProto) {
++        let Some(creg) = proto.reg.as_deref() else {
++            return;
++        };
++        if creg.entry_init != 0 {
++            clear_entry(&mut f.locals, creg.entry_init);
++        }
++        if creg.lean == crate::reg::LEAN_CELLS {
++            self.push_frame_cells(f, proto);
++        }
++    }
++
++    /// Give a leaving frame's cells back to the pool (those nothing else
++    /// holds; see [`Vm::recycle_cell`]).
++    #[inline]
++    fn release_frame_cells(&mut self, frame: &mut Frame) {
++        for cell in frame.cells.drain(..) {
++            // A localized binding's slot is the shared placeholder (see
++            // `init_frame`): never poolable (its count is never 1), so
++            // skip the pool probe — this was one out-of-line call per
++            // cell per return, on every call of a function with
++            // localized bindings.
++            if !Rc::ptr_eq(&cell, &self.dummy_cell) {
++                self.recycle_cell(cell);
++            }
++        }
++    }
++
+     /// Pull a binding cell holding `v` from the pool, or allocate a fresh one.
+     pub(crate) fn take_cell(&mut self, v: Value) -> Rc<RefCell<Value>> {
+         match self.cell_pool.pop() {
+@@ -3807,7 +3856,8 @@ impl Vm {
+     /// enters a callee itself, a pooled frame is given only the arguments
+     /// (bound straight to the parameter registers when the function allows
+     /// it, with the skipped argument loads charged to the budget here) and
+-    /// its class; the caller sets `this`, `new.target` and the function.
++    /// its class (and its cells, `LEAN_CELLS`); the caller sets `this`,
++    /// `new.target` and the function.
+     /// `None` when the function, the budget or an empty pool wants the
+     /// ordinary entry.
+     #[inline]
+@@ -3832,8 +3882,8 @@ impl Vm {
+         if f.locals.len() < REG_WINDOW {
+             f.locals.resize(REG_WINDOW, Value::Undefined);
+         }
+-        if creg.entry_init != 0 {
+-            clear_entry(&mut f.locals, creg.entry_init);
++        if creg.entry_work {
++            self.lean_entry_work(&mut f, bf.proto.get());
+         }
+         match direct {
+             Some(dsts) => {
+@@ -3947,16 +3997,7 @@ impl Vm {
+     ) {
+         f.ip = 0;
+         let proto = bf.proto.get();
+-        // Only the leading slots up to the last live cell (`cells_live`); a
+-        // localized index among them gets the shared never-read placeholder.
+-        for i in 0..proto.cells_live as usize {
+-            let c = if proto.localized.get(i).copied().unwrap_or(false) {
+-                self.dummy_cell.clone()
+-            } else {
+-                self.take_cell(Value::Undefined)
+-            };
+-            f.cells.push(c);
+-        }
++        self.push_frame_cells(f, proto);
+         // One register-file fill: a register-tier function sizes straight to
+         // its full register count here (`run_reg_frame`'s resize is then a
+         // no-op) instead of two extend passes per call.
+@@ -6481,8 +6522,8 @@ impl Vm {
+                                 if callee.locals.len() < REG_WINDOW {
+                                     callee.locals.resize(REG_WINDOW, Value::Undefined);
+                                 }
+-                                if creg.entry_init != 0 {
+-                                    clear_entry(&mut callee.locals, creg.entry_init);
++                                if creg.entry_work {
++                                    self.lean_entry_work(&mut callee, bf.proto.get());
+                                 }
+                                 let (at, argc) = ($at as usize, $argc as usize);
+                                 match direct {
+@@ -11635,7 +11676,7 @@ fn clear_stale_cold(f: &mut Frame) {
+ /// The lean entry's half of `Frame::stale`: reset the registers a function
+ /// may read before it writes them (`RegProto::entry_init`) to the
+ /// `undefined` a fresh frame holds.
+-#[inline(never)]
++#[inline]
+ fn clear_entry(regs: &mut [Value], n: u16) {
+     for slot in &mut regs[..n as usize] {
+         if slot.may_be_counted() {
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 2771eee..b2fab1a 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -157,7 +157,7 @@ pub struct RegProto {
+     /// use of a frame and scrubs only what it can have touched, registers
+     /// aside (a pooled frame is blank otherwise; see [`RegProto::entry_init`]
+     /// for the registers):
+-    /// * [`LEAN_NONE`]: it may not. The function has cells, an `arguments`
++    /// * [`LEAN_NONE`]: it may not. The function has an `arguments`
+     ///   object or a function kernel (the compiler clears the class for
+     ///   those), or its code suspends or declares globals.
+     /// * [`LEAN_REGS`]: the code keeps to the registers, the function,
+@@ -165,6 +165,10 @@ pub struct RegProto {
+     /// * [`LEAN_FRAME`]: it also uses the argument buffer, try-handlers
+     ///   with their parked completions, or for-in enumerators, which are
+     ///   cleared when it leaves.
++    /// * [`LEAN_CELLS`]: as [`LEAN_FRAME`], and the function has cells
++    ///   (the compiler raises the class to this when it has any): the lean
++    ///   entry gives the frame its cells as the ordinary one does, and
++    ///   leaving gives them back.
+     pub lean: u8,
+     /// How many leading registers the lean entry resets to `undefined`:
+     /// one past the highest localized binding the code may read before
+@@ -174,6 +178,10 @@ pub struct RegProto {
+     /// written before it is read: a later binding by its first store, an
+     /// operand slot by the op that pushes it.
+     pub entry_init: u16,
++    /// Whether the lean entry has more to do than bind the arguments:
++    /// registers to reset (`entry_init`) or cells to give the frame
++    /// ([`LEAN_CELLS`]). Set by the compiler.
++    pub entry_work: bool,
+     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
+     /// indexed by the op's `ic` payload. Same key-verified discipline as
+     /// [`crate::bytecode::FuncProto::ic`].
+@@ -1782,6 +1790,7 @@ pub fn regify(
+         direct_units,
+         lean,
+         entry_init: num_locals as u16,
++        entry_work: true,
+         code: e.code,
+         costs: e.costs.into_boxed_slice(),
+         num_regs: num_regs as u16,
+@@ -1800,6 +1809,8 @@ pub const LEAN_NONE: u8 = 0;
+ pub const LEAN_REGS: u8 = 1;
+ /// See [`RegProto::lean`].
+ pub const LEAN_FRAME: u8 = 2;
++/// See [`RegProto::lean`].
++pub const LEAN_CELLS: u8 = 3;
+ 
+ /// The [`RegProto::lean`] class of `code` (a function's ops after the
+ /// argument loads a direct call skips). The function-level conditions are
+@@ -1808,11 +1819,15 @@ fn lean_class(code: &[ROp]) -> u8 {
+     let mut class = LEAN_REGS;
+     for op in code {
+         match op {
+-            // Cells need a frame's cell vector; `arguments` needs the
+-            // function object; a suspended frame leaves the loop whole;
+-            // global declarations belong to scripts.
++            // `arguments` needs the function object; a suspended frame
++            // leaves the loop whole; global declarations belong to scripts.
+             ROp::Arguments { .. }
+-            | ROp::LoadCell { .. }
++            | ROp::Await { .. }
++            | ROp::DeclareGlobal { .. }
++            | ROp::CanDeclareGlobalFunc { .. }
++            | ROp::DefineGlobalFunc { .. } => return LEAN_NONE,
++            // Cells need a frame's cell vector.
++            ROp::LoadCell { .. }
+             | ROp::StoreCell { .. }
+             | ROp::StoreCellChecked { .. }
+             | ROp::InitCell { .. }
+@@ -1821,11 +1836,7 @@ fn lean_class(code: &[ROp]) -> u8 {
+             | ROp::LoadCellInit { .. }
+             | ROp::AddCellK { .. }
+             | ROp::ArithCellK { .. }
+-            | ROp::CmpBrCellK { .. }
+-            | ROp::Await { .. }
+-            | ROp::DeclareGlobal { .. }
+-            | ROp::CanDeclareGlobalFunc { .. }
+-            | ROp::DefineGlobalFunc { .. } => return LEAN_NONE,
++            | ROp::CmpBrCellK { .. } => class = LEAN_CELLS,
+             ROp::Arg { .. }
+             | ROp::RestArgs { .. }
+             | ROp::ArgsLength { .. }
+@@ -1838,7 +1849,7 @@ fn lean_class(code: &[ROp]) -> u8 {
+             | ROp::IteratorClose { .. }
+             | ROp::ForInEnumerate { .. }
+             | ROp::ForInNext { .. }
+-            | ROp::ForInPop => class = LEAN_FRAME,
++            | ROp::ForInPop => class = class.max(LEAN_FRAME),
+             _ => {}
+         }
+     }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 42a4f23..f3dcfc5 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2084,3 +2084,147 @@ fn inlined_calls_count_toward_the_depth_limit() {
+     assert_eq!(got.0, got.1);
+     assert!(got.0 .0[0].starts_with("true "), "{got:?}");
+ }
++
++/// Every function of `src` (register tier) with its lean class.
++fn lean_classes(src: &str) -> Vec<(String, u8)> {
++    use chidori_js::bytecode::{Const, FuncProto};
++    fn walk(p: &FuncProto, out: &mut Vec<(String, u8)>) {
++        if let Some(reg) = &p.reg {
++            out.push((p.name.clone(), reg.lean));
++        }
++        for c in &p.consts {
++            if let Const::Func(nested) = c {
++                walk(nested, out);
++            }
++        }
++    }
++    let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
++    let mut out = Vec::new();
++    walk(&proto, &mut out);
++    out
++}
++
++/// A function with captured bindings is entered on the lean path too
++/// (`LEAN_CELLS`): each call gets cells of its own, as the ordinary entry
++/// gives them, whether it comes from script, from a built-in's callback,
++/// from `new` or from itself, and whether it returns or throws. A closure
++/// kept from an earlier call keeps that call's binding; a binding in its
++/// dead zone is still in it on the next call.
++#[test]
++fn lean_calls_with_cells_give_each_call_its_own_cells() {
++    let src = r#"
++        var out = [], kept = [];
++        function counter(start) { var n = start; return function () { return ++n; }; }
++        function pair(a) { var b = a * 2; kept.push(function () { return a + ":" + b; }); return b; }
++        function rec(d) { var mine = d; var get = function () { return mine; }; return d === 0 ? get() : rec(d - 1) + "," + get(); }
++        function thrower(x) { var c = x; var f = function () { return c; }; if (x % 3 === 0) throw new Error("t" + f()); return f(); }
++        function Point(x) { var px = x; this.get = function () { return px; }; }
++        function tdz(f) { var g = function () { return z; }; try { if (f) return g(); } catch (e) { return e.constructor.name; } let z = 7; return g(); }
++        var total = 0;
++        for (var i = 0; i < 30; i++) {
++            var c = counter(i);
++            c(); total += c();
++            total += pair(i);
++            try { total += thrower(i); } catch (e) { out.push(e.message); }
++        }
++        out.push(total, kept.length, kept[0](), kept[17](), kept[29]());
++        out.push(rec(4));
++        out.push([1, 2, 3].map(pair).join("/"), kept[30](), kept[32]());
++        var pts = [];
++        for (var j = 0; j < 5; j++) pts.push(new Point(j * 10));
++        out.push(pts.map(function (p) { return p.get(); }).join("/"));
++        out.push(tdz(true), tdz(false), tdz(true));
++        console.log(out.join(" "));
++    "#;
++    let classes = lean_classes(src);
++    for name in ["counter", "pair", "rec", "thrower", "Point", "tdz"] {
++        assert!(
++            classes
++                .iter()
++                .any(|(n, c)| n == name && *c == chidori_js::reg::LEAN_CELLS),
++            "{name}: {classes:?}"
++        );
++    }
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["t0 t3 t6 t9 t12 t15 t18 t21 t24 t27 1665 30 0:0 17:34 29:58 0,1,2,3,4 2/4/6 1:2 3:6 0/10/20/30/40 ReferenceError 7 ReferenceError"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(97).chain(total - 3..=total + 2) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
++
++/// The cells a finished lean call gave back keep nothing alive: what only
++/// they held is reclaimed by the next collection, while a closure that
++/// still holds its call's cell keeps that value, and later calls that
++/// reuse the frame and the pooled cells see only their own bindings.
++#[test]
++fn lean_call_cells_keep_nothing_alive() {
++    let mut e = Engine::new();
++    e.vm.gc_auto = false;
++    let v = e
++        .eval(
++            r#"
++            var box = [{ tag: "held" }], keep = null;
++            function cap(o, k) { var c = o; var f = function () { return c.tag; }; if (k) keep = f; return f().length; }
++            cap(box[0], false); cap(box[0], false);
++            box[0]
++            "#,
++        )
++        .unwrap();
++    let chidori_js::Value::Object(held) = v else {
++        panic!("{v:?}")
++    };
++    e.eval("cap({ tag: 'other' }, false); box.length = 0; 0")
++        .unwrap();
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    assert!(held.is_collected());
++    let v = e
++        .eval("var n = 0; for (var i = 0; i < 40; i++) n += cap({ tag: 'k' + i }, i === 7); n + ':' + keep()")
++        .unwrap();
++    assert_eq!(e.vm.to_string_lossy(&v), "110:k7");
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    let v = e.eval("keep() + ':' + cap({ tag: 'z' }, false)").unwrap();
++    assert_eq!(e.vm.to_string_lossy(&v), "k7:1");
++}
++
++/// An async function that calls functions with captured bindings on
++/// either side of its awaits, and calls the closures they returned after
++/// resuming, sees each call's own bindings.
++#[test]
++fn lean_call_cells_and_suspension() {
++    let src = r#"
++        function mk(i) { var v = "v" + i; return function () { return v; }; }
++        function bump(o) { var n = o.n; var f = function () { return ++n; }; f(); o.n = f(); return o.n; }
++        async function job(tag, k) {
++            var got = [], o = { n: 0 };
++            for (var i = 0; i < k; i++) {
++                var g = mk(tag + i);
++                await null;
++                bump(o);
++                got.push(g());
++                await Promise.resolve(mk(i)());
++            }
++            return got.join(",") + "/" + o.n;
++        }
++        Promise.all([job("a", 3), job("b", 2)]).then(function (r) { console.log(r.join(" ")); });
++    "#;
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(base.0, ["va0,va1,va2/6 vb0,vb1/4"], "{base:?}");
++    assert_eq!(run_budgeted(&reg, None), base);
++}
+-- 
+2.43.0
+

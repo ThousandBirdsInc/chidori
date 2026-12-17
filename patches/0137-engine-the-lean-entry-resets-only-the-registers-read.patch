@@ -1,0 +1,284 @@
+From 980e9bc90a55151b451b6ffd44c0fa23873f3383 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 12:12:50 +0000
+Subject: [PATCH] engine: the lean entry resets only the registers read first;
+ its exit asks before clearing
+
+Two pieces of lean-call bookkeeping, each below the 0.3% bar alone:
+
+- The lean entry reset every register below `entry_init`, though in the
+  React bodies that dominate only a few of them are read before written
+  (a `var` read on some path before any store). Localization now also
+  records those slots as a bit mask (`RegProto::entry_mask`, when the
+  bound is at most 64), and only they are reset: 6.9M slots -> 2.7M.
+  lean_entry_work 96.9M -> 84.5M Ir.
+- A LEAN_FRAME / LEAN_CELLS exit called clear_lean_frame_parts every
+  time, though the argument buffer, handlers, parked completions and
+  enumerators are nearly always empty by then. The exit tests them first:
+  clear_lean_frame_parts 36.3M -> 10.5M, recycle_lean_frame +7.0M.
+
+console-bench full.js: Ir 11,573.4M -> 11,537.7M (-0.31%; the mask alone
+-0.13%, the exit test alone -0.18%), D1mr 93.33M -> 93.82M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/compiler.rs |  6 ++++-
+ crates/chidori-js/src/exec.rs     | 32 +++++++++++++++++++----
+ crates/chidori-js/src/localize.rs | 36 ++++++++++++++++++++------
+ crates/chidori-js/src/reg.rs      |  7 ++++++
+ crates/chidori-js/tests/smoke.rs  | 42 +++++++++++++++++++++++++++++++
+ 5 files changed, 109 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 83518d6..cea532a 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2618,6 +2618,7 @@ impl Compiler {
+                 code: fc.code,
+                 num_locals: 0,
+                 entry_init: 0,
++                entry_mask: 0,
+                 localized: vec![false; fc.num_cells as usize].into_boxed_slice(),
+             }
+         };
+@@ -2685,7 +2686,10 @@ impl Compiler {
+         // The function-level half of the lean call path's conditions (see
+         // `RegProto::lean`); the translator judged the code.
+         let reg = reg.map(|mut r| {
+-            r.entry_init = r.entry_init.min(loc.entry_init as u16);
++            if u32::from(r.entry_init) >= loc.entry_init {
++                r.entry_init = loc.entry_init as u16;
++                r.entry_mask = loc.entry_mask;
++            }
+             if cells_live != 0 && r.lean != crate::reg::LEAN_NONE {
+                 r.lean = crate::reg::LEAN_CELLS;
+             }
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 76951b0..e1f7f4c 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3728,7 +3728,17 @@ impl Vm {
+             if frame.lean == crate::reg::LEAN_CELLS {
+                 self.release_lean_cells(&mut frame);
+             }
+-            clear_lean_frame_parts(&mut frame);
++            // Those parts are nearly always empty again by the time the
++            // code leaves: asked here, so that only one that holds
++            // something costs a call.
++            if !(frame.args.is_empty()
++                && frame.handlers.is_empty()
++                && frame.pending_completion.is_none()
++                && frame.finally_parks.is_empty()
++                && frame.enumerators.is_empty())
++            {
++                clear_lean_frame_parts(&mut frame);
++            }
+         }
+         debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
+         debug_assert!(matches!(frame.new_target, Value::Undefined));
+@@ -3805,7 +3815,7 @@ impl Vm {
+             return;
+         };
+         if creg.entry_init != 0 {
+-            clear_entry(&mut f.locals, creg.entry_init);
++            clear_entry(&mut f.locals, creg.entry_init, creg.entry_mask);
+         }
+         if creg.lean == crate::reg::LEAN_CELLS {
+             self.push_frame_cells(f, proto);
+@@ -11675,16 +11685,28 @@ fn clear_stale_cold(f: &mut Frame) {
+ 
+ /// The lean entry's half of `Frame::stale`: reset the registers a function
+ /// may read before it writes them (`RegProto::entry_init`) to the
+-/// `undefined` a fresh frame holds.
++/// `undefined` a fresh frame holds: those `mask` names when `n` is at
++/// most 64 (`RegProto::entry_mask`), the first `n` otherwise.
+ #[inline]
+-fn clear_entry(regs: &mut [Value], n: u16) {
+-    for slot in &mut regs[..n as usize] {
++fn clear_entry(regs: &mut [Value], n: u16, mask: u64) {
++    #[inline(always)]
++    fn reset(slot: &mut Value) {
+         if slot.may_be_counted() {
+             Value::clear(slot);
+         } else {
+             std::mem::forget(std::mem::replace(slot, Value::Undefined));
+         }
+     }
++    if n <= 64 {
++        let regs = &mut regs[..64];
++        let mut m = mask;
++        while m != 0 {
++            reset(&mut regs[m.trailing_zeros() as usize]);
++            m &= m - 1;
++        }
++    } else {
++        regs[..n as usize].iter_mut().for_each(reset);
++    }
+ }
+ 
+ /// The parameters a direct call has no argument for: `undefined`, as the
+diff --git a/crates/chidori-js/src/localize.rs b/crates/chidori-js/src/localize.rs
+index ad5bd36..deeb8e4 100644
+--- a/crates/chidori-js/src/localize.rs
++++ b/crates/chidori-js/src/localize.rs
+@@ -67,12 +67,26 @@ pub struct Localized {
+     /// hold `undefined` in when the body starts. Every slot at or above it
+     /// is written before it is read. `num_locals` when not worked out.
+     pub entry_init: u32,
++    /// The slots below `entry_init` the code may read before writing them,
++    /// one bit each, when `entry_init` is at most 64 (it writes the others
++    /// first); every bit below `entry_init` otherwise.
++    pub entry_mask: u64,
++}
++
++/// Every bit below `n` (all 64 from 64 up).
++pub fn low_bits(n: u32) -> u64 {
++    if n >= 64 {
++        u64::MAX
++    } else {
++        (1u64 << n) - 1
++    }
+ }
+ 
+ fn bail(code: Vec<Op>, num_cells: u32) -> Localized {
+     Localized {
+         code,
+         entry_init: 0,
++        entry_mask: 0,
+         num_locals: 0,
+         localized: vec![false; num_cells as usize].into_boxed_slice(),
+     }
+@@ -175,11 +189,12 @@ pub fn localize(
+         *op = rewrite;
+     }
+ 
+-    let (num_locals, entry_init) = share_slots(&mut out, num_locals);
++    let (num_locals, entry_init, entry_mask) = share_slots(&mut out, num_locals);
+     let localized: Box<[bool]> = protected.iter().map(|p| !p).collect();
+     Localized {
+         code: out,
+         entry_init,
++        entry_mask,
+         num_locals,
+         localized,
+     }
+@@ -263,13 +278,13 @@ fn ones(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
+ /// (generators, async) and parameters bound by the prologue keep the old
+ /// layout among themselves.
+ ///
+-/// Also returns the slot bound [`Localized::entry_init`], from the same
+-/// liveness: a local live into the entry block is one the code may read
+-/// before writing it.
+-fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32) {
++/// Also returns the slot bound [`Localized::entry_init`] and the slots
++/// [`Localized::entry_mask`], from the same liveness: a local live into the
++/// entry block is one the code may read before writing it.
++fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32, u64) {
+     let n = num_locals as usize;
+     let len = code.len();
+-    let unchanged = (num_locals, num_locals);
++    let unchanged = (num_locals, num_locals, low_bits(num_locals));
+     // Bound the analysis cost (blocks × locals bits, locals² interference)
+     // for pathological bodies; they keep one slot per local.
+     if !(1..=4096).contains(&n) || len == 0 || len.saturating_mul(n) > 64 << 20 {
+@@ -497,14 +512,19 @@ fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32) {
+         .map(|l| color[l as usize] + 1)
+         .max()
+         .unwrap_or(0);
++    let entry_mask = if entry_init <= 64 {
++        ones(&live_in[..w]).fold(0u64, |m, l| m | 1 << color[l as usize])
++    } else {
++        u64::MAX
++    };
+     if slots == num_locals {
+         debug_assert!(color.iter().enumerate().all(|(l, &c)| c == l as u32));
+-        return (num_locals, entry_init);
++        return (num_locals, entry_init, entry_mask);
+     }
+     for op in code.iter_mut() {
+         if let Some(l) = local_mut(op) {
+             *l = color[*l as usize];
+         }
+     }
+-    (slots, entry_init)
++    (slots, entry_init, entry_mask)
+ }
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index b2fab1a..33dfc8d 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -178,6 +178,12 @@ pub struct RegProto {
+     /// written before it is read: a later binding by its first store, an
+     /// operand slot by the op that pushes it.
+     pub entry_init: u16,
++    /// When `entry_init` is at most 64: the registers below it the lean
++    /// entry resets, one bit each
++    /// ([`crate::localize::Localized::entry_mask`]); the code writes the
++    /// others before it reads them too. Above 64 every register below
++    /// `entry_init` is reset.
++    pub entry_mask: u64,
+     /// Whether the lean entry has more to do than bind the arguments:
+     /// registers to reset (`entry_init`) or cells to give the frame
+     /// ([`LEAN_CELLS`]). Set by the compiler.
+@@ -1790,6 +1796,7 @@ pub fn regify(
+         direct_units,
+         lean,
+         entry_init: num_locals as u16,
++        entry_mask: crate::localize::low_bits(num_locals),
+         entry_work: true,
+         code: e.code,
+         costs: e.costs.into_boxed_slice(),
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index f3dcfc5..fb48183 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2228,3 +2228,45 @@ fn lean_call_cells_and_suspension() {
+     assert_eq!(base.0, ["va0,va1,va2/6 vb0,vb1/4"], "{base:?}");
+     assert_eq!(run_budgeted(&reg, None), base);
+ }
++
++/// The lean entry resets exactly the registers a function may read before
++/// writing them (`RegProto::entry_mask`): with the others written first in
++/// between (holes in the mask), and past the 64 registers the mask covers
++/// (every register below the bound then), what an earlier call left is
++/// never what a later one reads.
++#[test]
++fn lean_entry_resets_what_is_read_first() {
++    let src = r#"
++        function holes(a, k) { var x = a + 1; var y; var z = x * 2; var w; if (k & 1) y = z; if (k & 2) w = x; var t = z + x; return typeof y + typeof w + t; }
++        BIG
++        var seen = {};
++        for (var i = 0; i < 24; i++) {
++            seen[holes(i, i % 4)] = 1;
++            seen[holes({}, 0)] = 1;
++            seen["big:" + big(i, i % 2)] = 1;
++            [0, 1].map(function (k) { return holes(k, 0); }).forEach(function (r) { seen["m:" + r] = 1; });
++        }
++        console.log(Object.keys(seen).length, Object.keys(seen).filter(function (k) { return /undefined/.test(k); }).length);
++    "#.replace("BIG", "function big(p, q) { var v0 = p + 0; var v1 = p + 1; var v2 = p + 2; var v3 = p + 3; var v4 = p + 4; var v5 = p + 5; var v6 = p + 6; var v7 = p + 7; var v8 = p + 8; var v9 = p + 9; var v10 = p + 10; var v11 = p + 11; var v12 = p + 12; var v13 = p + 13; var v14 = p + 14; var v15 = p + 15; var v16 = p + 16; var v17 = p + 17; var v18 = p + 18; var v19 = p + 19; var v20 = p + 20; var v21 = p + 21; var v22 = p + 22; var v23 = p + 23; var v24 = p + 24; var v25 = p + 25; var v26 = p + 26; var v27 = p + 27; var v28 = p + 28; var v29 = p + 29; var v30 = p + 30; var v31 = p + 31; var v32 = p + 32; var v33 = p + 33; var v34 = p + 34; var v35 = p + 35; var v36 = p + 36; var v37 = p + 37; var v38 = p + 38; var v39 = p + 39; var v40 = p + 40; var v41 = p + 41; var v42 = p + 42; var v43 = p + 43; var v44 = p + 44; var v45 = p + 45; var v46 = p + 46; var v47 = p + 47; var v48 = p + 48; var v49 = p + 49; var v50 = p + 50; var v51 = p + 51; var v52 = p + 52; var v53 = p + 53; var v54 = p + 54; var v55 = p + 55; var v56 = p + 56; var v57 = p + 57; var v58 = p + 58; var v59 = p + 59; var v60 = p + 60; var v61 = p + 61; var v62 = p + 62; var v63 = p + 63; var v64 = p + 64; var v65 = p + 65; var v66 = p + 66; var v67 = p + 67; var late; if (q) late = 1; return typeof late + (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39 + v40 + v41 + v42 + v43 + v44 + v45 + v46 + v47 + v48 + v49 + v50 + v51 + v52 + v53 + v54 + v55 + v56 + v57 + v58 + v59 + v60 + v61 + v62 + v63 + v64 + v65 + v66 + v67); }");
++    let [stack, reg] = both_tiers(&src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(run_budgeted(&reg, None), base);
++    assert!(base.1.is_empty(), "{base:?}");
++    assert_eq!(base.0, ["51 33"], "{base:?}");
++    let reg_of = |name: &str| {
++        use chidori_js::bytecode::Const;
++        reg.consts
++            .iter()
++            .find_map(|c| match c {
++                Const::Func(p) if p.name == name => p.reg.clone(),
++                _ => None,
++            })
++            .expect("register program")
++    };
++    let (h, b) = (reg_of("holes"), reg_of("big"));
++    assert!(
++        h.entry_init <= 64 && h.entry_mask != (1 << h.entry_init) - 1,
++        "{h:?}"
++    );
++    assert!(b.entry_init > 64, "{b:?}");
++}
+-- 
+2.43.0
+
