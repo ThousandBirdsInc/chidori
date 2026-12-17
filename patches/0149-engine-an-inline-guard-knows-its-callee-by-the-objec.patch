@@ -1,0 +1,234 @@
+From d953a6101838b68b7f3cb577bc881c4ea4a3f02c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 21:04:34 +0000
+Subject: [PATCH] engine: an inline guard knows its callee by the object's heap
+ slot
+
+An inline site now also remembers the heap slot of the function object
+its guard last let through, with the caller and a per-thread slot epoch
+that moves whenever slots are freed (a sweep that reclaims anything, a
+heap released). Until the epoch moves a slot holds the same object, so a
+callee in that slot is that same closure, and when the copy reads none of
+the caller's own cells the guard passes on that compare alone, without
+borrowing the callee object or looking at the function inside it. Any
+other callee, and a site that checks the caller's cells, takes the old
+check out of line, which refreshes the entry when it passes.
+
+The callee object is no longer touched on a hit, which also saves its
+cache line.
+
+full.js callgrind: Ir 10,663.7M -> 10,618.5M (-0.42%), D1mr 80.14M -> 76.96M;
+the register loop gives 40M of it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 26 +++++++++++-
+ crates/chidori-js/src/gc.rs      | 17 ++++++++
+ crates/chidori-js/src/inline.rs  |  1 +
+ crates/chidori-js/src/reg.rs     |  6 +++
+ crates/chidori-js/tests/smoke.rs | 70 ++++++++++++++++++++++++++++++++
+ 5 files changed, 119 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 5822fca..9c66f12 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -89,16 +89,40 @@ fn inline_guard(
+     let (Some(site), Value::Object(o)) = (site, callee) else {
+         return false;
+     };
++    let me = Rc::as_ptr(caller) as usize;
++    if site.seen_obj.get() == (o.ptr_id(), me, crate::gc::slot_epoch()) && site.cell_ups == 0 {
++        return true;
++    }
++    inline_guard_obj(site, *o, caller, cells)
++}
++
++/// [`inline_guard`] past its object check: look at the function the
++/// object holds.
++#[inline(never)]
++fn inline_guard_obj(
++    site: &crate::reg::InlineSite,
++    o: JsObject,
++    caller: &Rc<BytecodeFunction>,
++    cells: &[Rc<RefCell<Value>>],
++) -> bool {
+     let b = o.borrow();
+     let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
+         return false;
+     };
+     let hit = site.seen_at.get() == (Rc::as_ptr(bf) as usize, Rc::as_ptr(caller) as usize);
+-    if hit {
++    let ok = if hit {
+         site.cell_ups == 0 || inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
+     } else {
+         inline_guard_full(site, bf, caller, cells)
++    };
++    if ok {
++        site.seen_obj.set((
++            o.ptr_id(),
++            Rc::as_ptr(caller) as usize,
++            crate::gc::slot_epoch(),
++        ));
+     }
++    ok
+ }
+ 
+ /// [`inline_guard`] for a callee and caller it has not just seen: check
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 1bf9faa..6401857 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -125,10 +125,25 @@ thread_local! {
+     /// slots released by a finished VM are reused by the next one.
+     static POOL: RefCell<Vec<&'static GcBox>> = const { RefCell::new(Vec::new()) };
+     static NEXT_HEAP: Cell<u32> = const { Cell::new(1) };
++    /// Bumped whenever slots are freed on this thread (a sweep that
++    /// reclaims anything, a heap released): while it stays put, a slot
++    /// holds the same object it did, so a cache may know an object by its
++    /// slot's address and the epoch it saw it at.
++    static SLOT_EPOCH: Cell<u64> = const { Cell::new(0) };
+     /// Every live [`Rooted`] value on this thread.
+     static ROOTS: RefCell<RootTable> = RefCell::new(RootTable::default());
+ }
+ 
++/// See `SLOT_EPOCH`.
++#[inline(always)]
++pub(crate) fn slot_epoch() -> u64 {
++    SLOT_EPOCH.with(|e| e.get())
++}
++
++fn bump_slot_epoch() {
++    SLOT_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
++}
++
+ /// Move a batch of free slots into `into`, allocating a new chunk when the
+ /// thread pool is empty.
+ fn refill(into: &mut Vec<&'static GcBox>) {
+@@ -848,6 +863,7 @@ impl Vm {
+             // A dictionary-mode prototype cached by an inline cache may have
+             // been reclaimed; a new object in its slot must not match.
+             crate::value::bump_dict_epoch();
++            bump_slot_epoch();
+         }
+ 
+         self.gc_collections.set(self.gc_collections.get() + 1);
+@@ -907,6 +923,7 @@ impl Vm {
+         // Compiled code outlives a VM in the per-thread source caches, and its
+         // inline caches may name dictionary-mode objects of this heap.
+         crate::value::bump_dict_epoch();
++        bump_slot_epoch();
+         lists.free.append(&mut lists.quarantine);
+         // `try_with`: during thread teardown the pool may already be gone,
+         // in which case the slots are simply not reused.
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index a507807..1331303 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -1351,6 +1351,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             call_pos: reg.pos[pc],
+             seen: Default::default(),
+             seen_at: Default::default(),
++            seen_obj: Default::default(),
+         });
+         sites.push(Site {
+             pc,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index c16b05e..0355768 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -254,6 +254,12 @@ pub struct InlineSite {
+     /// borrow (`seen` keeps both allocations, so no other closure can come
+     /// to have either address while they are here).
+     pub seen_at: std::cell::Cell<(usize, usize)>,
++    /// The heap slot of the function object whose closure `seen.0` is,
++    /// with the caller's address and the slot epoch
++    /// ([`crate::gc::slot_epoch`]) the guard let it through at: until
++    /// slots are freed the slot holds that same function, so a callee in
++    /// it passes without a look inside (but for the caller's own cells).
++    pub seen_obj: std::cell::Cell<(usize, usize, u64)>,
+ }
+ 
+ /// Marks a [`RegProto::pos`] entry of an expanded body's op.
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 04d2ccd..6729478 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2819,3 +2819,73 @@ fn inlined_calls_read_their_arguments_where_they_are() {
+         );
+     }
+ }
++
++/// An inline guard that knows its callee by the heap slot of the function
++/// object it last let through forgets it once slots are freed: functions
++/// allocated after the one it knew was collected (one of them in its slot)
++/// never run that one's copy. A callee that captures the caller's own
++/// variables, and a `new`, keep checking the function itself.
++#[test]
++fn inlined_call_guard_forgets_freed_slots() {
++    let mut e = Engine::new();
++    e.vm.gc_auto = false;
++    // Register-tier code, so the calls are expanded.
++    fn eval(e: &mut Engine, src: &str) -> chidori_js::Value {
++        let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
++        let f = e.vm.make_closure(std::rc::Rc::new(proto), Vec::new());
++        let v =
++            e.vm.call(
++                chidori_js::Value::Object(f),
++                chidori_js::Value::Undefined,
++                &[],
++            )
++            .expect("runs");
++        e.vm.release_host_roots();
++        v
++    }
++    let v = eval(
++        &mut e,
++        r#"
++            function c(x) { return x + 1; }
++            function P(x) { this.x = x; }
++            function mk(m) { return (x) => x * m; }
++            function user() { try { return c(0) + c(1) + c(2); } catch (e) { return -1; } }
++            function made() { return new P(1).x + new P(2).x + new P(3).x; }
++            function outer(n) {
++                var k = n;
++                function own(x) { return x + k; }
++                return own(0) + own(1) + own(2);
++            }
++            user() + ":" + made() + ":" + outer(1) + ":" + outer(2);
++            "#,
++    );
++    assert_eq!(e.vm.to_string_lossy(&v), "6:6:6:9");
++    let v = eval(&mut e, "c");
++    let chidori_js::Value::Object(old) = v else {
++        panic!("{v:?}")
++    };
++    eval(&mut e, "c = null; 0");
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    assert!(old.is_collected());
++    // The first loop makes one function object a turn, and the first few
++    // take the slots the collection freed, `c`'s among them. (Each `try`
++    // keeps its code from running as a loop or function kernel, which
++    // would make the calls itself.)
++    let v = eval(
++        &mut e,
++        r#"
++            var cs = [], r = [];
++            for (var k = 0; k < 40; k++) cs.push(mk(k));
++            for (var k = 0; k < 40; k++) { try { c = cs[k]; r.push(user()); } catch (e) {} }
++            r.join(",")
++            "#,
++    );
++    let want: Vec<String> = (0..40).map(|k| (3 * k).to_string()).collect();
++    assert_eq!(e.vm.to_string_lossy(&v), want.join(","));
++    let v = eval(
++        &mut e,
++        "P = function (x) { this.x = -x; }; made() + ':' + outer(3)",
++    );
++    assert_eq!(e.vm.to_string_lossy(&v), "-6:12");
++}
+-- 
+2.43.0
+

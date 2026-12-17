@@ -1,0 +1,316 @@
+From 3e986c12eba11309359326dccd41a6c070a1ae14 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 19:34:16 +0000
+Subject: [PATCH] engine: an expanded call's argument moves run only for the
+ original call
+
+The Movs that put a call's arguments into the temps it consumes, just
+before an expanded call, move behind the copy, in front of the original
+call: the guard's fallback and every cut block go to them. The copy reads
+each move's source register instead, a register of the caller it never
+writes, so it holds the argument throughout. No branch, handler, switch arm
+or kernel exit may land among them or on the call. Under an op budget the
+moves are charged on the way to the call, between ops with no effect, as
+before. With them gone a callee load from an upvalue often comes to sit
+right before the guard and is fused into it too.
+
+full.js callgrind: Ir 10,730.9M -> 10,663.7M (-0.63%), D1mr 80.58M -> 80.14M;
+the register loop gives 70M of it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/inline.rs  | 89 ++++++++++++++++++++++++++++----
+ crates/chidori-js/tests/smoke.rs | 83 ++++++++++++++++++++++++++++-
+ 2 files changed, 160 insertions(+), 12 deletions(-)
+
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 4f7dab0..a507807 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -828,6 +828,9 @@ struct Site {
+     pos: Vec<u32>,
+     /// The body's switch tables (in the caller's table list).
+     tables: std::ops::Range<usize>,
++    /// How many argument `Mov`s just before the call move behind the
++    /// copy, in front of the call (the copy reads their sources).
++    moved: usize,
+ }
+ 
+ /// Rewrite `f`'s call sites (`chain.last()` is `f`'s own level).
+@@ -867,9 +870,15 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         | ROp::InlineCallUp { fail, .. }
+         | ROp::InlineNew { fail, .. } = op
+         {
+-            fallback.insert(*fail as usize);
++            // Past the argument moves that run only for it.
++            let mut f = *fail as usize;
++            while matches!(reg.code.get(f), Some(ROp::Mov { .. })) {
++                f += 1;
++            }
++            fallback.insert(f);
+         }
+     }
++    let targeted = targeted(&reg.code, &switches, &reg.kernel_resume);
+     let mut sites: Vec<Site> = Vec::new();
+     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
+     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
+@@ -1055,6 +1064,49 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             };
+             ups.push((i, k as u32));
+         }
++        // The `Mov`s that put arguments in place just before the call (no
++        // branch landing among them or on the call) need only run for the
++        // original call: the copy reads each one's source instead, a
++        // register of the caller it writes nothing to.
++        let mut args = args;
++        let moved;
++        {
++            let mut srcs: Vec<(usize, u16)> = Vec::new();
++            let mut dsts: Vec<u16> = Vec::new();
++            let mut b = pc;
++            while b > 0 && !targeted[b] {
++                let ROp::Mov { dst, src } = reg.code[b - 1] else {
++                    break;
++                };
++                // Only into a temp the call consumes (`Call`'s window is).
++                let Some(i) = args.iter().position(|&a| a == dst | TAKE) else {
++                    break;
++                };
++                if u32::from(dst) < num_locals {
++                    break;
++                }
++                let s = src & !TAKE;
++                if dsts.contains(&dst)
++                    || s >= cbase
++                    || s == fr
++                    || args.iter().any(|&a| a & !TAKE == s)
++                    || srcs.iter().any(|&(_, x)| x & !TAKE == s)
++                {
++                    break;
++                }
++                dsts.push(dst);
++                srcs.push((i, src));
++                b -= 1;
++            }
++            // Nor on the first of them.
++            if targeted[b] {
++                srcs.pop();
++            }
++            for (i, src) in srcs.iter().copied() {
++                args[i] = src;
++            }
++            moved = srcs.len();
++        }
+         let site = inlines.len() as u32;
+         let plan = &cp.plan;
+         let has_cut = plan.cut.iter().any(|&c| c);
+@@ -1308,6 +1360,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             body,
+             pos: bpos,
+             tables: first_table..switches.len(),
++            moved,
+         });
+     }
+     if sites.is_empty() {
+@@ -1316,7 +1369,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         reg.inline_pos = inline_pos.into_boxed_slice();
+         return;
+     }
+-    splice(reg, sites, &mut switches);
++    splice(reg, sites, &mut switches, &targeted);
+     reg.switches = switches.into_boxed_slice();
+     reg.num_regs = num_regs;
+     reg.ic = (0..ic_len)
+@@ -1376,7 +1429,7 @@ fn targeted(code: &[ROp], switches: &[SwitchTable], resume: &[(u32, u32)]) -> Ve
+ 
+ /// Put each site's guard and body in front of its call op, and move every
+ /// original target to where its op went.
+-fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
++fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], targeted: &[bool]) {
+     let old = std::mem::take(&mut reg.code);
+     let old_costs = std::mem::take(&mut reg.costs);
+     let old_pos = std::mem::take(&mut reg.pos);
+@@ -1388,12 +1441,20 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+     let mut costs: Vec<u32> = Vec::with_capacity(out.capacity());
+     let mut pos: Vec<u32> = Vec::with_capacity(out.capacity());
+     let mut orig: Vec<bool> = Vec::with_capacity(out.capacity());
+-    let targeted = targeted(&old, &switches[..first_site_table], &reg.kernel_resume);
+     let mut sites = sites.into_iter().peekable();
+     for (pc, op) in old.into_iter().enumerate() {
+         map[pc] = out.len() as u32;
+         if sites.peek().is_some_and(|s| s.pc == pc) {
+             let s = sites.next().expect("peeked");
++            // The argument moves go behind the copy, in front of the call.
++            let at = out.len() - s.moved;
++            let moved: Vec<(ROp, u32, u32)> = out
++                .drain(at..)
++                .zip(costs.drain(at..))
++                .zip(pos.drain(at..))
++                .map(|((o, c), p)| (o, c, p))
++                .collect();
++            orig.truncate(at);
+             // A call whose callee is loaded from an upvalue just before it
+             // (and consumed by it) has the load fused into the guard
+             // (`ROp::InlineCallUp`): the guard takes the load's place, its
+@@ -1403,7 +1464,7 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+                     if s.new_this.is_none()
+                         && s.func & TAKE != 0
+                         && dst == s.func & !TAKE
+-                        && !targeted[pc] =>
++                        && !targeted[pc - s.moved] =>
+                 {
+                     Some(idx)
+                 }
+@@ -1419,24 +1480,25 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+                 None => (0, old_pos[pc]),
+             };
+             let start = out.len() as u32 + 1;
+-            let call = start + s.body.len() as u32;
++            let fallback = start + s.body.len() as u32;
++            let call = fallback + s.moved as u32;
+             out.push(match (s.new_this, fused) {
+                 (Some(this), _) => ROp::InlineNew {
+                     func: s.func,
+                     this,
+                     site: s.site,
+-                    fail: call,
++                    fail: fallback,
+                 },
+                 (None, Some(idx)) => ROp::InlineCallUp {
+                     func: s.func & !TAKE,
+                     idx,
+                     site: s.site,
+-                    fail: call,
++                    fail: fallback,
+                 },
+                 (None, None) => ROp::InlineCall {
+                     func: s.func,
+                     site: s.site,
+-                    fail: call,
++                    fail: fallback,
+                 },
+             });
+             costs.push(cost);
+@@ -1445,7 +1507,7 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+             for (mut bop, p) in s.body.into_iter().zip(s.pos) {
+                 if let Some(t) = rop_target_mut(&mut bop) {
+                     *t = match *t {
+-                        FALLBACK => call,
++                        FALLBACK => fallback,
+                         CONT => call + 1,
+                         local => start + local,
+                     };
+@@ -1463,6 +1525,13 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+                     arm.target += start;
+                 }
+             }
++            for (o, c, p) in moved {
++                out.push(o);
++                costs.push(c);
++                pos.push(p);
++                orig.push(true);
++            }
++            debug_assert_eq!(out.len() as u32, call);
+         }
+         out.push(op);
+         costs.push(old_costs[pc]);
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 620b4a8..04d2ccd 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2721,10 +2721,89 @@ fn inlined_calls_read_their_callee_in_the_guard() {
+     let base = run_budgeted(&stack, None);
+     assert_eq!(
+         base.0,
+-        ["-4,1,neg-2,0,neg-2,true,-2,2,neg-1,0,neg-1,true,0,3,1,0,1,2,4,2,1,2,\
++        [
++            "-4,1,neg-2,0,neg-2,true,-2,2,neg-1,0,neg-1,true,0,3,1,0,1,2,4,2,1,2,\
+           4,5,3,3,3,6,6,4,6,4,8,7,5,10,5 \
+           x-2,x-2,neg-2,0,neg-2,true,x-1,x-1,neg-1,0,neg-1,true,x0,x0,1,0,1 \
+-          -6,1,neg-2,0,neg-2,true,-3,2,neg-1,0,neg-1,true,0,3,1,0,1"],
++          -6,1,neg-2,0,neg-2,true,-3,2,neg-1,0,neg-1,true,0,3,1,0,1"
++        ],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(7) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
++
++/// The argument moves in front of an expanded call run only for the
++/// original call: the copy reads what they would have moved, and a failing
++/// guard or a throwing block that leaves the copy for the call runs them
++/// first. Missing arguments, a binding that holds another function for a
++/// while, recursion through the copy and a throw's message and stack all
++/// stay as the call has them. Both tiers agree, under every op budget too.
++#[test]
++fn inlined_calls_read_their_arguments_where_they_are() {
++    let src = r#"
++        var out = [];
++        (function () {
++            function four(a, b, c, d) { return a * 1000 + b * 100 + c * 10 + (d === undefined ? 9 : d); }
++            function chk(a, b, c, d) { if (a > b) throw new Error(a + ">" + b + c + d); return b - a + c - d; }
++            function fib(n, a, b, c) { return n < 2 ? n : fib2(n - 1, a, b, c) + fib2(n - 2, c, b, a); }
++            function fib2(n, a, b, c) { return fib(n, b, c, a); }
++            function user(n) {
++                var s = [];
++                for (var i = 0; i < n; i++) {
++                    var x = i, y = i * 2, z = n - i;
++                    s.push(four(x, y, z, i), four(z, x, y), four(y, y, y, y));
++                    try { s.push(chk(z, y, x, i)); } catch (e) { s.push(e.message, /at chk/.test(e.stack)); }
++                    s.push(fib(x % 7, x, y, z));
++                }
++                return s.join(",");
++            }
++            out.push(user(6));
++            var keep = four;
++            four = function (a, b, c, d) { return [a, b, c, d].join("/"); };
++            out.push(user(2));
++            four = keep;
++            out.push(user(2));
++        })();
++        console.log(out.join(" "));
++    "#;
++    fn moved(p: &chidori_js::bytecode::FuncProto) -> bool {
++        use chidori_js::reg::ROp;
++        let here = p.reg.as_ref().is_some_and(|reg| {
++            reg.code.iter().any(|op| match op {
++                ROp::InlineCall { fail, .. } | ROp::InlineCallUp { fail, .. } => {
++                    matches!(reg.code.get(*fail as usize), Some(ROp::Mov { .. }))
++                }
++                _ => false,
++            })
++        });
++        here || p.consts.iter().any(|c| match c {
++            chidori_js::bytecode::Const::Func(f) => moved(f),
++            _ => false,
++        })
++    }
++    let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
++    assert!(moved(&proto), "no argument move went behind a copy");
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        [
++            "60,6009,0,6>000,true,0,1251,5129,2222,5>211,true,1,2442,4249,4444,0,1,\
++          3633,3369,6666,3,2,4824,2489,8888,6,3,6015,1609,11110,9,5 \
++          0/0/2/0,2/0/0/,0/0/0/0,2>000,true,0,1/2/1/1,1/1/2/,2/2/2/2,1,1 \
++          20,2009,0,2>000,true,0,1211,1129,2222,1,1"
++        ],
+         "{base:?}"
+     );
+     assert_eq!(run_budgeted(&reg, None), base);
+-- 
+2.43.0
+

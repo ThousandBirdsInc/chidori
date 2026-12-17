@@ -153,6 +153,10 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0144 | An inlined copy reads a read-only parameter from its argument | Instructions −1.5%, D1 read misses −1.0% |
 | 0145 | An inlined copy keeps the blocks that call, cutting only throws | Instructions −1.2%, D1 read misses −1.4% |
 | 0146 | Inline `new` of a plain function declaration | Instructions −0.6%, D1 read misses −1.6% |
+| 0147 | An inline guard reads its callee from the upvalue the call loads it from | Instructions −0.9%, D1 read misses −1.4% |
+| 0148 | An expanded call's argument moves run only for the original call | Instructions −0.6%, D1 read misses −0.5% |
+| 0149 | An inline guard knows its callee by the object's heap slot | Instructions −0.4%, D1 read misses −4.0% |
+| 0150 | An expanded call whose result nothing reads only leaves the call | Instructions −0.6%, D1 read misses −0.2% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

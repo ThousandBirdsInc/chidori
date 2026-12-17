@@ -1,0 +1,355 @@
+From 312bb2043bae502ed6ef0c4d5d7731cdbb3e7925 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 19:09:39 +0000
+Subject: [PATCH] engine: an inline guard reads its callee from the upvalue the
+ call loads it from
+
+A call expanded in place whose callee is loaded by a LoadUpvalue just
+before it, into a temp the call consumes, gets one op for both: the new
+InlineCallUp takes the load's place, cost and position, runs the guard on
+the variable itself, and loads the callee into its register (as the load
+would, an uninitialized binding included) only when the guard fails and
+the original call runs. Under an op budget it charges the load's units and
+always fails, as before. No branch, handler, switch arm or kernel exit
+may land on the call between them.
+
+2.07M LoadUpvalue/InlineCall pairs per run each lose a dispatch, a clone
+of the closure and the write of its register.
+
+full.js callgrind: Ir 10,824.1M -> 10,730.9M (-0.86%), D1mr 81.74M -> 80.58M;
+the register loop gives 50M of it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 30 +++++++++++
+ crates/chidori-js/src/inline.rs  | 81 +++++++++++++++++++++++++---
+ crates/chidori-js/src/reg.rs     | 13 +++++
+ crates/chidori-js/tests/smoke.rs | 91 +++++++++++++++++++++++++++++---
+ 4 files changed, 201 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index f4ef728..5822fca 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7384,6 +7384,36 @@ impl Vm {
+                             ops = code[*fail as usize..].iter();
+                         }
+                     }
++                    ROp::InlineCallUp {
++                        func,
++                        idx,
++                        site,
++                        fail,
++                    } => {
++                        let cell = &frame.func.upvalues[*idx as usize];
++                        if !COUNTING
++                            && self.call_depth < self.max_call_depth
++                            && self.trace_sink.is_none()
++                            && frame.with_scope.is_empty()
++                            && inline_guard(
++                                reg.inlines.get(*site as usize),
++                                &cell.borrow(),
++                                &frame.func,
++                                &frame.cells,
++                            )
++                        {
++                            self.call_depth += 1;
++                        } else {
++                            // The `LoadUpvalue` the guard stood in for.
++                            let slot = cell.borrow();
++                            if matches!(*slot, Value::Uninitialized) {
++                                drop(slot);
++                                tdz_throw!();
++                            }
++                            Value::put(&mut regs[*func as usize & RM], slot.clone());
++                            ops = code[*fail as usize..].iter();
++                        }
++                    }
+                     ROp::InlineRet { dst, src, target } => {
+                         self.call_depth -= 1;
+                         wr!(*dst, rd!(*src));
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index ff1e921..4f7dab0 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -863,7 +863,10 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+     // An expanded call's own op (the guard's fallback) stays a call.
+     let mut fallback = std::collections::HashSet::new();
+     for op in reg.code.iter() {
+-        if let ROp::InlineCall { fail, .. } | ROp::InlineNew { fail, .. } = op {
++        if let ROp::InlineCall { fail, .. }
++        | ROp::InlineCallUp { fail, .. }
++        | ROp::InlineNew { fail, .. } = op
++        {
+             fallback.insert(*fail as usize);
+         }
+     }
+@@ -1336,6 +1339,41 @@ fn arms_mut(t: &mut SwitchTable) -> impl Iterator<Item = &mut crate::reg::Switch
+         .chain(std::iter::once(&mut t.default))
+ }
+ 
++/// Which ops of `code` something other than falling through reaches: a
++/// branch, a handler, a switch arm or a loop kernel's exit.
++fn targeted(code: &[ROp], switches: &[SwitchTable], resume: &[(u32, u32)]) -> Vec<bool> {
++    let mut t = vec![false; code.len() + 1];
++    let mut mark = |x: u32| {
++        if let Some(b) = t.get_mut(x as usize) {
++            *b = true;
++        }
++    };
++    for op in code {
++        if let Some(x) = rop_target_mut(&mut op.clone()) {
++            mark(*x);
++        }
++        if let ROp::PushTryHandler { catch, finally, .. } = op {
++            mark(*catch);
++            mark(*finally);
++        }
++    }
++    for tab in switches {
++        for arm in tab
++            .dense
++            .iter()
++            .chain(tab.nums.iter().map(|(_, a)| a))
++            .chain(tab.strs.iter().map(|(_, a)| a))
++            .chain(std::iter::once(&tab.default))
++        {
++            mark(arm.target);
++        }
++    }
++    for &(_, x) in resume {
++        mark(x);
++    }
++    t
++}
++
+ /// Put each site's guard and body in front of its call op, and move every
+ /// original target to where its op went.
+ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+@@ -1350,28 +1388,59 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+     let mut costs: Vec<u32> = Vec::with_capacity(out.capacity());
+     let mut pos: Vec<u32> = Vec::with_capacity(out.capacity());
+     let mut orig: Vec<bool> = Vec::with_capacity(out.capacity());
++    let targeted = targeted(&old, &switches[..first_site_table], &reg.kernel_resume);
+     let mut sites = sites.into_iter().peekable();
+     for (pc, op) in old.into_iter().enumerate() {
+         map[pc] = out.len() as u32;
+         if sites.peek().is_some_and(|s| s.pc == pc) {
+             let s = sites.next().expect("peeked");
++            // A call whose callee is loaded from an upvalue just before it
++            // (and consumed by it) has the load fused into the guard
++            // (`ROp::InlineCallUp`): the guard takes the load's place, its
++            // cost and its position.
++            let fused = match (out.last(), orig.last()) {
++                (Some(&ROp::LoadUpvalue { dst, idx }), Some(true))
++                    if s.new_this.is_none()
++                        && s.func & TAKE != 0
++                        && dst == s.func & !TAKE
++                        && !targeted[pc] =>
++                {
++                    Some(idx)
++                }
++                _ => None,
++            };
++            let (cost, at) = match fused {
++                Some(_) => {
++                    out.pop();
++                    orig.pop();
++                    let at = pos.pop().unwrap_or(NO_POS);
++                    (costs.pop().unwrap_or(0), at)
++                }
++                None => (0, old_pos[pc]),
++            };
+             let start = out.len() as u32 + 1;
+             let call = start + s.body.len() as u32;
+-            out.push(match s.new_this {
+-                Some(this) => ROp::InlineNew {
++            out.push(match (s.new_this, fused) {
++                (Some(this), _) => ROp::InlineNew {
+                     func: s.func,
+                     this,
+                     site: s.site,
+                     fail: call,
+                 },
+-                None => ROp::InlineCall {
++                (None, Some(idx)) => ROp::InlineCallUp {
++                    func: s.func & !TAKE,
++                    idx,
++                    site: s.site,
++                    fail: call,
++                },
++                (None, None) => ROp::InlineCall {
+                     func: s.func,
+                     site: s.site,
+                     fail: call,
+                 },
+             });
+-            costs.push(0);
+-            pos.push(old_pos[pc]);
++            costs.push(cost);
++            pos.push(at);
+             orig.push(false);
+             for (mut bop, p) in s.body.into_iter().zip(s.pos) {
+                 if let Some(t) = rop_target_mut(&mut bop) {
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index ea5034b..c16b05e 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -880,6 +880,18 @@ pub enum ROp {
+         site: u32,
+         fail: u32,
+     },
++    /// `LoadUpvalue { dst: func, idx }` fused with the [`ROp::InlineCall`]
++    /// that follows it: the guard reads the callee from upvalue `idx`
++    /// itself, and only when it fails is the callee loaded into
++    /// `regs[func]` (as the `LoadUpvalue` would have, uninitialized binding
++    /// and all) on the way to `fail`. The call op consumes `regs[func]`, so
++    /// nothing else reads it.
++    InlineCallUp {
++        func: u16,
++        idx: u32,
++        site: u32,
++        fail: u32,
++    },
+     /// The head of a `new` expanded in place (inline.rs): as
+     /// [`ROp::InlineCall`], and when the guard passes and `regs[func]`'s
+     /// own `prototype` is an object, a fresh object inheriting from it goes
+@@ -2220,6 +2232,7 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+         | ROp::CmpBrCellK { target, .. }
+         | ROp::TypeofBr { target, .. }
+         | ROp::InlineCall { fail: target, .. }
++        | ROp::InlineCallUp { fail: target, .. }
+         | ROp::InlineNew { fail: target, .. }
+         | ROp::InlineRet { target, .. }
+         | ROp::InlineRetNew { target, .. }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index abb473c..620b4a8 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2026,9 +2026,10 @@ fn inlined_calls_keep_call_semantics() {
+         console.log(out.join(" "));
+     "#;
+     assert!(
+-        reg_ops(src)
+-            .iter()
+-            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
++        reg_ops(src).iter().any(|op| matches!(
++            op,
++            chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
++        )),
+         "nothing was inlined"
+     );
+     let [stack, reg] = both_tiers(src);
+@@ -2302,9 +2303,10 @@ fn inlined_call_guard_sees_a_new_closure() {
+         console.log(out.join(" "));
+     "#;
+     assert!(
+-        reg_ops(src)
+-            .iter()
+-            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
++        reg_ops(src).iter().any(|op| matches!(
++            op,
++            chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
++        )),
+         "nothing was inlined"
+     );
+     let [stack, reg] = both_tiers(src);
+@@ -2365,7 +2367,10 @@ fn nested_inlined_calls_keep_call_semantics() {
+     let ops = reg_ops(src);
+     assert!(
+         ops.iter()
+-            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
++            .filter(|op| matches!(
++                op,
++                chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
++            ))
+             .count()
+             >= 12,
+         "the nested call was not expanded"
+@@ -2550,7 +2555,10 @@ fn inlined_calls_bind_read_only_parameters_in_place() {
+     assert!(
+         reg_ops(src)
+             .iter()
+-            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
++            .filter(|op| matches!(
++                op,
++                chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
++            ))
+             .count()
+             >= 9,
+         "the calls were not expanded"
+@@ -2665,3 +2673,70 @@ fn inlined_constructors_behave_as_new() {
+         );
+     }
+ }
++
++/// A call whose callee is loaded from an upvalue just before it has the
++/// load folded into its guard (`ROp::InlineCallUp`): the guard reads the
++/// variable itself, and only a failing guard loads it for the original
++/// call. A binding that comes to hold another function and then the first
++/// one again, missing arguments, a throw that leaves the copy for the
++/// original call, a caught throw, recursion through the copy and a throw's
++/// stack all stay as the call has them. Both tiers agree, under every op
++/// budget too.
++#[test]
++fn inlined_calls_read_their_callee_in_the_guard() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var k = 2;
++            function f(a, b) { return b === undefined ? a * k : a + b; }
++            function g(a) { if (a < 0) throw new Error("neg" + a); return a + 1; }
++            function h(n) { return n <= 0 ? 0 : n + h2(n - 1); }
++            function h2(n) { return h(n); }
++            function t(a) { try { return g(a); } catch (e) { return e.message; } }
++            function user(n) {
++                var s = [];
++                for (var i = -2; i < n; i++) {
++                    s.push(f(i), f(i, 3), t(i), h(i > 0 ? i : 0));
++                    try { s.push(g(i)); } catch (e) { s.push(e.message, /at g/.test(e.stack)); }
++                }
++                return s.join(",");
++            }
++            out.push(user(5));
++            var saved = f;
++            f = function (a) { return "x" + a; };
++            out.push(user(1));
++            f = saved;
++            k = 3;
++            out.push(user(1));
++        })();
++        console.log(out.join(" "));
++    "#;
++    assert!(
++        reg_ops(src)
++            .iter()
++            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCallUp { .. })),
++        "no guard reads its callee"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["-4,1,neg-2,0,neg-2,true,-2,2,neg-1,0,neg-1,true,0,3,1,0,1,2,4,2,1,2,\
++          4,5,3,3,3,6,6,4,6,4,8,7,5,10,5 \
++          x-2,x-2,neg-2,0,neg-2,true,x-1,x-1,neg-1,0,neg-1,true,x0,x0,1,0,1 \
++          -6,1,neg-2,0,neg-2,true,-3,2,neg-1,0,neg-1,true,0,3,1,0,1"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(7) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+

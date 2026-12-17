@@ -1,0 +1,333 @@
+From 4f01b3740c17c223512a0179cfd409660b98d037 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 21:15:37 +0000
+Subject: [PATCH] engine: an expanded call whose result nothing reads only
+ leaves the call
+
+When no path after an expanded call reads its result register before
+writing it or returning (in a caller with no try-handler, so a throw
+leaves the frame), the copy's returns become InlineLeave, which only ends
+the call level and jumps on: no result is moved or cloned, and a
+`return;` writes no `undefined`. The walk is conservative: an op it does
+not know, a register range, or any operand of an op not known to write
+only its first register counts as a read. A `return;` whose result is
+read is one InlineRetUndef instead of Undef then InlineRet.
+
+full.js callgrind: Ir 10,618.5M -> 10,554.9M (-0.60%), D1mr 76.96M -> 76.80M;
+the register loop gives 48M and Value clones 18M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    |   9 +++
+ crates/chidori-js/src/inline.rs  | 119 +++++++++++++++++++++++++++----
+ crates/chidori-js/src/reg.rs     |  12 ++++
+ crates/chidori-js/tests/smoke.rs |  84 ++++++++++++++++++++++
+ 4 files changed, 212 insertions(+), 12 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 9c66f12..12fe550 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7443,6 +7443,15 @@ impl Vm {
+                         wr!(*dst, rd!(*src));
+                         ops = code[*target as usize..].iter();
+                     }
++                    ROp::InlineRetUndef { dst, target } => {
++                        self.call_depth -= 1;
++                        wr!(*dst, Value::Undefined);
++                        ops = code[*target as usize..].iter();
++                    }
++                    ROp::InlineLeave { target } => {
++                        self.call_depth -= 1;
++                        ops = code[*target as usize..].iter();
++                    }
+                     ROp::InlineNew {
+                         func,
+                         this,
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 1331303..b07e105 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -601,6 +601,95 @@ fn read_only_params(code: &[ROp], num_locals: u32) -> Vec<bool> {
+     (0..n).map(|l| args[l] == 1 && writes[l] == 1).collect()
+ }
+ 
++/// Whether no path from `start` reads register `r` before it writes it
++/// or the function returns (in a function with no try-handler, where a
++/// throw leaves the frame). Errs toward `false`: an op it does not know, or
++/// one reading a register range, counts as a read, as does any operand of
++/// an op not listed as writing its first one only.
++fn unread_after(code: &[ROp], switches: &[SwitchTable], start: usize, r: u16) -> bool {
++    let mut seen = vec![false; code.len()];
++    let mut work = vec![start];
++    let mut s = Vec::new();
++    let mut budget = 64;
++    while let Some(pc) = work.pop() {
++        let Some(op) = code.get(pc) else {
++            return false;
++        };
++        if seen[pc] {
++            continue;
++        }
++        seen[pc] = true;
++        budget -= 1;
++        if budget == 0 {
++            return false;
++        }
++        match op {
++            ROp::RetUndef | ROp::RetCompletion => continue,
++            ROp::Ret { src } => {
++                if *src & !TAKE == r {
++                    return false;
++                }
++                continue;
++            }
++            ROp::NewArray { .. }
++            | ROp::NewObjectTpl { .. }
++            | ROp::ConcatStrings { .. }
++            | ROp::Call { .. }
++            | ROp::CallRegs { .. }
++            | ROp::New { .. } => return false,
++            _ => {}
++        }
++        let writes_first = matches!(
++            op,
++            ROp::Mov { .. }
++                | ROp::Const { .. }
++                | ROp::Undef { .. }
++                | ROp::Null { .. }
++                | ROp::Bool { .. }
++                | ROp::Hole { .. }
++                | ROp::This { .. }
++                | ROp::NewTarget { .. }
++                | ROp::Arg { .. }
++                | ROp::LoadUpvalue { .. }
++                | ROp::LoadGlobal { .. }
++                | ROp::LoadGlobalTypeof { .. }
++                | ROp::NewObject { .. }
++                | ROp::AddK { .. }
++                | ROp::ArithK { .. }
++                | ROp::CmpK { .. }
++                | ROp::CmpNil { .. }
++                | ROp::GetProp { .. }
++                | ROp::Add { .. }
++                | ROp::Arith { .. }
++                | ROp::Cmp { .. }
++                | ROp::InstanceOf { .. }
++                | ROp::GetElem { .. }
++                | ROp::HasProp { .. }
++                | ROp::Unary { .. }
++        );
++        let (mut read, mut written, mut first) = (false, false, true);
++        let known = regs_mut(&mut op.clone(), &mut |x| {
++            if *x & !TAKE == r {
++                if first && writes_first {
++                    written = true;
++                } else {
++                    read = true;
++                }
++            }
++            first = false;
++        });
++        if known.is_none() || read {
++            return false;
++        }
++        if written {
++            continue;
++        }
++        succs(code, switches, pc, &mut s);
++        work.extend_from_slice(&s);
++    }
++    true
++}
++
+ /// Visit every const-table index of an op.
+ fn consts_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u32)) {
+     match op {
+@@ -879,6 +968,10 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         }
+     }
+     let targeted = targeted(&reg.code, &switches, &reg.kernel_resume);
++    let has_try = reg
++        .code
++        .iter()
++        .any(|op| matches!(op, ROp::PushTryHandler { .. }));
+     let mut sites: Vec<Site> = Vec::new();
+     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
+     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
+@@ -1107,6 +1200,8 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             }
+             moved = srcs.len();
+         }
++        // Nothing reads the call's result: a return only leaves the call.
++        let unread = !has_try && unread_after(&reg.code, &switches, pc + 1, dst);
+         let site = inlines.len() as u32;
+         let plan = &cp.plan;
+         let has_cut = plan.cut.iter().any(|&c| c);
+@@ -1212,7 +1307,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                     for _ in 0..plan.handlers[cpc] {
+                         emit(&mut body, ROp::PopTryHandler);
+                     }
+-                    let ret = if is_new {
++                    let ret = if unread {
++                        ROp::InlineLeave { target: CONT }
++                    } else if is_new {
+                         ROp::InlineRetNew {
+                             dst,
+                             src: m(src),
+@@ -1246,20 +1343,18 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                         emit(&mut body, ROp::PopTryHandler);
+                     }
+                     // A constructor's `return;` gives its `this`.
+-                    let src = if is_new {
+-                        new_this
+-                    } else {
+-                        emit(&mut body, ROp::Undef { dst });
+-                        dst
+-                    };
+-                    emit(
+-                        &mut body,
++                    let ret = if unread {
++                        ROp::InlineLeave { target: CONT }
++                    } else if is_new {
+                         ROp::InlineRet {
+                             dst,
+-                            src,
++                            src: new_this,
+                             target: CONT,
+-                        },
+-                    );
++                        }
++                    } else {
++                        ROp::InlineRetUndef { dst, target: CONT }
++                    };
++                    emit(&mut body, ret);
+                 }
+                 _ => {
+                     regs_mut(&mut op, &mut |r| *r = m(*r)).expect("copyable op");
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 0355768..4ecd913 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -926,6 +926,16 @@ pub enum ROp {
+         src: u16,
+         target: u32,
+     },
++    /// [`ROp::InlineRet`] of `undefined`.
++    InlineRetUndef {
++        dst: u16,
++        target: u32,
++    },
++    /// [`ROp::InlineRet`] for a call whose result nothing reads: leave the
++    /// call level and go on at `target`.
++    InlineLeave {
++        target: u32,
++    },
+     Ret {
+         src: u16,
+     },
+@@ -2241,6 +2251,8 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+         | ROp::InlineCallUp { fail: target, .. }
+         | ROp::InlineNew { fail: target, .. }
+         | ROp::InlineRet { target, .. }
++        | ROp::InlineRetUndef { target, .. }
++        | ROp::InlineLeave { target }
+         | ROp::InlineRetNew { target, .. }
+         | ROp::CompletionJump { target, .. } => Some(target),
+         _ => None,
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 6729478..fa799ca 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2889,3 +2889,87 @@ fn inlined_call_guard_forgets_freed_slots() {
+     );
+     assert_eq!(e.vm.to_string_lossy(&v), "-6:12");
+ }
++
++/// A copy whose call's result nothing reads only leaves the call when it
++/// returns (`ROp::InlineLeave`), and one that returns `undefined` into a
++/// result that is read writes it without a separate op
++/// (`ROp::InlineRetUndef`). Results read on one path but not another, read
++/// after a branch or a loop, overwritten from themselves, discarded `new`s,
++/// throws after a discarded call (caught by the caller's caller), and
++/// callers with a `try` of their own all see what the call gives. Both
++/// tiers agree, under every op budget too.
++#[test]
++fn inlined_calls_whose_result_is_unread_only_leave() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var log = [];
++            function note(x) { log.push(x); return x * 2; }
++            function nothing(x) { log.push(-x); }
++            function P(x) { this.x = x; log.push("P" + x); }
++            function pick(a, b) { if (a > b) return a; return b; }
++            function thrower(x) { if (x > 4) throw new Error("big" + x); return x; }
++            function user(n) {
++                var s = 0, r = 0, t;
++                for (var i = 0; i < n; i++) {
++                    note(i);
++                    nothing(i);
++                    new P(i);
++                    r = note(i + 10);
++                    r = i;
++                    t = nothing(i);
++                    if (i % 2) s += pick(i, 3); else pick(i, 3);
++                    var u = pick(i, 2);
++                    if (i > 2) u = 0;
++                    s += u + r + (t === undefined ? 1 : 0);
++                    thrower(i);
++                }
++                return s;
++            }
++            function guarded(n) {
++                var r = 0;
++                try { note(n); r = note(n + 1); nothing(n); } catch (e) { r = -1; }
++                return r;
++            }
++            out.push(user(5), log.join(","));
++            log.length = 0;
++            try { user(7); } catch (e) { out.push(e.message, log.length); }
++            out.push(guarded(3));
++        })();
++        console.log(out.join(" "));
++    "#;
++    let ops = reg_ops(src);
++    for (what, found) in [
++        (
++            "InlineLeave",
++            ops.iter()
++                .any(|op| matches!(op, chidori_js::reg::ROp::InlineLeave { .. })),
++        ),
++        (
++            "InlineRetUndef",
++            ops.iter()
++                .any(|op| matches!(op, chidori_js::reg::ROp::InlineRetUndef { .. })),
++        ),
++    ] {
++        assert!(found, "no {what}");
++    }
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["27 0,0,P0,10,0,1,-1,P1,11,-1,2,-2,P2,12,-2,3,-3,P3,13,-3,4,-4,P4,14,-4 big5 30 8"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(7) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+
