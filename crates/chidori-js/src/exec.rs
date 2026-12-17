@@ -7443,6 +7443,15 @@ impl Vm {
                         wr!(*dst, rd!(*src));
                         ops = code[*target as usize..].iter();
                     }
+                    ROp::InlineRetUndef { dst, target } => {
+                        self.call_depth -= 1;
+                        wr!(*dst, Value::Undefined);
+                        ops = code[*target as usize..].iter();
+                    }
+                    ROp::InlineLeave { target } => {
+                        self.call_depth -= 1;
+                        ops = code[*target as usize..].iter();
+                    }
                     ROp::InlineNew {
                         func,
                         this,

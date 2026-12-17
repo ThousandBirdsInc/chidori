@@ -926,6 +926,16 @@ pub enum ROp {
         src: u16,
         target: u32,
     },
+    /// [`ROp::InlineRet`] of `undefined`.
+    InlineRetUndef {
+        dst: u16,
+        target: u32,
+    },
+    /// [`ROp::InlineRet`] for a call whose result nothing reads: leave the
+    /// call level and go on at `target`.
+    InlineLeave {
+        target: u32,
+    },
     Ret {
         src: u16,
     },
@@ -2241,6 +2251,8 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
         | ROp::InlineCallUp { fail: target, .. }
         | ROp::InlineNew { fail: target, .. }
         | ROp::InlineRet { target, .. }
+        | ROp::InlineRetUndef { target, .. }
+        | ROp::InlineLeave { target }
         | ROp::InlineRetNew { target, .. }
         | ROp::CompletionJump { target, .. } => Some(target),
         _ => None,

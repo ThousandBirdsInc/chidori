@@ -601,6 +601,95 @@ fn read_only_params(code: &[ROp], num_locals: u32) -> Vec<bool> {
     (0..n).map(|l| args[l] == 1 && writes[l] == 1).collect()
 }
 
+/// Whether no path from `start` reads register `r` before it writes it
+/// or the function returns (in a function with no try-handler, where a
+/// throw leaves the frame). Errs toward `false`: an op it does not know, or
+/// one reading a register range, counts as a read, as does any operand of
+/// an op not listed as writing its first one only.
+fn unread_after(code: &[ROp], switches: &[SwitchTable], start: usize, r: u16) -> bool {
+    let mut seen = vec![false; code.len()];
+    let mut work = vec![start];
+    let mut s = Vec::new();
+    let mut budget = 64;
+    while let Some(pc) = work.pop() {
+        let Some(op) = code.get(pc) else {
+            return false;
+        };
+        if seen[pc] {
+            continue;
+        }
+        seen[pc] = true;
+        budget -= 1;
+        if budget == 0 {
+            return false;
+        }
+        match op {
+            ROp::RetUndef | ROp::RetCompletion => continue,
+            ROp::Ret { src } => {
+                if *src & !TAKE == r {
+                    return false;
+                }
+                continue;
+            }
+            ROp::NewArray { .. }
+            | ROp::NewObjectTpl { .. }
+            | ROp::ConcatStrings { .. }
+            | ROp::Call { .. }
+            | ROp::CallRegs { .. }
+            | ROp::New { .. } => return false,
+            _ => {}
+        }
+        let writes_first = matches!(
+            op,
+            ROp::Mov { .. }
+                | ROp::Const { .. }
+                | ROp::Undef { .. }
+                | ROp::Null { .. }
+                | ROp::Bool { .. }
+                | ROp::Hole { .. }
+                | ROp::This { .. }
+                | ROp::NewTarget { .. }
+                | ROp::Arg { .. }
+                | ROp::LoadUpvalue { .. }
+                | ROp::LoadGlobal { .. }
+                | ROp::LoadGlobalTypeof { .. }
+                | ROp::NewObject { .. }
+                | ROp::AddK { .. }
+                | ROp::ArithK { .. }
+                | ROp::CmpK { .. }
+                | ROp::CmpNil { .. }
+                | ROp::GetProp { .. }
+                | ROp::Add { .. }
+                | ROp::Arith { .. }
+                | ROp::Cmp { .. }
+                | ROp::InstanceOf { .. }
+                | ROp::GetElem { .. }
+                | ROp::HasProp { .. }
+                | ROp::Unary { .. }
+        );
+        let (mut read, mut written, mut first) = (false, false, true);
+        let known = regs_mut(&mut op.clone(), &mut |x| {
+            if *x & !TAKE == r {
+                if first && writes_first {
+                    written = true;
+                } else {
+                    read = true;
+                }
+            }
+            first = false;
+        });
+        if known.is_none() || read {
+            return false;
+        }
+        if written {
+            continue;
+        }
+        succs(code, switches, pc, &mut s);
+        work.extend_from_slice(&s);
+    }
+    true
+}
+
 /// Visit every const-table index of an op.
 fn consts_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u32)) {
     match op {
@@ -879,6 +968,10 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         }
     }
     let targeted = targeted(&reg.code, &switches, &reg.kernel_resume);
+    let has_try = reg
+        .code
+        .iter()
+        .any(|op| matches!(op, ROp::PushTryHandler { .. }));
     let mut sites: Vec<Site> = Vec::new();
     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
@@ -1107,6 +1200,8 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             }
             moved = srcs.len();
         }
+        // Nothing reads the call's result: a return only leaves the call.
+        let unread = !has_try && unread_after(&reg.code, &switches, pc + 1, dst);
         let site = inlines.len() as u32;
         let plan = &cp.plan;
         let has_cut = plan.cut.iter().any(|&c| c);
@@ -1212,7 +1307,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                     for _ in 0..plan.handlers[cpc] {
                         emit(&mut body, ROp::PopTryHandler);
                     }
-                    let ret = if is_new {
+                    let ret = if unread {
+                        ROp::InlineLeave { target: CONT }
+                    } else if is_new {
                         ROp::InlineRetNew {
                             dst,
                             src: m(src),
@@ -1246,20 +1343,18 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                         emit(&mut body, ROp::PopTryHandler);
                     }
                     // A constructor's `return;` gives its `this`.
-                    let src = if is_new {
-                        new_this
-                    } else {
-                        emit(&mut body, ROp::Undef { dst });
-                        dst
-                    };
-                    emit(
-                        &mut body,
+                    let ret = if unread {
+                        ROp::InlineLeave { target: CONT }
+                    } else if is_new {
                         ROp::InlineRet {
                             dst,
-                            src,
+                            src: new_this,
                             target: CONT,
-                        },
-                    );
+                        }
+                    } else {
+                        ROp::InlineRetUndef { dst, target: CONT }
+                    };
+                    emit(&mut body, ret);
                 }
                 _ => {
                     regs_mut(&mut op, &mut |r| *r = m(*r)).expect("copyable op");

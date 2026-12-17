@@ -2889,3 +2889,87 @@ fn inlined_call_guard_forgets_freed_slots() {
     );
     assert_eq!(e.vm.to_string_lossy(&v), "-6:12");
 }
+
+/// A copy whose call's result nothing reads only leaves the call when it
+/// returns (`ROp::InlineLeave`), and one that returns `undefined` into a
+/// result that is read writes it without a separate op
+/// (`ROp::InlineRetUndef`). Results read on one path but not another, read
+/// after a branch or a loop, overwritten from themselves, discarded `new`s,
+/// throws after a discarded call (caught by the caller's caller), and
+/// callers with a `try` of their own all see what the call gives. Both
+/// tiers agree, under every op budget too.
+#[test]
+fn inlined_calls_whose_result_is_unread_only_leave() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var log = [];
+            function note(x) { log.push(x); return x * 2; }
+            function nothing(x) { log.push(-x); }
+            function P(x) { this.x = x; log.push("P" + x); }
+            function pick(a, b) { if (a > b) return a; return b; }
+            function thrower(x) { if (x > 4) throw new Error("big" + x); return x; }
+            function user(n) {
+                var s = 0, r = 0, t;
+                for (var i = 0; i < n; i++) {
+                    note(i);
+                    nothing(i);
+                    new P(i);
+                    r = note(i + 10);
+                    r = i;
+                    t = nothing(i);
+                    if (i % 2) s += pick(i, 3); else pick(i, 3);
+                    var u = pick(i, 2);
+                    if (i > 2) u = 0;
+                    s += u + r + (t === undefined ? 1 : 0);
+                    thrower(i);
+                }
+                return s;
+            }
+            function guarded(n) {
+                var r = 0;
+                try { note(n); r = note(n + 1); nothing(n); } catch (e) { r = -1; }
+                return r;
+            }
+            out.push(user(5), log.join(","));
+            log.length = 0;
+            try { user(7); } catch (e) { out.push(e.message, log.length); }
+            out.push(guarded(3));
+        })();
+        console.log(out.join(" "));
+    "#;
+    let ops = reg_ops(src);
+    for (what, found) in [
+        (
+            "InlineLeave",
+            ops.iter()
+                .any(|op| matches!(op, chidori_js::reg::ROp::InlineLeave { .. })),
+        ),
+        (
+            "InlineRetUndef",
+            ops.iter()
+                .any(|op| matches!(op, chidori_js::reg::ROp::InlineRetUndef { .. })),
+        ),
+    ] {
+        assert!(found, "no {what}");
+    }
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["27 0,0,P0,10,0,1,-1,P1,11,-1,2,-2,P2,12,-2,3,-3,P3,13,-3,4,-4,P4,14,-4 big5 30 8"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(7) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
