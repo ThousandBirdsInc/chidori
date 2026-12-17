@@ -322,6 +322,12 @@ pub fn kernelize_function(
 /// let the pass treat a jumped-into loop as single-entry.
 fn op_targets(op: &Op) -> Vec<u32> {
     let mut out = Vec::new();
+    op_targets_into(op, &mut out);
+    out
+}
+
+/// [`op_targets`], appended to `out` (no allocation of its own).
+pub(crate) fn op_targets_into(op: &Op, out: &mut Vec<u32>) {
     match op {
         Op::Jump(t)
         | Op::JumpIfTrue(t)
@@ -349,7 +355,6 @@ fn op_targets(op: &Op) -> Vec<u32> {
         Op::MarkDelegationHandler(t) if *t != u32::MAX => out.push(*t),
         _ => {}
     }
-    out
 }
 
 /// A virtual operand-stack entry during translation. The entry at stack

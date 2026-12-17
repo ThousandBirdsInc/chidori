@@ -1568,3 +1568,148 @@ fn cached_array_length_reads_see_every_receiver() {
     "#;
     assert_eq!(run(src), "0,4,7,2,3,2,42,4,2,99,5,1,2");
 }
+
+/// Locals whose live ranges never overlap share one frame slot, so a
+/// function's register file is no bigger than the most values it holds at
+/// once. Every shape where a shared slot could leak a stale value — a
+/// `let` read in its TDZ, a loop re-entering a block, a value live into a
+/// catch or finally, a generator or async function resuming, a binding a
+/// closure captures, a sloppy `arguments` alias, parameters a direct call
+/// writes up front — behaves as with no localization at all, on both
+/// tiers and under every op budget.
+#[test]
+fn locals_with_disjoint_lifetimes_share_slots() {
+    let src = r#"
+        var out = [];
+        function tdz(n) {
+            { let a = n * 2; out.push(a); }
+            { try { out.push(b); } catch (e) { out.push(e.name); } let b = n + 1; out.push(b); }
+            { let c = "c" + n; out.push(c); }
+            try { d = 4; } catch (e) { out.push("w" + e.name); }
+            let d = 3;
+            return d;
+        }
+        function loops(n) {
+            var s = 0;
+            for (let i = 0; i < n; i++) {
+                try { out.push(c); } catch (e) { out.push(e.name); }
+                let c = i * 3;
+                var u;
+                out.push(String(u));
+                u = c + 1;
+                { let t = c + u; s += t; }
+            }
+            for (var j = 0; j < n; j++) { var k = j + s; s = k; }
+            return s;
+        }
+        function handlers(n) {
+            var x = 1, log = [];
+            try {
+                var y = n + 1;
+                x = y * 2;
+                if (n > 1) throw new Error("t" + y);
+                var z = x + 1;
+                log.push(z);
+            } catch (e) {
+                var m = e.message;
+                log.push(m, x);
+            } finally {
+                var f = x + 100;
+                log.push(f);
+            }
+            var w = 7;
+            for (var i = 0; i < n; i++) {
+                try { if (i === 1) continue; if (i === 3) break; var q = i * 2; log.push(q); }
+                finally { log.push("f" + i + x); }
+            }
+            return log.join(" ") + ":" + (x + w);
+        }
+        function* gen(n) {
+            let a = n;
+            yield a;
+            { let t = a * 5; yield t; }
+            try { let r = a + 1; yield r; } finally { out.push("gfin" + a); }
+            let b = a + 2;
+            yield b;
+        }
+        async function later(n) {
+            { let p = n * 2; out.push("p" + p); }
+            let v = await Promise.resolve(n);
+            { let q = v + 1; out.push("q" + q); }
+            return v;
+        }
+        function closures(n) {
+            let a = n;
+            const get = () => a;
+            { let t = n + 9; out.push(t); }
+            { let u = n + 8; a = u; }
+            let fs = [];
+            for (let i = 0; i < 3; i++) { let k = i * n; fs.push(() => k); }
+            return get() + ":" + fs.map((g) => g()).join(",");
+        }
+        function sloppy(p, q) {
+            { let t = p * 2; out.push(t); }
+            arguments[0] = 9;
+            out.push(p);
+            let u = q + 1;
+            return u + arguments.length;
+        }
+        function deadParams(a, b, c) { return c; }
+        function swap(a, b) { var t = a; a = b; b = t; return a + "-" + b; }
+        function cases(k) {
+            var r;
+            switch (k) {
+                case 0: var a0 = k + 1; r = a0; break;
+                case 1: var a1 = k * 10, b1 = a1 + 1; r = b1; break;
+                case 2: var a2 = "two"; r = a2 + k; break;
+                default: var a3; r = String(a3);
+            }
+            var tail;
+            return r + ":" + String(tail);
+        }
+        out.push(tdz(1), loops(3), handlers(1), handlers(4));
+        out.push([...gen(2)].join(","));
+        out.push(closures(2), sloppy(1, 2), deadParams(1, 2, 3), swap(1, 2));
+        out.push(cases(0), cases(1), cases(2), cases(3));
+        later(5).then((v) => { out.push("done" + v); console.log(out.join("|")); });
+    "#;
+    // Oracle: every binding a heap cell, so no slot is shared.
+    let cells = std::rc::Rc::new(
+        chidori_js::compiler::compile_script_passes(src, true, false).expect("compiles"),
+    );
+    let want = run_budgeted(&cells, None);
+    assert_eq!(want.1, "");
+    let [stack, reg] = both_tiers(src);
+    assert_eq!(run_budgeted(&stack, None).0, want.0);
+    assert_eq!(run_budgeted(&reg, None).0, want.0);
+    // The sharing does happen: `cases` holds at most three values at once.
+    fn find<'a>(
+        p: &'a chidori_js::bytecode::FuncProto,
+        name: &str,
+    ) -> Option<&'a chidori_js::bytecode::FuncProto> {
+        if p.name == name {
+            return Some(p);
+        }
+        p.consts.iter().find_map(|c| match c {
+            chidori_js::bytecode::Const::Func(f) => find(f, name),
+            _ => None,
+        })
+    }
+    let cases = find(&reg, "cases").expect("cases");
+    assert!(
+        cases.num_locals <= 4,
+        "cases keeps {} slots",
+        cases.num_locals
+    );
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in 0..=total + 2 {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
