@@ -56,8 +56,12 @@
 //!   a rare slow path) is not copied: its first op becomes a jump to the
 //!   original call, which then runs the whole call from the start — nothing
 //!   done so far was observable.
-//! * A copy is never itself expanded again, and no function comes to hold a
-//!   copy of itself through others (recursion stays a call).
+//! * A call inside a copy is expanded in turn by the next round (two in
+//!   all): its copy goes above the enclosing copy's registers, and its
+//!   site's call position is the enclosing copy's mark, so a throw there
+//!   leaves both copies (each adds its frame to the trace). No function
+//!   comes to hold a copy of itself through others (recursion stays a
+//!   call).
 //! * Op budgets: a budgeted run never enters a copy (the guard fails under
 //!   `COUNTING`), so the call charges exactly what it always did; the copy's
 //!   ops carry no units.
@@ -116,6 +120,11 @@ struct Unit {
     /// keeps its function alive, so no function may come to hold a copy of
     /// itself through others.
     edges: HashMap<usize, Vec<usize>>,
+    /// The register just above each expanded call's copy, by (function,
+    /// site): a call expanded inside that copy puts its own copy there.
+    tops: HashMap<(usize, u32), u16>,
+    /// Which round of expansion is running (the first is 0).
+    round: usize,
 }
 
 impl Unit {
@@ -142,18 +151,37 @@ pub fn inline_tree(root: &mut FuncProto) {
     let mut unit = Unit {
         callees: HashMap::new(),
         edges: HashMap::new(),
+        tops: HashMap::new(),
+        round: 0,
     };
     snapshot(root, &mut unit);
     if unit.callees.is_empty() {
         return;
     }
-    let mut chain = Vec::new();
-    visit(root, &mut chain, &mut unit);
+    // Each round expands the calls the copies of the last one brought in
+    // (a copy is of the callee's own code, so its calls are still calls).
+    for round in 0..rounds() {
+        unit.round = round;
+        let mut chain = Vec::new();
+        visit(root, &mut chain, &mut unit);
+    }
     // Each expanded call's guard compares against its function, which the
     // site now keeps alive.
     let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::new();
     collect(root, &mut protos);
     attach(root, &protos);
+}
+
+/// How many rounds of expansion run (calls nested in copies this deep
+/// are expanded too).
+fn rounds() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        std::env::var("CHIDORI_INLINE_ROUNDS")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2)
+    })
 }
 
 fn children(f: &FuncProto) -> impl Iterator<Item = &Rc<FuncProto>> {
@@ -682,8 +710,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
     let mut num_regs = base;
     let mut ic_len = reg.ic.len();
     let mut switches: Vec<SwitchTable> = std::mem::take(&mut reg.switches).into_vec();
-    let mut inlines: Vec<InlineSite> = Vec::new();
-    let mut inline_pos: Vec<(u32, u32)> = Vec::new();
+    // A later round adds to what earlier ones expanded.
+    let mut inlines: Vec<InlineSite> = std::mem::take(&mut reg.inlines).into_vec();
+    let mut inline_pos: Vec<(u32, u32)> = std::mem::take(&mut reg.inline_pos).into_vec();
+    // An expanded call's own op (the guard's fallback) stays a call.
+    let mut fallback = std::collections::HashSet::new();
+    for op in reg.code.iter() {
+        if let ROp::InlineCall { fail, .. } = op {
+            fallback.insert(*fail as usize);
+        }
+    }
     let mut sites: Vec<Site> = Vec::new();
     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
     for pc in 0..reg.code.len() {
@@ -720,6 +756,11 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
             ),
             _ => continue,
         };
+        // After the first round, only a call in a copy can be new.
+        let within = reg.pos[pc] & INLINE_POS != 0;
+        if fallback.contains(&pc) || (unit.round > 0 && !within) {
+            continue;
+        }
         let fr = func & !TAKE;
         // The op that loaded the callee: the nearest write of its register
         // in the straight run before the call (a guess the guard checks).
@@ -774,7 +815,19 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
         if cp.addr == me || unit.reaches(cp.addr, me) {
             continue;
         }
-        let cbase = base;
+        // A copy goes above its caller's registers, and above the copy it
+        // sits in, if any (copies that never run at once may share).
+        let cbase = if within {
+            let outer = inline_pos
+                .get((reg.pos[pc] & !INLINE_POS) as usize)
+                .and_then(|&(s, _)| unit.tops.get(&(me, s)));
+            match outer {
+                Some(&t) => t,
+                None => continue,
+            }
+        } else {
+            base
+        };
         let top = cbase as usize + cp.num_regs as usize;
         if top > REG_WINDOW || top >= TAKE as usize {
             continue;
@@ -990,6 +1043,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
         ic_len += cp.ic_len;
         num_regs = num_regs.max(top as u16);
         unit.edges.entry(me).or_default().push(cp.addr);
+        unit.tops.insert((me, site), top as u16);
         // The caller's own cells first (see `InlineSite::cell_ups`).
         ups.sort_by_key(|u| u.1 & UP_CELL == 0);
         inlines.push(InlineSite {
@@ -1011,6 +1065,8 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
     }
     if sites.is_empty() {
         reg.switches = switches.into_boxed_slice();
+        reg.inlines = inlines.into_boxed_slice();
+        reg.inline_pos = inline_pos.into_boxed_slice();
         return;
     }
     splice(reg, sites, &mut switches);

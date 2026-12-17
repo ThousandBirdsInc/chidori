@@ -7615,14 +7615,20 @@ impl Vm {
     fn leave_inline(&mut self, frame: &Frame, comp: &Completion, p: u32) -> Option<u32> {
         let proto = frame.func.proto.get();
         let reg = proto.reg.as_ref()?;
-        let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
-        let s = reg.inlines.get(site as usize)?;
-        self.call_depth -= 1;
-        if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
-            let at = (cpos != crate::reg::NO_POS).then_some(cpos);
-            self.record_unwind_frame(e, callee, at);
+        let mut p = p;
+        // A call expanded inside a copy has its position in that copy: each
+        // enclosing copy is left in turn, innermost first.
+        while p != crate::reg::NO_POS && p & crate::reg::INLINE_POS != 0 {
+            let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
+            let s = reg.inlines.get(site as usize)?;
+            self.call_depth -= 1;
+            if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
+                let at = (cpos != crate::reg::NO_POS).then_some(cpos);
+                self.record_unwind_frame(e, callee, at);
+            }
+            p = s.call_pos;
         }
-        Some(s.call_pos)
+        Some(p)
     }
 
     /// `ROp::NewObjectTpl` body: build the literal from template `tpl`,

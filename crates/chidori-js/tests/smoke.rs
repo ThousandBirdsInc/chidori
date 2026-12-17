@@ -2327,3 +2327,66 @@ fn inlined_call_guard_sees_a_new_closure() {
         );
     }
 }
+
+/// A call inside an expanded call's copy is expanded too: the inner copy
+/// keeps the call's semantics — a binding that later holds another
+/// function, `this`, a getter on the receiver, throws from either level
+/// (message and every frame of the stack, innermost first) and the call
+/// depth. Both tiers agree, under every op budget too.
+#[test]
+fn nested_inlined_calls_keep_call_semantics() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var hits = 0;
+            function leaf(o) { hits++; return o.x; }
+            function mid(o) { return leaf(o) + 1; }
+            function top(o) { return mid(o) * 2; }
+            function self() { return typeof this; }
+            function who() { return self(); }
+            function outer() { return who(); }
+            var s = 0;
+            for (var i = 0; i < 20; i++) s += top({ x: i });
+            out.push(s, hits, outer());
+            var msg = "";
+            for (var i = 0; i < 3; i++) {
+                try { top(null); } catch (e) { msg += (e instanceof TypeError) + "|" + /at leaf[\s\S]*at mid[\s\S]*at top/.test(e.stack) + "|"; }
+                var g = { get x() { throw new Error("getter " + i); } };
+                try { top(g); } catch (e) { msg += e.message + "|" + /at get x[\s\S]*at leaf[\s\S]*at mid[\s\S]*at top/.test(e.stack) + "|"; }
+            }
+            out.push(msg);
+            leaf = function (o) { return -o.x; };
+            s = 0;
+            for (var i = 0; i < 5; i++) s += top({ x: i });
+            out.push(s, hits);
+        })();
+        console.log(out.join(" "));
+    "#;
+    let ops = reg_ops(src);
+    assert!(
+        ops.iter()
+            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
+            .count()
+            >= 12,
+        "the nested call was not expanded"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["420 20 object true|true|getter 0|true|true|true|getter 1|true|true|true|getter 2|true| -10 26"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(13) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
