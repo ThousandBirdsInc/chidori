@@ -1,0 +1,551 @@
+From 2cc836d980c3d8bb6583af27b841d03e2318118a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 08:27:00 +0000
+Subject: [PATCH] engine: a lean call leaves its registers; the next one resets
+ only what it reads first
+
+recycle_lean_frame cleared every register of the returning function
+(num_regs slots, 49.1M slot clears on the console benchmark). It now
+clears none and records the bound in `Frame::stale`. Instead, a lean
+entry resets the registers the callee may read before writing them:
+`RegProto::entry_init`, one past the highest localized binding live
+into the entry block, which `share_slots` already computes. Operand
+slots are always pushed before they are read, and a direct call now
+stores `undefined` into parameters it has no argument for.
+
+Frames taken from the pool for anything else are cleared up to
+`stale` (`take_frame`, also used for the parked-call placeholder), and
+every pooled frame is cleared at the start of a collection, so the
+tracer never sees a handle the previous collection did not.
+
+Console benchmark: Ir 12,113.6M -> 11,948.0M (-1.37%), D1mr 96.0M ->
+96.0M; recycle_lean_frame 550M -> 253M, clear_entry 58M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/compiler.rs |   2 +
+ crates/chidori-js/src/exec.rs     |  91 ++++++++++++++++++++++----
+ crates/chidori-js/src/gc.rs       |   6 +-
+ crates/chidori-js/src/image.rs    |   1 +
+ crates/chidori-js/src/localize.rs |  34 +++++++---
+ crates/chidori-js/src/reg.rs      |  14 +++-
+ crates/chidori-js/src/vm.rs       |  13 +++-
+ crates/chidori-js/tests/smoke.rs  | 105 ++++++++++++++++++++++++++++++
+ 8 files changed, 241 insertions(+), 25 deletions(-)
+
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index 3db1ea0..f370552 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2610,6 +2610,7 @@ impl Compiler {
+             crate::localize::Localized {
+                 code: fc.code,
+                 num_locals: 0,
++                entry_init: 0,
+                 localized: vec![false; fc.num_cells as usize].into_boxed_slice(),
+             }
+         };
+@@ -2677,6 +2678,7 @@ impl Compiler {
+         // The function-level half of the lean call path's conditions (see
+         // `RegProto::lean`); the translator judged the code.
+         let reg = reg.map(|mut r| {
++            r.entry_init = r.entry_init.min(loc.entry_init as u16);
+             if cells_live != 0
+                 || fc.uses_arguments
+                 || fn_kernel.is_some()
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 6a67a3c..d986371 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -573,10 +573,7 @@ impl Vm {
+     /// each way), so `caller` stays a valid frame throughout.
+     #[inline]
+     fn run_callee_parked(&mut self, caller: &mut Box<Frame>, callee: Box<Frame>) -> Flow {
+-        let placeholder = match self.frame_pool.pop() {
+-            Some(f) => f,
+-            None => self.take_frame(true),
+-        };
++        let placeholder = self.take_frame(true);
+         let mine = std::mem::replace(caller, placeholder);
+         self.gc_parked.push(mine);
+         let flow = self.run_frame_gc(callee);
+@@ -3727,13 +3724,8 @@ impl Vm {
+         debug_assert!(frame.enumerators.is_empty() && frame.with_scope.is_empty());
+         debug_assert!(!frame.skip_delegation_throw && frame.eval_vars.is_none());
+         debug_assert!(frame.priv_env.is_none());
+-        debug_assert!(frame
+-            .locals
+-            .iter()
+-            .skip(used)
+-            .all(|v| matches!(v, Value::Undefined)));
+-        let live = used.min(frame.locals.len());
+-        scrub_registers(&mut frame.locals[..live]);
++        // The registers are left as they are (see `Frame::stale`).
++        frame.stale = frame.stale.max(used as u16);
+         frame.func = self.dummy_bf.clone();
+         clear_value_slot(&mut frame.this);
+         frame.unwind_pos = None;
+@@ -3744,6 +3736,16 @@ impl Vm {
+         self.frame_pool.push(frame);
+     }
+ 
++    /// Clear what lean calls left in the pooled frames (`Frame::stale`).
++    /// The pool is not traced, so an object only a stale register refers
++    /// to is reclaimed; the collector calls this first, so no frame taken
++    /// from the pool afterwards can hand such a handle to the tracer.
++    pub(crate) fn clear_pooled_stale(&mut self) {
++        for f in &mut self.frame_pool {
++            clear_stale(f);
++        }
++    }
++
+     /// Pull a binding cell holding `v` from the pool, or allocate a fresh one.
+     pub(crate) fn take_cell(&mut self, v: Value) -> Rc<RefCell<Value>> {
+         match self.cell_pool.pop() {
+@@ -3797,11 +3799,17 @@ impl Vm {
+         if f.locals.len() < REG_WINDOW {
+             f.locals.resize(REG_WINDOW, Value::Undefined);
+         }
++        if creg.entry_init != 0 {
++            clear_entry(&mut f.locals, creg.entry_init);
++        }
+         match direct {
+             Some(dsts) => {
+                 for (dst, v) in dsts.iter().zip(args) {
+                     Value::put(&mut f.locals[*dst as usize & (REG_WINDOW - 1)], v.clone());
+                 }
++                if args.len() < dsts.len() {
++                    clear_missing_args(&mut f.locals, &dsts[args.len()..]);
++                }
+                 f.ip = dsts.len();
+             }
+             None => {
+@@ -3857,7 +3865,10 @@ impl Vm {
+             self.stack_frame_pool.pop()
+         };
+         match pooled {
+-            Some(f) => f,
++            Some(mut f) => {
++                clear_stale(&mut f);
++                f
++            }
+             None => Box::new(Frame {
+                 func: self.dummy_bf.clone(),
+                 ip: 0,
+@@ -3882,6 +3893,7 @@ impl Vm {
+                 skip_delegation_throw: false,
+                 lean: 0,
+                 ret_dst: 0,
++                stale: 0,
+                 caller: None,
+                 eval_vars: None,
+                 priv_env: None,
+@@ -6398,7 +6410,10 @@ impl Vm {
+                             // The lean entry (`RegProto::lean`): only what
+                             // the callee can use of its frame is set (a pooled
+                             // frame is blank otherwise) and only what it can
+-                            // have touched is scrubbed when it leaves. A
++                            // have touched is scrubbed when it leaves, but
++                            // for the registers, which are reset on the way
++                            // in to the extent the callee reads them before
++                            // writing (`RegProto::entry_init`). A
+                             // closure that inherits a `with` or private-name
+                             // scope takes the ordinary entry, which seeds them.
+                             'lean: {
+@@ -6433,6 +6448,9 @@ impl Vm {
+                                 if callee.locals.len() < REG_WINDOW {
+                                     callee.locals.resize(REG_WINDOW, Value::Undefined);
+                                 }
++                                if creg.entry_init != 0 {
++                                    clear_entry(&mut callee.locals, creg.entry_init);
++                                }
+                                 let (at, argc) = ($at as usize, $argc as usize);
+                                 match direct {
+                                     Some(dsts) => {
+@@ -6444,6 +6462,9 @@ impl Vm {
+                                         for i in dsts.len()..argc {
+                                             drop($arg!(at, i));
+                                         }
++                                        if argc < dsts.len() {
++                                            clear_missing_args(&mut callee.locals, &dsts[argc..]);
++                                        }
+                                         callee.ip = dsts.len();
+                                     }
+                                     None => {
+@@ -11492,6 +11513,50 @@ fn scrub_registers(regs: &mut [Value]) {
+     }
+ }
+ 
++/// Clear every register a lean call left stale (`Frame::stale`).
++#[inline]
++fn clear_stale(f: &mut Frame) {
++    if f.stale != 0 {
++        clear_stale_cold(f);
++    }
++}
++
++#[cold]
++#[inline(never)]
++fn clear_stale_cold(f: &mut Frame) {
++    let n = (f.stale as usize).min(f.locals.len());
++    scrub_registers(&mut f.locals[..n]);
++    f.stale = 0;
++}
++
++/// The lean entry's half of `Frame::stale`: reset the registers a function
++/// may read before it writes them (`RegProto::entry_init`) to the
++/// `undefined` a fresh frame holds.
++#[inline(never)]
++fn clear_entry(regs: &mut [Value], n: u16) {
++    for slot in &mut regs[..n as usize] {
++        if slot.may_be_counted() {
++            Value::clear(slot);
++        } else {
++            std::mem::forget(std::mem::replace(slot, Value::Undefined));
++        }
++    }
++}
++
++/// The parameters a direct call has no argument for: `undefined`, as the
++/// argument loads it skipped would have stored (the registers may be
++/// stale, see `Frame::stale`).
++#[cold]
++#[inline(never)]
++fn clear_missing_args(regs: &mut [Value], dsts: &[u16]) {
++    for dst in dsts {
++        Value::put(
++            &mut regs[*dst as usize & (REG_WINDOW - 1)],
++            Value::Undefined,
++        );
++    }
++}
++
+ /// `*slot = Value::Undefined`, skipping the drop-glue call when it already is.
+ #[inline(always)]
+ fn clear_value_slot(slot: &mut Value) {
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index e9e9423..1bf9faa 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -684,6 +684,7 @@ impl Vm {
+     /// sweep. The caller has established that every live handle is visible.
+     fn collect(&mut self, current: Option<&Frame>) -> usize {
+         self.gc_due.set(false);
++        self.clear_pooled_stale();
+         // The for-in cursor hint is a cache; dropping it is cheaper than
+         // keeping its object alive.
+         self.forin_hint.set(None);
+@@ -966,7 +967,8 @@ impl Vm {
+             effect_suspend: _,
+             suspended_effects: _,
+             template_cache,
+-            // Pooled buffers and frames are empty between uses.
++            // Pooled buffers and frames are empty between uses (a pooled
++            // frame's stale registers are cleared before tracing starts).
+             value_vec_pool: _,
+             cell_pool,
+             dummy_cell,
+@@ -1494,6 +1496,8 @@ impl Frame {
+             skip_delegation_throw: _,
+             lean: _,
+             ret_dst: _,
++            // A count: `locals` is traced whole.
++            stale: _,
+             // Traced by `Frame::trace`, which walks the chain.
+             caller: _,
+             eval_vars,
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 8224cb0..8979fde 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -2361,6 +2361,7 @@ impl<'a> Decoder<'a> {
+             skip_delegation_throw: img.skip_delegation_throw,
+             lean: 0,
+             ret_dst: 0,
++            stale: 0,
+             caller: None,
+             eval_vars: match &img.eval_vars {
+                 Some(o) => Some(self.obj(o)?),
+diff --git a/crates/chidori-js/src/localize.rs b/crates/chidori-js/src/localize.rs
+index 0e409bf..ad5bd36 100644
+--- a/crates/chidori-js/src/localize.rs
++++ b/crates/chidori-js/src/localize.rs
+@@ -62,11 +62,17 @@ pub struct Localized {
+     /// Per original cell index: `true` when the index was rewritten to a
+     /// local (its cell-vec slot is a never-read placeholder).
+     pub localized: Box<[bool]>,
++    /// One past the highest local slot the code may read before writing it
++    /// (from the function's entry, on some path): the slots a frame must
++    /// hold `undefined` in when the body starts. Every slot at or above it
++    /// is written before it is read. `num_locals` when not worked out.
++    pub entry_init: u32,
+ }
+ 
+ fn bail(code: Vec<Op>, num_cells: u32) -> Localized {
+     Localized {
+         code,
++        entry_init: 0,
+         num_locals: 0,
+         localized: vec![false; num_cells as usize].into_boxed_slice(),
+     }
+@@ -169,10 +175,11 @@ pub fn localize(
+         *op = rewrite;
+     }
+ 
+-    let num_locals = share_slots(&mut out, num_locals);
++    let (num_locals, entry_init) = share_slots(&mut out, num_locals);
+     let localized: Box<[bool]> = protected.iter().map(|p| !p).collect();
+     Localized {
+         code: out,
++        entry_init,
+         num_locals,
+         localized,
+     }
+@@ -255,13 +262,18 @@ fn ones(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
+ /// continue at any parked completion's target. Functions that suspend
+ /// (generators, async) and parameters bound by the prologue keep the old
+ /// layout among themselves.
+-fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
++///
++/// Also returns the slot bound [`Localized::entry_init`], from the same
++/// liveness: a local live into the entry block is one the code may read
++/// before writing it.
++fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32) {
+     let n = num_locals as usize;
+     let len = code.len();
++    let unchanged = (num_locals, num_locals);
+     // Bound the analysis cost (blocks × locals bits, locals² interference)
+     // for pathological bodies; they keep one slot per local.
+-    if !(2..=4096).contains(&n) || len.saturating_mul(n) > 64 << 20 {
+-        return num_locals;
++    if !(1..=4096).contains(&n) || len == 0 || len.saturating_mul(n) > 64 << 20 {
++        return unchanged;
+     }
+     // Block leaders, handler entries and parked-completion targets.
+     let mut leader = vec![false; len + 1];
+@@ -279,14 +291,14 @@ fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
+                 | Op::AsyncReturn
+                 | Op::DisposeAsyncNext
+         ) {
+-            return num_locals;
++            return unchanged;
+         }
+         targets.clear();
+         crate::kernel::op_targets_into(op, &mut targets);
+         for &t in &targets {
+             match leader.get_mut(t as usize) {
+                 Some(l) => *l = true,
+-                None => return num_locals,
++                None => return unchanged,
+             }
+         }
+         match op {
+@@ -480,13 +492,19 @@ fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
+         color[l] = c as u32;
+     }
+     let slots = exclusive.len() as u32;
++    // The entry block is block 0 (op 0 is a leader).
++    let entry_init = ones(&live_in[..w])
++        .map(|l| color[l as usize] + 1)
++        .max()
++        .unwrap_or(0);
+     if slots == num_locals {
+-        return num_locals;
++        debug_assert!(color.iter().enumerate().all(|(l, &c)| c == l as u32));
++        return (num_locals, entry_init);
+     }
+     for op in code.iter_mut() {
+         if let Some(l) = local_mut(op) {
+             *l = color[*l as usize];
+         }
+     }
+-    slots
++    (slots, entry_init)
+ }
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 4000e28..0667ad8 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -154,8 +154,9 @@ pub struct RegProto {
+     pub direct_units: u32,
+     /// Whether, and how, the register loop may enter a call of this
+     /// function on its lean path, which sets up only what the function can
+-    /// use of a frame and scrubs only what it can have touched (a pooled
+-    /// frame is blank otherwise):
++    /// use of a frame and scrubs only what it can have touched, registers
++    /// aside (a pooled frame is blank otherwise; see [`RegProto::entry_init`]
++    /// for the registers):
+     /// * [`LEAN_NONE`]: it may not. The function has cells, an `arguments`
+     ///   object or a function kernel (the compiler clears the class for
+     ///   those), or its code suspends or declares globals.
+@@ -165,6 +166,14 @@ pub struct RegProto {
+     ///   with their parked completions, or for-in enumerators, which are
+     ///   cleared when it leaves.
+     pub lean: u8,
++    /// How many leading registers the lean entry resets to `undefined`:
++    /// one past the highest localized binding the code may read before
++    /// writing it ([`crate::localize::Localized::entry_init`]). A lean call
++    /// enters a pooled frame whose registers may still hold an earlier
++    /// call's values (`Frame::stale`); every register at or above this is
++    /// written before it is read: a later binding by its first store, an
++    /// operand slot by the op that pushes it.
++    pub entry_init: u16,
+     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
+     /// indexed by the op's `ic` payload. Same key-verified discipline as
+     /// [`crate::bytecode::FuncProto::ic`].
+@@ -1720,6 +1729,7 @@ pub fn regify(
+         switches,
+         direct_units,
+         lean,
++        entry_init: num_locals as u16,
+         code: e.code,
+         costs: e.costs.into_boxed_slice(),
+         num_regs: num_regs as u16,
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 98a9ebc..1b9e713 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -164,6 +164,16 @@ pub struct Frame {
+     /// the return writes it without looking the op up again. Meaningless
+     /// at any other time.
+     pub ret_dst: u16,
++    /// How many leading registers may still hold values of an earlier
++    /// activation: `locals[stale..]` hold `undefined`. A lean call
++    /// (`Frame::lean`) clears nothing when it leaves; the next lean callee
++    /// clears what it reads before writing (`RegProto::entry_init`) and
++    /// writes everything else before reading it. A frame taken from the
++    /// pool for anything else is cleared (`Vm::take_frame`), and so is every
++    /// pooled frame at the start of a collection: the pool is not traced,
++    /// so a stale object handle the collector did not see is never traced
++    /// (or read) after its object may have been reclaimed.
++    pub stale: u16,
+     /// The caller this frame's call parked, while the register loop runs
+     /// the frame as that call's callee: the loop keeps the callers of the
+     /// frame it is running as a chain through this field, where the
+@@ -512,7 +522,8 @@ pub struct Vm {
+     pub(crate) dummy_cell: Rc<RefCell<Value>>,
+     /// Free-list of whole call frames. A synchronously-finished frame is
+     /// scrubbed (every value-bearing field cleared, so the pool never extends
+-    /// a value's lifetime) and parked here BOXED; the next call pops it and
++    /// a value's lifetime; the one exception is the registers a lean call
++    /// leaves, see `Frame::stale`) and parked here BOXED; the next call pops it and
+     /// re-initializes the fields in place. This keeps the operand-stack /
+     /// locals / cells / args buffer *capacities* attached to the frame across
+     /// calls (no per-call pool round-trips for four buffers) and makes every
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 2495b58..030ac9f 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1823,3 +1823,108 @@ fn tiny_recursion_reaches_the_depth_limit() {
+         .unwrap();
+     assert_eq!(got, "true,true,true,true,true,3");
+ }
++
++/// A lean call leaves its registers as they are for the next call to
++/// overwrite (`Frame::stale`): whatever an earlier call left behind is
++/// never what a later one reads, whether that reads a binding before any
++/// store (`var`, a skipped `case`, a `catch`), a parameter it was given
++/// no argument for, or a binding in its dead zone, and whether the call
++/// comes from script or from a built-in's callback.
++#[test]
++fn stale_registers_of_earlier_calls_are_never_read() {
++    let src = r#"
++        function fill(a, b) { var s = "s" + a; var o = { a: a, b: b }; var t = [s, o, a]; return t.length; }
++        function late(p) { var u; if (p) u = 5; return typeof u; }
++        function params(a, b, c) { return typeof b + "/" + typeof c; }
++        function tdz(f) { try { return f ? z : "no"; } catch (e) { return e.constructor.name; } let z = 1; }
++        function caught(n) { var r; try { if (n) throw n; r = "ok"; } catch (e) { return typeof r + e; } return r; }
++        function sw(k) { switch (k) { case 0: var a = "zero"; return a; default: var b; return String(b) + String(a); } }
++        var seen = {};
++        for (var i = 0; i < 40; i++) {
++            fill(i, "x" + i);
++            [late(i % 2 === 0), params(i), tdz(i % 3 === 0), caught(i % 4 ? 0 : "E"), sw(i % 2)]
++                .forEach(function (r) { seen[r] = 1; });
++            fill({ i: i }, [i]);
++            ["a", "b"].forEach(fill);
++            Array.from({ length: 2 }, params).forEach(function (r) { seen["from:" + r] = 1; });
++            [i].map(late).forEach(function (r) { seen["map:" + r] = 1; });
++        }
++        console.log(Object.keys(seen).sort().join(" "));
++    "#;
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["ReferenceError from:number/undefined map:number map:undefined no number ok undefined undefined/undefined undefinedE undefinedundefined zero"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++}
++
++/// A register a finished call left behind keeps nothing alive: the object
++/// it held is reclaimed by the next collection, and the calls that reuse
++/// the frame afterwards (and a second collection) see only their own
++/// values.
++#[test]
++fn stale_registers_keep_nothing_alive() {
++    let mut e = Engine::new();
++    e.vm.gc_auto = false;
++    let v = e
++        .eval(
++            r#"
++            var box = [{ tag: "held" }];
++            function touch(o) { var a = [o, o]; var s = "n" + a.length; return s.length + (o.tag ? 1 : 0); }
++            touch(box[0]); touch(box[0]);
++            box[0]
++            "#,
++        )
++        .unwrap();
++    let chidori_js::Value::Object(held) = v else {
++        panic!("{v:?}")
++    };
++    // Only the registers of finished calls still name the object.
++    e.eval("touch(box[0]); box.length = 0; 0").unwrap();
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    assert!(held.is_collected());
++    let v = e
++        .eval(
++            "var kept = { tag: 'k' }; var n = 0; for (var i = 0; i < 50; i++) n += touch(kept); n",
++        )
++        .unwrap();
++    assert!(
++        matches!(v, chidori_js::Value::Number(n) if n == 150.0),
++        "{v:?}"
++    );
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    let v = e.eval("touch(kept) + ':' + kept.tag").unwrap();
++    assert_eq!(e.vm.to_string_lossy(&v), "3:k");
++}
++
++/// An async function that calls small functions on either side of its
++/// awaits (and is resumed from the job queue) sees its own bindings and
++/// none of what those calls left in the frames they ran in.
++#[test]
++fn stale_registers_and_suspension() {
++    let src = r#"
++        function helper(i) { var s = "v" + i; var o = { s: s }; return o.s.length; }
++        function reader(x) { var u; if (x > 100) u = x; return u === undefined ? 1 : 100; }
++        async function job(n) {
++            var acc = 0, mark;
++            for (var i = 0; i < n; i++) {
++                acc += helper(i);
++                await null;
++                acc += reader(i);
++                if (i === 2) mark = typeof acc;
++                await Promise.resolve(helper(i * 10));
++            }
++            return acc + ":" + mark;
++        }
++        Promise.all([job(5), job(3)]).then(function (r) { console.log(r.join(" ")); });
++    "#;
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(base.0, ["15:number 9:number"], "{base:?}");
++    assert_eq!(run_budgeted(&reg, None), base);
++}
+-- 
+2.43.0
+

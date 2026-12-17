@@ -136,6 +136,12 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0127 | Locals whose lifetimes never overlap share one frame slot, so frames are smaller and cheaper to clear on return | Instructions −0.63%, D1 read misses −3.8% |
 | 0128 | The op histogram tells apart minified functions that share a name | Analysis build only |
 | 0129 | Tests for what a call of a small hot function must keep (callee change, `this`, upvalues, TDZ, throws, `new`, depth limit) | Tests only |
+| 0130 | Native checker proved safe for code of any length (x86-64 and arm64), with a per-offset recheck stage | Proof (Kani) |
+| 0131 | The step proof ranks guarded offsets, not jump shapes | Proof (Kani) |
+| 0132 | Bounded cross-check proofs fit in memory; proof timings recorded | Proof (Kani) |
+| 0133 | A lean call leaves its registers; the next call resets only the registers it reads first | Instructions −1.37% |
+| 0134 | A lean exit resets only the frame fields a plain call sets | Instructions −0.52%, D1 read misses +0.6% |
+| 0135 | Small hot callees declared in an enclosing scope are inlined in the register tier behind an identity guard | Instructions −2.4% (on top of 0133–0134), D1 read misses −3.5% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

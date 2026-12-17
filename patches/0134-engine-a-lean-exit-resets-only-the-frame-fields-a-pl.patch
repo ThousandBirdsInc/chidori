@@ -1,0 +1,166 @@
+From 54b87367900f0b365c5dcd072d23a86de7b1c0db Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 08:36:02 +0000
+Subject: [PATCH] engine: a lean exit resets only the frame fields a plain call
+ sets
+
+recycle_lean_frame pushed six registers to keep the LEAN_FRAME clears
+(argument buffer, handlers, parked completions, enumerators) inline;
+they move to an out-of-line helper that only those functions reach. The
+function the frame ran stays in it until the frame is taken again
+(whatever takes it sets its own; a collection resets pooled frames to
+the placeholder), which saves the placeholder's count round trip, and
+`this` is reset without the drop-glue call unless it may own a count.
+
+Console benchmark: Ir 11,948.0M -> 11,885.8M (-0.52%), D1mr 95.98M ->
+96.56M (the callee's entry now drops the frame's previous function);
+recycle_lean_frame 253M -> 165M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 61 +++++++++++++++++++++-----------
+ crates/chidori-js/tests/smoke.rs | 34 ++++++++++++++++++
+ 2 files changed, 74 insertions(+), 21 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index d986371..d96aeec 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -3698,21 +3698,7 @@ impl Vm {
+     #[inline]
+     fn recycle_lean_frame(&mut self, mut frame: Box<Frame>, used: usize) {
+         if frame.lean == crate::reg::LEAN_FRAME {
+-            if !frame.args.is_empty() {
+-                frame.args.clear();
+-            }
+-            if !frame.handlers.is_empty() {
+-                frame.handlers.clear();
+-            }
+-            if frame.pending_completion.is_some() {
+-                frame.pending_completion = None;
+-            }
+-            if !frame.finally_parks.is_empty() {
+-                frame.finally_parks.clear();
+-            }
+-            if !frame.enumerators.is_empty() {
+-                frame.enumerators.clear();
+-            }
++            clear_lean_frame_parts(&mut frame);
+         }
+         debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
+         debug_assert!(matches!(frame.new_target, Value::Undefined));
+@@ -3726,8 +3712,15 @@ impl Vm {
+         debug_assert!(frame.priv_env.is_none());
+         // The registers are left as they are (see `Frame::stale`).
+         frame.stale = frame.stale.max(used as u16);
+-        frame.func = self.dummy_bf.clone();
+-        clear_value_slot(&mut frame.this);
++        // So is the function: whatever takes the frame next sets its own
++        // (and `Vm::clear_pooled_stale` lets go of it at a collection).
++        // `this` is an object or `undefined` nearly always: neither owns a
++        // count, so it is overwritten without the drop glue.
++        if frame.this.may_be_counted() {
++            Value::clear(&mut frame.this);
++        } else {
++            std::mem::forget(std::mem::replace(&mut frame.this, Value::Undefined));
++        }
+         frame.unwind_pos = None;
+         frame.trace_token = None;
+         frame.lean = 0;
+@@ -3736,13 +3729,17 @@ impl Vm {
+         self.frame_pool.push(frame);
+     }
+ 
+-    /// Clear what lean calls left in the pooled frames (`Frame::stale`).
+-    /// The pool is not traced, so an object only a stale register refers
+-    /// to is reclaimed; the collector calls this first, so no frame taken
+-    /// from the pool afterwards can hand such a handle to the tracer.
++    /// Clear what lean calls left in the pooled frames (`Frame::stale`,
++    /// and the function they ran). The pool is not traced, so an object
++    /// only a stale register refers to is reclaimed; the collector calls
++    /// this first, so no frame taken from the pool afterwards can hand such
++    /// a handle to the tracer.
+     pub(crate) fn clear_pooled_stale(&mut self) {
+         for f in &mut self.frame_pool {
+             clear_stale(f);
++            if !Rc::ptr_eq(&f.func, &self.dummy_bf) {
++                f.func = self.dummy_bf.clone();
++            }
+         }
+     }
+ 
+@@ -11513,6 +11510,28 @@ fn scrub_registers(regs: &mut [Value]) {
+     }
+ }
+ 
++/// The parts of a frame a [`crate::reg::LEAN_FRAME`] function can have
++/// used besides its registers. Out of line, so that the usual lean exit
++/// (`Vm::recycle_lean_frame`) has only a few fields to reset.
++#[inline(never)]
++fn clear_lean_frame_parts(frame: &mut Frame) {
++    if !frame.args.is_empty() {
++        frame.args.clear();
++    }
++    if !frame.handlers.is_empty() {
++        frame.handlers.clear();
++    }
++    if frame.pending_completion.is_some() {
++        frame.pending_completion = None;
++    }
++    if !frame.finally_parks.is_empty() {
++        frame.finally_parks.clear();
++    }
++    if !frame.enumerators.is_empty() {
++        frame.enumerators.clear();
++    }
++}
++
+ /// Clear every register a lean call left stale (`Frame::stale`).
+ #[inline]
+ fn clear_stale(f: &mut Frame) {
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 030ac9f..5dcb218 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1928,3 +1928,37 @@ fn stale_registers_and_suspension() {
+     assert_eq!(base.0, ["15:number 9:number"], "{base:?}");
+     assert_eq!(run_budgeted(&reg, None), base);
+ }
++
++/// A finished lean call's frame keeps the function it ran until the frame
++/// is used again: that keeps none of the closure's captures alive, and a
++/// later call of another function in the same frame runs that function.
++#[test]
++fn finished_calls_keep_no_closure_alive() {
++    let mut e = Engine::new();
++    e.vm.gc_auto = false;
++    let v = e
++        .eval(
++            r#"
++            var holder = {};
++            function mk() { var cap = { tag: "cap" }; holder.cap = cap; return function () { return cap.tag.length; }; }
++            var f = mk();
++            f() + f();
++            holder.cap
++            "#,
++        )
++        .unwrap();
++    let chidori_js::Value::Object(cap) = v else {
++        panic!("{v:?}")
++    };
++    e.eval("holder.cap = null; f(); f = null; 0").unwrap();
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    assert!(cap.is_collected());
++    let v = e
++        .eval("function other(x) { return x * 2; } var g = mk(); other(1) + g() + other(2)")
++        .unwrap();
++    assert!(
++        matches!(v, chidori_js::Value::Number(n) if n == 9.0),
++        "{v:?}"
++    );
++}
+-- 
+2.43.0
+

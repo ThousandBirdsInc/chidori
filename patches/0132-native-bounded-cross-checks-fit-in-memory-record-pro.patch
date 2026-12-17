@@ -1,0 +1,151 @@
+From 404b0143b6966de67c5bee6ae694b6ec6913e953 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 08:56:56 +0000
+Subject: [PATCH] native: bounded cross-checks fit in memory; record proof
+ timings
+
+With the checker's second stage inside them, two of the older bounded
+cross-checks (the x86-64 end-to-end step on 16 bytes and the arm64
+unrolled executions on 7 words) ran out of memory. They now take the
+buffers the first stage accepts, which up to those sizes are exactly the
+buffers the checker accepts, since the second stage accepts whatever the
+first does there (proved separately). The arm64 version of that proof
+uses the kissat solver, which fits where the default one does not.
+
+The safety argument now lists every harness with its verification time.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-native/src/a64.rs   | 16 +++++++++----
+ crates/chidori-native/src/check.rs | 37 ++++++++++++++++++++++--------
+ 2 files changed, 39 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-native/src/a64.rs b/crates/chidori-native/src/a64.rs
+index b80d943..cf5f85d 100644
+--- a/crates/chidori-native/src/a64.rs
++++ b/crates/chidori-native/src/a64.rs
+@@ -600,14 +600,17 @@ pub(crate) mod model {
+ /// units of up to five words.
+ ///
+ /// - `rules_pass_certify`: the checker's second stage accepts whatever its
+-///   first stage does, on EVERY sequence of up to `WORDS` words.
++///   first stage does, on EVERY sequence of up to `WORDS` words; for long
++///   sequences the randomized test `long_random_code_is_safe_on_the_model`
++///   checks the same.
+ /// - `unit_keeps_invariant_and_lowers_rank`: an independent bounded
+ ///   cross-check, end to end on EVERY sequence of up to `WORDS` words
+ ///   against the word-level model with its own invariant and rank. It also
+ ///   shows the checker cannot panic on any such sequence.
+ /// - `accepted_code_is_safe`: an older, independent cross-check that does
+-///   unroll: whole executions from word 0, for up to `RUN_WORDS` words, a
+-///   window of up to 3 slots and a budget up to `RUN_BUDGET`.
++///   unroll: whole executions from word 0, for up to `RUN_WORDS` words
++///   that the first stage accepts, a window of up to 3 slots and a budget
++///   up to `RUN_BUDGET`.
+ ///
+ /// Not covered: that the words mean what the model says (see
+ /// `tests/a64.rs`; not run on arm64 hardware); the loader. Float values
+@@ -682,8 +685,10 @@ mod proofs {
+     }
+ 
+     /// The checker's second stage accepts whatever its first stage does.
++    /// (The default solver runs out of memory here; kissat does not.)
+     #[kani::proof]
+     #[kani::unwind(18)]
++    #[kani::solver(kissat)]
+     fn rules_pass_certify() {
+         let words: [u32; WORDS] = kani::any();
+         let len: usize = kani::any();
+@@ -810,7 +815,10 @@ mod proofs {
+         let mut marks = [Mark::Inside; RUN_WORDS];
+         let mut units = [(0, Kind::Plain); RUN_WORDS];
+         let words = &words[..len];
+-        if check_words(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
++        // The first stage only: up to `WORDS` words the second accepts
++        // whatever it does (`rules_pass_certify`), and both together do not
++        // fit in memory here.
++        if rules(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
+             assert!(safe(words, slots, budget));
+         }
+     }
+diff --git a/crates/chidori-native/src/check.rs b/crates/chidori-native/src/check.rs
+index d59599e..4ef4848 100644
+--- a/crates/chidori-native/src/check.rs
++++ b/crates/chidori-native/src/check.rs
+@@ -76,10 +76,22 @@
+ //! own `unsafe` blocks.
+ //!
+ //! Harnesses as verified (Kani 0.68, CBMC 6.11, one at a time on four
+-//! shared cores; the any-length ones with `--no-assertion-reach-checks`),
+-//! with solver time:
++//! shared cores, with `--no-assertion-reach-checks`), with verification
++//! time. For code of any length:
+ //!
+-//! TIMINGS
++//! - decoder lemmas, `check::proofs::decode_agrees_with_model` 3.5
++//!   minutes and `a64::proofs::decode_agrees_with_model` 40 seconds;
++//! - the unit-level step, `any_length_flow_x86_{plain,spend,jcc,jmp}`
++//!   3.5, 11, 20 and 11.5 minutes, and
++//!   `any_length_flow_a64_{plain,spend,jcc,jmp}` 2.5, 7, 11 and 7
++//!   minutes (the step harnesses use the kissat solver).
++//!
++//! Bounded: `rules_pass_certify` 10 minutes (16 bytes) and 8 minutes (16
++//! words, kissat); the end-to-end cross-checks
++//! `step_keeps_invariant_and_lowers_rank` 4 minutes (16 bytes),
++//! `unit_keeps_invariant_and_lowers_rank` 12 minutes (16 words), and
++//! `accepted_code_is_safe` 3 minutes (7 words, budget 2). The largest
++//! needs about 11 GB.
+ 
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ pub enum CheckError {
+@@ -859,10 +871,12 @@ pub(crate) mod sparse {
+ ///   checks the same. This is about what the checker accepts, not about
+ ///   safety, which needs only the second stage.
+ /// - `step_keeps_invariant_and_lowers_rank`: an independent bounded
+-///   cross-check, end to end on EVERY buffer of up to `BYTES` bytes,
+-///   against the byte-level model with its own invariant and rank. It
+-///   also shows the checker cannot panic on any such buffer, accepted or
+-///   not.
++///   cross-check, end to end on EVERY buffer of up to `BYTES` bytes that
++///   the first stage accepts (with `rules_pass_certify`, every buffer the
++///   checker accepts), against the byte-level model with its own invariant
++///   and rank. It also shows the first stage cannot panic on any such
++///   buffer, accepted or not; `rules_pass_certify` shows the same of the
++///   second stage.
+ ///
+ /// What the theorem still assumes: that [`model`] says what the bytes do
+ /// on the processor (cross-checked against real execution by
+@@ -872,7 +886,7 @@ pub(crate) mod sparse {
+ mod proofs {
+     use super::model::{invariant, is_start, rank, step, Machine, Step};
+     use super::sparse::{Oracle, Sparse};
+-    use super::{certified, certified_unit, check_bytes, decode, rules, Buf, Kind, Mark, MAX_LEN};
++    use super::{certified, certified_unit, decode, rules, Buf, Kind, Mark, MAX_LEN};
+ 
+     const BYTES: usize = 16;
+ 
+@@ -881,7 +895,10 @@ mod proofs {
+     /// bound keeps `offset + displacement` inside `i64`.
+     pub(crate) const MAX_LEN_PROVED: usize = 1 << 62;
+ 
+-    /// Any accepted buffer, with the checker's marks.
++    /// Any buffer the first stage accepts, with its marks. Up to `BYTES`
++    /// bytes this is any buffer [`check_bytes`] accepts, since there the
++    /// second stage accepts whatever the first does (`rules_pass_certify`);
++    /// running both stages here does not fit in memory.
+     fn accepted() -> ([u8; BYTES], usize, usize, [Mark; BYTES]) {
+         let code: [u8; BYTES] = kani::any();
+         let len: usize = kani::any();
+@@ -889,7 +906,7 @@ mod proofs {
+         let slots: usize = kani::any();
+         let mut marks = [Mark::Inside; BYTES];
+         let mut insns = [(0, Kind::Plain); BYTES];
+-        let ok = check_bytes(&code[..len], slots, &mut marks[..len], &mut insns[..len]).is_ok();
++        let ok = rules(&code[..len], slots, &mut marks[..len], &mut insns[..len]).is_ok();
+         kani::assume(ok);
+         (code, len, slots, marks)
+     }
+-- 
+2.43.0
+

@@ -1,0 +1,1585 @@
+From f32170d303fbde789af485a5195c47a64baeb067 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 10:26:53 +0000
+Subject: [PATCH] engine: inline small hot callees in the register tier
+
+After a compilation unit is compiled, inline::inline_tree walks the function
+tree and expands calls whose callee is a small function declaration of an
+enclosing scope (hoisted into a cell, a local register, or a script global).
+The call op gets a guarded copy of the callee's register code: the callee's
+registers sit above the caller's, its upvalues are read through the caller's
+upvalues or cells (added to the caller when missing), Arg/This become moves,
+returns become InlineRet (move + jump), and slow blocks reached only through
+effect-free ops jump to the original call instead of being copied.
+
+Two new ops: InlineCall (guard: callee is a closure of the copied proto over
+the same captured cells, depth allows the call, no budget/tracer/with scope;
+otherwise falls back to the original call) and InlineRet. Throws from a copy
+leave the call level and add the callee's frame to the stack trace
+(Vm::leave_inline). Generators, async, arguments/rest users, cell or closure
+makers, handlers and recursive copies are never inlined. Inline tables are not
+serialized, so code-cache programs take the normal call. CHIDORI_INLINE=0
+disables the pass.
+
+full.js callgrind: Ir 12,113.6M -> 11,807.6M (-2.53%), D1mr 95.85M -> 94.55M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/codecache.rs |    6 +
+ crates/chidori-js/src/compiler.rs  |   15 +-
+ crates/chidori-js/src/exec.rs      |   84 +++
+ crates/chidori-js/src/inline.rs    | 1114 ++++++++++++++++++++++++++++
+ crates/chidori-js/src/lib.rs       |    1 +
+ crates/chidori-js/src/reg.rs       |   60 +-
+ crates/chidori-js/tests/smoke.rs   |  122 +++
+ 7 files changed, 1399 insertions(+), 3 deletions(-)
+ create mode 100644 crates/chidori-js/src/inline.rs
+
+diff --git a/crates/chidori-js/src/codecache.rs b/crates/chidori-js/src/codecache.rs
+index 8cf2c4b..266cfcd 100644
+--- a/crates/chidori-js/src/codecache.rs
++++ b/crates/chidori-js/src/codecache.rs
+@@ -131,6 +131,12 @@ impl FuncRef {
+         Rc::ptr_eq(&a.0, &b.0)
+     }
+ 
++    /// The compiled function to change in place, when this reference is
++    /// its only holder and it is compiled (not still encoded).
++    pub fn get_mut(&mut self) -> Option<&mut FuncProto> {
++        Rc::get_mut(Rc::get_mut(&mut self.0)?.ready.get_mut()?)
++    }
++
+     /// The compiled function, decoding it on first use.
+     pub fn get(&self) -> &Rc<FuncProto> {
+         self.0.ready.get_or_init(|| {
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index f370552..126ffdb 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -269,6 +269,13 @@ thread_local! {
+     static TIER_POLICY: std::cell::Cell<TierPolicy> = const { std::cell::Cell::new(TierPolicy::ALL) };
+ }
+ 
++/// Whether calls are expanded in place (inline.rs); `CHIDORI_INLINE=0`
++/// turns it off, for same-binary comparisons.
++fn inline_enabled() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| std::env::var_os("CHIDORI_INLINE").is_none_or(|v| v != "0"))
++}
++
+ /// The tier policy in force on this thread.
+ pub fn tier_policy() -> TierPolicy {
+     TIER_POLICY.with(|p| p.get())
+@@ -2708,7 +2715,7 @@ impl Compiler {
+         } else {
+             Some(self.source_info().clone())
+         };
+-        FuncProto {
++        let mut proto = FuncProto {
+             eval_scopes: fc.eval_scopes.clone(),
+             name: fc.name,
+             kernels,
+@@ -2751,7 +2758,13 @@ impl Compiler {
+             inherit_home: fc.inherit_home,
+             templates: fc.templates,
+             obj_tpls: fc.obj_tpls,
++        };
++        // The whole unit is compiled once its root is: expand small calls
++        // in place throughout it (inline.rs).
++        if self.fns.is_empty() && self.regify && inline_enabled() {
++            crate::inline::inline_tree(&mut proto);
+         }
++        proto
+     }
+ 
+     // ---- hoisting ----
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index d96aeec..a333c76 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -76,6 +76,42 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
+     None
+ }
+ 
++/// The guard of an expanded call ([`crate::reg::ROp::InlineCall`]):
++/// whether `callee` runs the body that was copied, over the same captured
++/// variables the copy reads through `caller`'s.
++#[inline]
++fn inline_guard(
++    site: Option<&crate::reg::InlineSite>,
++    callee: &Value,
++    caller: &BytecodeFunction,
++    cells: &[Rc<RefCell<Value>>],
++) -> bool {
++    let (Some(site), Value::Object(o)) = (site, callee) else {
++        return false;
++    };
++    let Some(proto) = site.proto.get() else {
++        return false;
++    };
++    let b = o.borrow();
++    let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
++        return false;
++    };
++    Rc::ptr_eq(bf.proto.get(), proto)
++        && bf.captured_with.is_empty()
++        && bf.captured_priv_env.is_none()
++        && site.ups.iter().all(|&(c, a)| {
++            let mine = if a & crate::inline::UP_CELL != 0 {
++                cells.get((a & !crate::inline::UP_CELL) as usize)
++            } else {
++                caller.upvalues.get(a as usize)
++            };
++            match (bf.upvalues.get(c as usize), mine) {
++                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
++                _ => false,
++            }
++        })
++}
++
+ /// Peek a call op's callee: the Rust closure when it is a native function.
+ #[inline]
+ fn peek_native(v: &Value) -> Option<NativeFn> {
+@@ -7231,6 +7267,28 @@ impl Vm {
+                         let v = tryv!(self.construct(&ctor_v, args, &ctor_v));
+                         wr!(*dst, v);
+                     }
++                    ROp::InlineCall { func, site, fail } => {
++                        if !COUNTING
++                            && self.call_depth < self.max_call_depth
++                            && self.trace_sink.is_none()
++                            && frame.with_scope.is_empty()
++                            && inline_guard(
++                                reg.inlines.get(*site as usize),
++                                &regs[*func as usize & RM],
++                                &frame.func,
++                                &frame.cells,
++                            )
++                        {
++                            self.call_depth += 1;
++                        } else {
++                            ops = code[*fail as usize..].iter();
++                        }
++                    }
++                    ROp::InlineRet { dst, src, target } => {
++                        self.call_depth -= 1;
++                        wr!(*dst, rd!(*src));
++                        ops = code[*target as usize..].iter();
++                    }
+                     ROp::Ret { src } => {
+                         // `rd!` honors the translator's consume marker: `return x`
+                         // of a LOCAL clones (an enclosing `finally` can still read
+@@ -7411,6 +7469,13 @@ impl Vm {
+         comp: Completion,
+         throw_pos: Option<u32>,
+     ) -> Result<RegCtl, Value> {
++        // A throw from a call body expanded in place leaves that call here:
++        // the callee's frame goes on the trace, and the throw is this
++        // frame's from the call.
++        let throw_pos = match throw_pos {
++            Some(p) if p & crate::reg::INLINE_POS != 0 => self.leave_inline(frame, &comp, p),
++            p => p,
++        };
+         // Original-site attribution: a `finally` may park this throw and
+         // re-raise it from a later op, so remember where it really started.
+         if frame.unwind_pos.is_none() && matches!(comp, Completion::Throw(_)) {
+@@ -7454,6 +7519,25 @@ impl Vm {
+         }
+     }
+ 
++    /// Leave the expanded call whose body op at position entry `p` (an
++    /// `INLINE_POS` mark) threw: the call level it entered ends, the
++    /// callee's activation is added to the trace at its own position, and
++    /// the caller's position is the call's.
++    #[cold]
++    #[inline(never)]
++    fn leave_inline(&mut self, frame: &Frame, comp: &Completion, p: u32) -> Option<u32> {
++        let proto = frame.func.proto.get();
++        let reg = proto.reg.as_ref()?;
++        let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
++        let s = reg.inlines.get(site as usize)?;
++        self.call_depth -= 1;
++        if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
++            let at = (cpos != crate::reg::NO_POS).then_some(cpos);
++            self.record_unwind_frame(e, callee, at);
++        }
++        Some(s.call_pos)
++    }
++
+     /// `ROp::NewObjectTpl` body: build the literal from template `tpl`,
+     /// MOVING its `n` values out of the registers at `at..at+n`.
+     #[inline(never)]
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+new file mode 100644
+index 0000000..2dabf4b
+--- /dev/null
++++ b/crates/chidori-js/src/inline.rs
+@@ -0,0 +1,1114 @@
++//! Call inlining for the register tier: a call whose callee is a small
++//! function declared in an enclosing scope runs a copy of the callee's
++//! register code in the caller's frame, behind a guard, instead of making
++//! the call.
++//!
++//! # When
++//!
++//! After a whole compilation unit is compiled (the root function's
++//! `finish`), [`inline_tree`] walks the function tree. A function
++//! declaration `function c(…){…}` hoisted into a scope is stored by its
++//! scope's code as `Closure(k); StoreCell(cell)` (or `DefineGlobalFunc`
++//! at a script's top level). A call `c(…)` in that scope or below loads its
++//! callee through an upvalue chain ending at that cell (or through
++//! `LoadGlobal`); when `c` is small and its register code keeps to the ops
++//! below, the call's register op gets the copy.
++//!
++//! # Shape
++//!
++//! ```text
++//!   InlineCall { func, site, fail }   ; guard: callee is a closure of `c`
++//!   <copy of c's body>                ; c's registers above the caller's
++//!   …InlineRet { dst, src, cont }     ; each return
++//! fail:
++//!   Call { … }                        ; the original call, untouched
++//! cont:
++//! ```
++//!
++//! The guard passes only when the callee value is a closure of exactly the
++//! copied function whose captured variables, for each one the copy reads,
++//! are the very cells the caller's matching upvalues hold (the copy reads
++//! them through the caller's upvalues), when the call depth would allow the
++//! call, and when no op budget, interrupt, tracer or `with` scope is
++//! active. So whatever the binding later holds, a copy runs only for a call
++//! that would have run exactly that code over exactly those variables; any
++//! other callee takes the original call.
++//!
++//! # What a copy keeps of the call
++//!
++//! * The call level: the guard enters one (`call_depth + 1`, as the call
++//!   would), each return leaves it, and a throw leaves it on its way out
++//!   (`Vm::leave_inline`), so everything the body calls runs at the depth it
++//!   would have.
++//! * `this` and the arguments: `This` reads the call's `this` register (or
++//!   `undefined`), `Arg i` the call's `i`th argument register (or
++//!   `undefined`); a sloppy callee still binds `this` with its own
++//!   `BindThisSloppy`. Callees that use `arguments`, rest parameters,
++//!   cells, closures, handlers, loop kernels or suspension are not copied.
++//! * Strictness: only a callee as strict as the caller is copied (the ops
++//!   take their mode from the frame's function).
++//! * Throws: a copied op's position entry is marked (`reg::INLINE_POS`)
++//!   and names the callee position; a throw there adds the callee's frame
++//!   to the stack trace at that position, then the caller's at the call.
++//! * Calls inside the callee: copied as they are (they run one level
++//!   deeper, as they would have). A block that calls (or throws) and is
++//!   reached only through ops without effects (a guard clause's error path,
++//!   a rare slow path) is not copied: its first op becomes a jump to the
++//!   original call, which then runs the whole call from the start — nothing
++//!   done so far was observable.
++//! * A copy is never itself expanded again, and no function comes to hold a
++//!   copy of itself through others (recursion stays a call).
++//! * Op budgets: a budgeted run never enters a copy (the guard fails under
++//!   `COUNTING`), so the call charges exactly what it always did; the copy's
++//!   ops carry no units.
++
++use std::collections::HashMap;
++use std::rc::Rc;
++
++use crate::bytecode::{CmpOp, Const, FuncKind, FuncProto, Op, UpvalueSource};
++use crate::reg::{
++    rop_target_mut, InlineSite, ROp, RUnary, RegProto, SwitchTable, INLINE_POS, NO_POS, REG_WINDOW,
++    TAKE,
++};
++
++/// The most register ops a copied body may have.
++const BODY_MAX: usize = 96;
++
++/// Marks an [`InlineSite::ups`] caller index that is a cell of the
++/// caller's own frame (the callee is declared in the caller).
++pub const UP_CELL: u32 = 0x8000_0000;
++
++/// A function worth copying, as it was before any call in the unit was
++/// expanded (a copy is always of a function's own code).
++struct Callee {
++    addr: usize,
++    code: Vec<ROp>,
++    switches: Vec<SwitchTable>,
++    pos: Box<[u32]>,
++    num_regs: u16,
++    num_locals: u32,
++    ic_len: usize,
++    direct_args: Vec<u16>,
++    consts: Vec<Const>,
++    upvalues: Vec<UpvalueSource>,
++    is_strict: bool,
++    plan: Copyable,
++}
++
++/// What a function enclosing the one being rewritten (or that function
++/// itself, last) tells about its variables.
++struct Level {
++    /// The function's upvalue descriptors (relative to its parent level).
++    upvalues: Vec<UpvalueSource>,
++    /// Cells holding a hoisted function declaration worth copying.
++    cells: HashMap<u32, Rc<Callee>>,
++    /// The same for the function's own local registers (a declaration
++    /// nothing captures lives in one).
++    locals: HashMap<u32, Rc<Callee>>,
++    /// Script-level function declarations worth copying, by name.
++    globals: HashMap<String, Rc<Callee>>,
++}
++
++/// The unit-wide state of a rewrite.
++struct Unit {
++    callees: HashMap<usize, Rc<Callee>>,
++    /// Which functions' copies each function holds (by address): a copy
++    /// keeps its function alive, so no function may come to hold a copy of
++    /// itself through others.
++    edges: HashMap<usize, Vec<usize>>,
++}
++
++impl Unit {
++    fn reaches(&self, from: usize, to: usize) -> bool {
++        let mut seen = vec![from];
++        let mut work = vec![from];
++        while let Some(x) = work.pop() {
++            if x == to {
++                return true;
++            }
++            for &y in self.edges.get(&x).map_or(&[][..], |v| &v[..]) {
++                if !seen.contains(&y) {
++                    seen.push(y);
++                    work.push(y);
++                }
++            }
++        }
++        false
++    }
++}
++
++/// Expand calls in place throughout the function tree under `root`.
++pub fn inline_tree(root: &mut FuncProto) {
++    let mut unit = Unit {
++        callees: HashMap::new(),
++        edges: HashMap::new(),
++    };
++    snapshot(root, &mut unit);
++    if unit.callees.is_empty() {
++        return;
++    }
++    let mut chain = Vec::new();
++    visit(root, &mut chain, &mut unit);
++    // Each expanded call's guard compares against its function, which the
++    // site now keeps alive.
++    let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::new();
++    collect(root, &mut protos);
++    attach(root, &protos);
++}
++
++fn children(f: &FuncProto) -> impl Iterator<Item = &Rc<FuncProto>> {
++    f.consts.iter().filter_map(|k| match k {
++        Const::Func(c) => Some(c.get()),
++        _ => None,
++    })
++}
++
++fn snapshot(f: &FuncProto, unit: &mut Unit) {
++    for c in children(f) {
++        let addr = Rc::as_ptr(c) as usize;
++        if let std::collections::hash_map::Entry::Vacant(e) = unit.callees.entry(addr) {
++            if let Some(callee) = callee_of(c, addr) {
++                e.insert(Rc::new(callee));
++            }
++        }
++        snapshot(c, unit);
++    }
++}
++
++fn collect(f: &FuncProto, out: &mut HashMap<usize, Rc<FuncProto>>) {
++    for c in children(f) {
++        out.insert(Rc::as_ptr(c) as usize, c.clone());
++        collect(c, out);
++    }
++}
++
++fn attach(f: &FuncProto, protos: &HashMap<usize, Rc<FuncProto>>) {
++    if let Some(reg) = f.reg.as_deref() {
++        for s in reg.inlines.iter() {
++            if let Some(p) = protos.get(&s.addr) {
++                let _ = s.proto.set(p.clone());
++            }
++        }
++    }
++    for c in children(f) {
++        attach(c, protos);
++    }
++}
++
++fn visit(f: &mut FuncProto, chain: &mut Vec<Level>, unit: &mut Unit) {
++    chain.push(level_of(f, unit));
++    rewrite_calls(f, chain, unit);
++    for k in f.consts.iter_mut() {
++        if let Const::Func(child) = k {
++            if let Some(c) = child.get_mut() {
++                visit(c, chain, unit);
++            }
++        }
++    }
++    chain.pop();
++}
++
++fn level_of(f: &FuncProto, unit: &Unit) -> Level {
++    let mut cells: HashMap<u32, Option<Rc<Callee>>> = HashMap::new();
++    let mut locals: HashMap<u32, Option<Rc<Callee>>> = HashMap::new();
++    let mut globals: HashMap<String, Option<Rc<Callee>>> = HashMap::new();
++    for w in f.code.windows(2) {
++        let Op::Closure(k) = w[0] else { continue };
++        let Some(Const::Func(child)) = f.consts.get(k as usize) else {
++            continue;
++        };
++        let callee = unit
++            .callees
++            .get(&(Rc::as_ptr(child.get()) as usize))
++            .cloned();
++        match w[1] {
++            Op::StoreCell(c) => {
++                // A cell stored twice has no one function to copy.
++                cells.entry(c).and_modify(|e| *e = None).or_insert(callee);
++            }
++            Op::StoreLocal(l) => {
++                locals.entry(l).and_modify(|e| *e = None).or_insert(callee);
++            }
++            Op::DefineGlobalFunc { name, .. } => {
++                if let Some(Const::String(s)) = f.consts.get(name as usize) {
++                    globals
++                        .entry(s.as_str().to_string())
++                        .and_modify(|e| *e = None)
++                        .or_insert(callee);
++                }
++            }
++            _ => {}
++        }
++    }
++    Level {
++        upvalues: f.upvalues.clone(),
++        cells: cells
++            .into_iter()
++            .filter_map(|(c, p)| p.map(|p| (c, p)))
++            .collect(),
++        locals: locals
++            .into_iter()
++            .filter_map(|(c, p)| p.map(|p| (c, p)))
++            .collect(),
++        globals: globals
++            .into_iter()
++            .filter_map(|(n, p)| p.map(|p| (n, p)))
++            .collect(),
++    }
++}
++
++/// Resolve the upvalue descriptor `d` of a child of the function at level
++/// `lvl` to the cell it names: `(level, cell)`.
++fn resolve(chain: &[Level], mut lvl: usize, mut d: UpvalueSource) -> Option<(usize, u32)> {
++    loop {
++        match d {
++            UpvalueSource::ParentCell(c) => return Some((lvl, c)),
++            UpvalueSource::ParentUpvalue(u) => {
++                if lvl == 0 {
++                    return None;
++                }
++                d = *chain[lvl].upvalues.get(u as usize)?;
++                lvl -= 1;
++            }
++        }
++    }
++}
++
++/// Ops without an effect anything outside the call could see (they may
++/// throw — a throw is the callee's either way).
++fn pure(op: &ROp) -> bool {
++    let strict = |c: &CmpOp| matches!(c, CmpOp::StrictEq | CmpOp::StrictNe);
++    match op {
++        ROp::Mov { .. }
++        | ROp::Const { .. }
++        | ROp::Undef { .. }
++        | ROp::Null { .. }
++        | ROp::Bool { .. }
++        | ROp::Hole { .. }
++        | ROp::This { .. }
++        | ROp::NewTarget { .. }
++        | ROp::Arg { .. }
++        | ROp::TdzCheck { .. }
++        | ROp::InitLocalTdz { .. }
++        | ROp::LoadUpvalue { .. }
++        | ROp::Jmp { .. }
++        | ROp::BrTrue { .. }
++        | ROp::BrFalse { .. }
++        | ROp::BrFalsyKeep { .. }
++        | ROp::BrTruthyKeep { .. }
++        | ROp::BrNotNullishKeep { .. }
++        | ROp::BrNullishUndef { .. }
++        | ROp::TypeofBr { .. }
++        | ROp::Switch { .. }
++        | ROp::Charge => true,
++        ROp::Cmp { cmp, .. }
++        | ROp::CmpK { cmp, .. }
++        | ROp::CmpBr { cmp, .. }
++        | ROp::CmpBrK { cmp, .. } => strict(cmp),
++        ROp::CmpNil { cmp, .. } | ROp::CmpBrNil { cmp, .. } => cmp.is_equality(),
++        ROp::Unary { kind, .. } => matches!(kind, RUnary::Not | RUnary::Typeof),
++        _ => false,
++    }
++}
++
++/// Calls and throws: a block holding one is better not copied when it
++/// need not be (see [`Copyable`]).
++fn leaves_copy(op: &ROp) -> bool {
++    matches!(
++        op,
++        ROp::Call { .. }
++            | ROp::CallRegs { .. }
++            | ROp::New { .. }
++            | ROp::CallSpread { .. }
++            | ROp::NewSpread { .. }
++            | ROp::Throw { .. }
++            | ROp::ThrowConstAssign
++    )
++}
++
++/// Ops that end a block without falling through.
++fn ends_flow(op: &ROp) -> bool {
++    matches!(
++        op,
++        ROp::Jmp { .. }
++            | ROp::Ret { .. }
++            | ROp::RetUndef
++            | ROp::RetCompletion
++            | ROp::Throw { .. }
++            | ROp::ThrowConstAssign
++            | ROp::Switch { .. }
++    )
++}
++
++/// Visit every register field of a copyable op (`None` for an op a copy
++/// may not hold). Range operands (`at`) shift with their base.
++fn regs_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u16)) -> Option<()> {
++    match op {
++        ROp::Charge | ROp::Jmp { .. } | ROp::RetUndef | ROp::RetCompletion => {}
++        ROp::Mov { dst, src }
++        | ROp::Unary { dst, src, .. }
++        | ROp::StoreLocalChecked { local: dst, src } => {
++            f(dst);
++            f(src);
++        }
++        ROp::Const { dst, .. }
++        | ROp::Undef { dst }
++        | ROp::Null { dst }
++        | ROp::Bool { dst, .. }
++        | ROp::Hole { dst }
++        | ROp::This { dst }
++        | ROp::NewTarget { dst }
++        | ROp::Arg { dst, .. }
++        | ROp::BindThisSloppy { reg: dst }
++        | ROp::TdzCheck { src: dst }
++        | ROp::InitLocalTdz { local: dst }
++        | ROp::IncLocal { local: dst, .. }
++        | ROp::LoadUpvalue { dst, .. }
++        | ROp::StoreUpvalue { src: dst, .. }
++        | ROp::StoreUpvalueChecked { src: dst, .. }
++        | ROp::LoadGlobal { dst, .. }
++        | ROp::StoreGlobal { src: dst, .. }
++        | ROp::LoadGlobalTypeof { dst, .. }
++        | ROp::BrTrue { src: dst, .. }
++        | ROp::BrFalse { src: dst, .. }
++        | ROp::BrFalsyKeep { src: dst, .. }
++        | ROp::BrTruthyKeep { src: dst, .. }
++        | ROp::BrNotNullishKeep { src: dst, .. }
++        | ROp::BrNullishUndef { reg: dst, .. }
++        | ROp::CmpBrK { a: dst, .. }
++        | ROp::CmpBrNil { a: dst, .. }
++        | ROp::Switch { a: dst, .. }
++        | ROp::TypeofBr { src: dst, .. }
++        | ROp::NewObject { dst }
++        | ROp::RequireObjectCoercible { src: dst }
++        | ROp::RequireCoercible { src: dst }
++        | ROp::Ret { src: dst } => f(dst),
++        ROp::AddK { dst, a, .. }
++        | ROp::ArithK { dst, a, .. }
++        | ROp::CmpK { dst, a, .. }
++        | ROp::CmpNil { dst, a, .. }
++        | ROp::GetProp { dst, obj: a, .. }
++        | ROp::DelProp { dst, obj: a, .. }
++        | ROp::NewArray { dst, at: a, .. }
++        | ROp::ConcatStrings { dst, at: a, .. } => {
++            f(dst);
++            f(a);
++        }
++        ROp::CmpBr { a, b, .. } => {
++            f(a);
++            f(b);
++        }
++        ROp::Add { dst, a, b }
++        | ROp::Arith { dst, a, b, .. }
++        | ROp::Cmp { dst, a, b, .. }
++        | ROp::InstanceOf { dst, a, b }
++        | ROp::GetElem {
++            dst,
++            obj: a,
++            key: b,
++        }
++        | ROp::DelElem {
++            dst,
++            obj: a,
++            key: b,
++        }
++        | ROp::HasProp {
++            dst,
++            key: a,
++            obj: b,
++        }
++        | ROp::SetProp {
++            dst,
++            obj: a,
++            src: b,
++            ..
++        } => {
++            f(dst);
++            f(a);
++            f(b);
++        }
++        ROp::SetElem { dst, obj, key, src } => {
++            f(dst);
++            f(obj);
++            f(key);
++            f(src);
++        }
++        ROp::Throw { src } => f(src),
++        ROp::ThrowConstAssign => {}
++        ROp::Call {
++            dst,
++            func,
++            this,
++            at,
++            ..
++        } => {
++            f(dst);
++            f(func);
++            f(this);
++            f(at);
++        }
++        ROp::CallRegs {
++            dst,
++            func,
++            this,
++            at,
++            args,
++            argc_this,
++        } => {
++            f(dst);
++            f(func);
++            f(this);
++            f(at);
++            for a in args.iter_mut().take((*argc_this & 0x7f) as usize) {
++                f(a);
++            }
++        }
++        ROp::New { dst, ctor, at, .. } => {
++            f(dst);
++            f(ctor);
++            f(at);
++        }
++        _ => return None,
++    }
++    Some(())
++}
++
++/// Visit every const-table index of an op.
++fn consts_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u32)) {
++    match op {
++        ROp::Const { idx: k, .. }
++        | ROp::AddK { konst: k, .. }
++        | ROp::ArithK { konst: k, .. }
++        | ROp::CmpK { konst: k, .. }
++        | ROp::CmpBrK { konst: k, .. }
++        | ROp::GetProp { name: k, .. }
++        | ROp::SetProp { name: k, .. }
++        | ROp::DelProp { name: k, .. }
++        | ROp::LoadGlobal { name: k, .. }
++        | ROp::StoreGlobal { name: k, .. }
++        | ROp::LoadGlobalTypeof { name: k, .. } => f(k),
++        _ => {}
++    }
++}
++
++/// Successor pcs of op `pc` (its fall-through and targets).
++fn succs(code: &[ROp], switches: &[SwitchTable], pc: usize, out: &mut Vec<usize>) {
++    out.clear();
++    let op = &code[pc];
++    if !ends_flow(op) || matches!(op, ROp::Switch { .. }) {
++        out.push(pc + 1);
++    }
++    if let ROp::Switch { table, .. } = op {
++        if let Some(t) = switches.get(*table as usize) {
++            out.extend(t.dense.iter().map(|a| a.target as usize));
++            out.extend(t.nums.iter().map(|(_, a)| a.target as usize));
++            out.extend(t.strs.iter().map(|(_, a)| a.target as usize));
++            out.push(t.default.target as usize);
++        }
++    }
++    if let Some(t) = rop_target_mut(&mut op.clone()) {
++        out.push(*t as usize);
++    }
++}
++
++/// How a function is copied: which blocks become a jump to the original
++/// call (`cut[pc]` at the block's first op), which ops are not copied
++/// (`dropped`: the rest of a cut block, and what nothing reaches), and the
++/// upvalues the copy reads.
++struct Copyable {
++    cut: Vec<bool>,
++    dropped: Vec<bool>,
++    used_ups: Vec<u32>,
++}
++
++fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
++    let plan = copyable(p)?;
++    let reg = p.reg.as_deref()?;
++    Some(Callee {
++        addr,
++        code: reg.code.clone(),
++        switches: reg.switches.to_vec(),
++        pos: reg.pos.clone(),
++        num_regs: reg.num_regs,
++        num_locals: p.num_locals,
++        ic_len: reg.ic.len(),
++        direct_args: reg.direct_args.as_deref().unwrap_or(&[]).to_vec(),
++        consts: p
++            .consts
++            .iter()
++            .map(|k| match k {
++                // A copy never makes closures: keep the table's shape only.
++                Const::Func(_) => Const::Undefined,
++                k => k.clone(),
++            })
++            .collect(),
++        upvalues: p.upvalues.clone(),
++        is_strict: p.is_strict,
++        plan,
++    })
++}
++
++fn copyable(p: &FuncProto) -> Option<Copyable> {
++    let reg = p.reg.as_deref()?;
++    if p.cells_live != 0
++        || p.uses_arguments
++        || p.has_rest
++        || !matches!(p.kind, FuncKind::Normal | FuncKind::Arrow)
++        || reg.code.len() > BODY_MAX
++        || !reg.kernel_resume.is_empty()
++        || reg.pos.len() != reg.code.len()
++    {
++        return None;
++    }
++    let code = &reg.code;
++    let n = code.len();
++    let mut used_ups = Vec::new();
++    for op in code {
++        regs_mut(&mut op.clone(), &mut |_| {})?;
++        if let ROp::LoadUpvalue { idx, .. }
++        | ROp::StoreUpvalue { idx, .. }
++        | ROp::StoreUpvalueChecked { idx, .. } = op
++        {
++            if !used_ups.contains(idx) {
++                used_ups.push(*idx);
++            }
++        }
++    }
++    let mut s = Vec::new();
++    // Block starts.
++    let mut start = vec![false; n + 1];
++    start[0] = true;
++    for pc in 0..n {
++        let branches = ends_flow(&code[pc]) || rop_target_mut(&mut code[pc].clone()).is_some();
++        succs(code, &reg.switches, pc, &mut s);
++        for &t in &s {
++            if t > n {
++                return None;
++            }
++            if branches {
++                start[t] = true;
++            }
++        }
++        if branches {
++            start[pc + 1] = true;
++        }
++    }
++    // Which ops some path from the entry reaches after an op with an effect
++    // (`seen[pc][1]`), and which a path reaches with none (`seen[pc][0]`).
++    let mut seen = vec![[false; 2]; n + 1];
++    let mut work = vec![(0usize, false)];
++    while let Some((pc, dirty)) = work.pop() {
++        if pc >= n || seen[pc][dirty as usize] {
++            continue;
++        }
++        seen[pc][dirty as usize] = true;
++        let d = dirty || !pure(&code[pc]);
++        succs(code, &reg.switches, pc, &mut s);
++        for &t in &s {
++            work.push((t, d));
++        }
++    }
++    // A block that calls or throws, reached only through ops without an
++    // effect, need not be copied: it becomes a jump to the original call.
++    let mut cut = vec![false; n];
++    for x in 0..n {
++        if !leaves_copy(&code[x]) || !(seen[x][0] || seen[x][1]) {
++            continue;
++        }
++        let b = (0..=x).rev().find(|&i| start[i]).unwrap_or(0);
++        if b != 0 && !seen[b][1] {
++            cut[b] = true;
++        }
++    }
++    // What still runs once the cuts jump away: everything else is dropped.
++    let mut live = vec![false; n];
++    let mut work = vec![0usize];
++    while let Some(pc) = work.pop() {
++        if pc >= n || live[pc] {
++            continue;
++        }
++        live[pc] = true;
++        if cut[pc] {
++            continue;
++        }
++        succs(code, &reg.switches, pc, &mut s);
++        work.extend_from_slice(&s);
++    }
++    Some(Copyable {
++        cut,
++        dropped: live.iter().map(|l| !l).collect(),
++        used_ups,
++    })
++}
++
++/// One call site to expand: where, and what the copy needs.
++struct Site {
++    /// The call op's pc.
++    pc: usize,
++    /// Index in the caller's [`RegProto::inlines`].
++    site: u32,
++    /// The call's callee register.
++    func: u16,
++    /// The copied body, its targets local (see `splice`).
++    body: Vec<ROp>,
++    pos: Vec<u32>,
++    /// The body's switch tables (in the caller's table list).
++    tables: std::ops::Range<usize>,
++}
++
++/// Rewrite `f`'s call sites (`chain.last()` is `f`'s own level).
++fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
++    let depth = chain.len() - 1;
++    let strict = f.is_strict;
++    let me = f as *const FuncProto as usize;
++    let mut up_of: Vec<Option<(usize, u32)>> = if depth == 0 {
++        Vec::new()
++    } else {
++        f.upvalues
++            .iter()
++            .map(|d| resolve(chain, depth - 1, *d))
++            .collect()
++    };
++    let num_locals = f.num_locals;
++    let consts = &mut f.consts;
++    let upvalues = &mut f.upvalues;
++    let Some(reg) = f.reg.as_mut().and_then(Rc::get_mut) else {
++        return;
++    };
++    if reg.pos.len() != reg.code.len() {
++        return;
++    }
++    let base = reg.num_regs;
++    let mut num_regs = base;
++    let mut ic_len = reg.ic.len();
++    let mut switches: Vec<SwitchTable> = std::mem::take(&mut reg.switches).into_vec();
++    let mut inlines: Vec<InlineSite> = Vec::new();
++    let mut inline_pos: Vec<(u32, u32)> = Vec::new();
++    let mut sites: Vec<Site> = Vec::new();
++    let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
++    for pc in 0..reg.code.len() {
++        // The argument registers; a dying temp is tagged `TAKE`.
++        let (dst, func, this, has_this, args): (u16, u16, u16, bool, Vec<u16>) = match &reg.code[pc]
++        {
++            ROp::Call {
++                dst,
++                func,
++                this,
++                at,
++                argc,
++                has_this,
++            } => (
++                *dst,
++                *func,
++                *this,
++                *has_this,
++                (*at..*at + *argc).map(|r| r | TAKE).collect(),
++            ),
++            ROp::CallRegs {
++                dst,
++                func,
++                this,
++                args,
++                argc_this,
++                ..
++            } => (
++                *dst,
++                *func,
++                *this,
++                argc_this & 0x80 != 0,
++                args[..(argc_this & 0x7f).min(3) as usize].to_vec(),
++            ),
++            _ => continue,
++        };
++        let fr = func & !TAKE;
++        // The op that loaded the callee: the nearest write of its register
++        // in the straight run before the call (a guess the guard checks).
++        // `lvl` is the level of the callee's parent.
++        let mut callee: Option<(Rc<Callee>, usize)> = None;
++        if u32::from(fr) < num_locals {
++            callee = chain[depth]
++                .locals
++                .get(&u32::from(fr))
++                .map(|p| (p.clone(), depth));
++        }
++        for back in (pc.saturating_sub(24)..pc).rev() {
++            if callee.is_some() {
++                break;
++            }
++            let op = &reg.code[back];
++            match op {
++                ROp::LoadUpvalue { dst, idx } if *dst == fr => {
++                    if let Some(&Some((l, c))) = up_of.get(*idx as usize) {
++                        callee = chain[l].cells.get(&c).map(|p| (p.clone(), l));
++                    }
++                    break;
++                }
++                ROp::LoadCell { dst, cell } if *dst == fr => {
++                    callee = chain[depth].cells.get(cell).map(|p| (p.clone(), depth));
++                    break;
++                }
++                ROp::LoadGlobal { dst, name, .. } if *dst == fr => {
++                    if let Some(Const::String(s)) = consts.get(*name as usize) {
++                        callee = chain[0].globals.get(s.as_str()).map(|p| (p.clone(), 0));
++                    }
++                    break;
++                }
++                _ => {}
++            }
++            if ends_flow(op) || rop_target_mut(&mut op.clone()).is_some() {
++                break;
++            }
++            let mut touches = false;
++            if regs_mut(&mut op.clone(), &mut |r| touches |= *r & !TAKE == fr).is_none() {
++                break;
++            }
++            if touches {
++                break;
++            }
++        }
++        let Some((cp, lvl)) = callee else { continue };
++        if cp.is_strict != strict {
++            continue;
++        }
++        // A copy keeps its function alive: none may hold itself.
++        if cp.addr == me || unit.reaches(cp.addr, me) {
++            continue;
++        }
++        let cbase = base;
++        let top = cbase as usize + cp.num_regs as usize;
++        if top > REG_WINDOW || top >= TAKE as usize {
++            continue;
++        }
++        // The callee's upvalues, read through the caller's (or, for a
++        // callee declared in the caller, the caller's own cells); one the
++        // caller lacks is added to it when its parent can supply it.
++        let mut ups: Vec<(u32, u32)> = Vec::new();
++        let mut added: Vec<(UpvalueSource, (usize, u32))> = Vec::new();
++        let mut ok = true;
++        for &i in &cp.plan.used_ups {
++            let Some(w) = cp
++                .upvalues
++                .get(i as usize)
++                .and_then(|d| resolve(chain, lvl, *d))
++            else {
++                ok = false;
++                break;
++            };
++            if w.0 == depth {
++                ups.push((i, UP_CELL | w.1));
++                continue;
++            }
++            if let Some(k) = up_of.iter().position(|u| *u == Some(w)) {
++                ups.push((i, k as u32));
++                continue;
++            }
++            if let Some(k) = added.iter().position(|a| a.1 == w) {
++                ups.push((i, (up_of.len() + k) as u32));
++                continue;
++            }
++            let src = if depth == 0 || w.0 >= depth {
++                None
++            } else if w.0 == depth - 1 {
++                Some(UpvalueSource::ParentCell(w.1))
++            } else {
++                chain[depth - 1]
++                    .upvalues
++                    .iter()
++                    .position(|u| resolve(chain, depth - 2, *u) == Some(w))
++                    .map(|u| UpvalueSource::ParentUpvalue(u as u32))
++            };
++            match src {
++                Some(d) => {
++                    ups.push((i, (up_of.len() + added.len()) as u32));
++                    added.push((d, w));
++                }
++                None => {
++                    ok = false;
++                    break;
++                }
++            }
++        }
++        if !ok {
++            continue;
++        }
++        for (d, w) in added {
++            upvalues.push(d);
++            up_of.push(Some(w));
++        }
++        let site = inlines.len() as u32;
++        let plan = &cp.plan;
++        let has_cut = plan.cut.iter().any(|&c| c);
++        let m = |r: u16| (cbase + (r & !TAKE)) | (r & TAKE);
++        // An argument moves out of a dying temp only when the copy reads it
++        // once (a leading argument load) and no cut may re-run the call.
++        let arg_reg = |i: usize| -> Option<u16> {
++            let take = !has_cut && i < cp.direct_args.len();
++            args.get(i).map(|&a| if take { a } else { a & !TAKE })
++        };
++        let this_reg = has_this.then_some(this & !TAKE);
++        let code = &cp.code;
++        let n = code.len();
++        let mut body: Vec<ROp> = Vec::new();
++        let mut bpos: Vec<u32> = Vec::new();
++        let mut at: Vec<u32> = vec![0; n + 1];
++        let mark = |inline_pos: &mut Vec<(u32, u32)>, cpc: usize| -> u32 {
++            let cpos = cp.pos.get(cpc).copied().unwrap_or(NO_POS);
++            inline_pos.push((site, cpos));
++            INLINE_POS | (inline_pos.len() as u32 - 1)
++        };
++        // The callee's own variables start `undefined`, as in a fresh
++        // frame, except parameters bound by the leading argument loads.
++        for l in 0..cp.num_locals.min(cp.num_regs as u32) as u16 {
++            if !cp.direct_args.contains(&l) {
++                body.push(ROp::Undef { dst: m(l) });
++                bpos.push(mark(&mut inline_pos, 0));
++            }
++        }
++        let mut tables: Vec<SwitchTable> = Vec::new();
++        let mut konst = |k: u32, consts: &mut Vec<Const>| -> u32 {
++            *const_map.entry((cp.addr, k)).or_insert_with(|| {
++                consts.push(cp.consts[k as usize].clone());
++                consts.len() as u32 - 1
++            })
++        };
++        for cpc in 0..n {
++            at[cpc] = body.len() as u32;
++            if plan.dropped[cpc] {
++                continue;
++            }
++            let p = mark(&mut inline_pos, cpc);
++            if plan.cut[cpc] {
++                body.push(ROp::InlineRet {
++                    dst: m(0),
++                    src: m(0),
++                    target: FALLBACK,
++                });
++                bpos.push(p);
++                continue;
++            }
++            let mut op = code[cpc].clone();
++            let mut emit = |body: &mut Vec<ROp>, op: ROp| {
++                body.push(op);
++                bpos.push(p);
++            };
++            match op {
++                ROp::Charge => {}
++                ROp::Arg { dst, idx } => match arg_reg(idx as usize) {
++                    Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
++                    None => emit(&mut body, ROp::Undef { dst: m(dst) }),
++                },
++                ROp::This { dst } => match this_reg {
++                    Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
++                    None => emit(&mut body, ROp::Undef { dst: m(dst) }),
++                },
++                ROp::NewTarget { dst } => emit(&mut body, ROp::Undef { dst: m(dst) }),
++                ROp::Ret { src } => emit(
++                    &mut body,
++                    ROp::InlineRet {
++                        dst,
++                        src: m(src),
++                        target: CONT,
++                    },
++                ),
++                ROp::RetUndef | ROp::RetCompletion => {
++                    emit(&mut body, ROp::Undef { dst });
++                    emit(
++                        &mut body,
++                        ROp::InlineRet {
++                            dst,
++                            src: dst,
++                            target: CONT,
++                        },
++                    );
++                }
++                _ => {
++                    regs_mut(&mut op, &mut |r| *r = m(*r)).expect("copyable op");
++                    consts_mut(&mut op, &mut |k| *k = konst(*k, consts));
++                    let up = |idx: u32| ups.iter().find(|u| u.0 == idx).expect("mapped").1;
++                    op = match op {
++                        ROp::LoadUpvalue { dst, idx } => match up(idx) {
++                            c if c & UP_CELL != 0 => ROp::LoadCell {
++                                dst,
++                                cell: c & !UP_CELL,
++                            },
++                            idx => ROp::LoadUpvalue { dst, idx },
++                        },
++                        ROp::StoreUpvalue { idx, src } => match up(idx) {
++                            c if c & UP_CELL != 0 => ROp::StoreCell {
++                                cell: c & !UP_CELL,
++                                src,
++                            },
++                            idx => ROp::StoreUpvalue { idx, src },
++                        },
++                        ROp::StoreUpvalueChecked { idx, src } => match up(idx) {
++                            c if c & UP_CELL != 0 => ROp::StoreCellChecked {
++                                cell: c & !UP_CELL,
++                                src,
++                            },
++                            idx => ROp::StoreUpvalueChecked { idx, src },
++                        },
++                        op => op,
++                    };
++                    match &mut op {
++                        ROp::GetProp { ic, .. }
++                        | ROp::SetProp { ic, .. }
++                        | ROp::LoadGlobal { ic, .. } => {
++                            *ic += ic_len as u32;
++                        }
++                        ROp::Switch { table, .. } => {
++                            let mut t = cp.switches[*table as usize].clone();
++                            for (k, _) in t.strs.iter_mut() {
++                                *k = konst(*k, consts);
++                            }
++                            *table = (switches.len() + tables.len()) as u32;
++                            tables.push(t);
++                        }
++                        _ => {}
++                    }
++                    emit(&mut body, op);
++                }
++            }
++        }
++        at[n] = body.len() as u32;
++        // Local targets: callee pcs to body indices.
++        for op in &mut body {
++            if let Some(t) = rop_target_mut(op) {
++                if *t != FALLBACK && *t != CONT {
++                    *t = at[*t as usize];
++                }
++            }
++        }
++        for t in &mut tables {
++            for arm in arms_mut(t) {
++                arm.target = at[arm.target as usize];
++                // Copies carry no budget units (a budgeted run never enters).
++                arm.units = 0;
++            }
++        }
++        let first_table = switches.len();
++        switches.extend(tables);
++        ic_len += cp.ic_len;
++        num_regs = num_regs.max(top as u16);
++        unit.edges.entry(me).or_default().push(cp.addr);
++        inlines.push(InlineSite {
++            addr: cp.addr,
++            proto: std::cell::OnceCell::new(),
++            ups: ups.into_boxed_slice(),
++            call_pos: reg.pos[pc],
++        });
++        sites.push(Site {
++            pc,
++            site,
++            func,
++            body,
++            pos: bpos,
++            tables: first_table..switches.len(),
++        });
++    }
++    if sites.is_empty() {
++        reg.switches = switches.into_boxed_slice();
++        return;
++    }
++    splice(reg, sites, &mut switches);
++    reg.switches = switches.into_boxed_slice();
++    reg.num_regs = num_regs;
++    reg.ic = (0..ic_len)
++        .map(|_| crate::bytecode::IcEntry::new())
++        .collect();
++    reg.inlines = inlines.into_boxed_slice();
++    reg.inline_pos = inline_pos.into_boxed_slice();
++}
++
++/// A local target meaning the original call op.
++const FALLBACK: u32 = u32::MAX - 1;
++/// A local target meaning the op after the original call.
++const CONT: u32 = u32::MAX;
++
++fn arms_mut(t: &mut SwitchTable) -> impl Iterator<Item = &mut crate::reg::SwitchArm> {
++    t.dense
++        .iter_mut()
++        .chain(t.nums.iter_mut().map(|(_, a)| a))
++        .chain(t.strs.iter_mut().map(|(_, a)| a))
++        .chain(std::iter::once(&mut t.default))
++}
++
++/// Put each site's guard and body in front of its call op, and move every
++/// original target to where its op went.
++fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
++    let old = std::mem::take(&mut reg.code);
++    let old_costs = std::mem::take(&mut reg.costs);
++    let old_pos = std::mem::take(&mut reg.pos);
++    let n = old.len();
++    let first_site_table = sites.first().map_or(switches.len(), |s| s.tables.start);
++    let mut map = vec![0u32; n + 1];
++    let mut out: Vec<ROp> =
++        Vec::with_capacity(n + sites.iter().map(|s| s.body.len() + 1).sum::<usize>());
++    let mut costs: Vec<u32> = Vec::with_capacity(out.capacity());
++    let mut pos: Vec<u32> = Vec::with_capacity(out.capacity());
++    let mut orig: Vec<bool> = Vec::with_capacity(out.capacity());
++    let mut sites = sites.into_iter().peekable();
++    for (pc, op) in old.into_iter().enumerate() {
++        map[pc] = out.len() as u32;
++        if sites.peek().is_some_and(|s| s.pc == pc) {
++            let s = sites.next().expect("peeked");
++            let start = out.len() as u32 + 1;
++            let call = start + s.body.len() as u32;
++            out.push(ROp::InlineCall {
++                func: s.func,
++                site: s.site,
++                fail: call,
++            });
++            costs.push(0);
++            pos.push(old_pos[pc]);
++            orig.push(false);
++            for (mut bop, p) in s.body.into_iter().zip(s.pos) {
++                if let Some(t) = rop_target_mut(&mut bop) {
++                    *t = match *t {
++                        FALLBACK => call,
++                        CONT => call + 1,
++                        local => start + local,
++                    };
++                }
++                out.push(bop);
++                costs.push(0);
++                pos.push(p);
++                orig.push(false);
++            }
++            for t in &mut switches[s.tables] {
++                for arm in arms_mut(t) {
++                    arm.target += start;
++                }
++            }
++        }
++        out.push(op);
++        costs.push(old_costs[pc]);
++        pos.push(old_pos[pc]);
++        orig.push(true);
++    }
++    map[n] = out.len() as u32;
++    for (op, _) in out.iter_mut().zip(&orig).filter(|(_, o)| **o) {
++        if let ROp::PushTryHandler { catch, finally, .. } = op {
++            if *catch != u32::MAX {
++                *catch = map[*catch as usize];
++            }
++            if *finally != u32::MAX {
++                *finally = map[*finally as usize];
++            }
++            continue;
++        }
++        if let Some(t) = rop_target_mut(op) {
++            *t = map[*t as usize];
++        }
++    }
++    for (_, rpc) in reg.kernel_resume.iter_mut() {
++        *rpc = map[*rpc as usize];
++    }
++    for t in &mut switches[..first_site_table] {
++        for arm in arms_mut(t) {
++            arm.target = map[arm.target as usize];
++        }
++    }
++    reg.code = out;
++    reg.costs = costs.into_boxed_slice();
++    reg.pos = pos.into_boxed_slice();
++}
+diff --git a/crates/chidori-js/src/lib.rs b/crates/chidori-js/src/lib.rs
+index 9801b51..aefaa18 100644
+--- a/crates/chidori-js/src/lib.rs
++++ b/crates/chidori-js/src/lib.rs
+@@ -36,6 +36,7 @@ pub mod generator;
+ pub mod host;
+ mod ic;
+ pub mod image;
++pub mod inline;
+ pub mod iter;
+ /// Cranelift baseline JIT for the typed kernel tier; present only under the
+ /// opt-in `jit` feature (see docs/cranelift-jit.md and the lint note above).
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 0667ad8..2771eee 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -195,8 +195,42 @@ pub struct RegProto {
+     pub kernel_resume: Box<[(u32, u32)]>,
+     /// Jump tables of the [`ROp::Switch`] ops, indexed by the op's `table`.
+     pub switches: Box<[SwitchTable]>,
++    /// The calls expanded in place by inline.rs, indexed by the `site` of
++    /// their [`ROp::InlineCall`]. Not kept in the compiled-code cache: a
++    /// program read back from it has none, and each `InlineCall` then always
++    /// takes its call.
++    #[serde(skip)]
++    pub inlines: Box<[InlineSite]>,
++    /// Where an op of an expanded body stands in the function it was copied
++    /// from: the [`RegProto::pos`] entry of such an op is
++    /// `INLINE_POS | k`, and entry `k` here is `(site, position in the
++    /// callee)` ([`NO_POS`] for none). A throw there reports the callee's
++    /// frame at that position, then this one at the call.
++    #[serde(skip)]
++    pub inline_pos: Box<[(u32, u32)]>,
+ }
+ 
++/// One call expanded in place ([`RegProto::inlines`]).
++#[derive(Debug)]
++pub struct InlineSite {
++    /// The address of the function whose body was copied, while the unit
++    /// is being rewritten.
++    pub addr: usize,
++    /// That function (set once the whole unit is rewritten).
++    pub proto: std::cell::OnceCell<std::rc::Rc<crate::bytecode::FuncProto>>,
++    /// `(callee upvalue, caller upvalue)`: the captured variables the copy
++    /// reads through the caller's upvalue of the same variable. The guard
++    /// checks each pair holds the same cell.
++    pub ups: Box<[(u32, u32)]>,
++    /// The position of the original call.
++    pub call_pos: u32,
++}
++
++/// Marks a [`RegProto::pos`] entry of an expanded body's op.
++pub const INLINE_POS: u32 = 0x8000_0000;
++/// No position (in [`RegProto::inline_pos`]).
++pub const NO_POS: u32 = u32::MAX;
++
+ /// Where one outcome of a [`ROp::Switch`] goes, and what it costs.
+ #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+ pub struct SwitchArm {
+@@ -214,7 +248,7 @@ pub struct SwitchArm {
+ /// value of the constant's own type, so numbers and strings are looked up
+ /// separately; among equal constants the earliest compare wins, as it
+ /// would in the run.
+-#[derive(serde::Serialize, serde::Deserialize, Debug)]
++#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
+ pub struct SwitchTable {
+     /// `dense[v]` is the outcome for the integer `v` (`0` covers `-0` too:
+     /// they are strictly equal). A `v` that is no case holds `default`.
+@@ -806,6 +840,24 @@ pub enum ROp {
+         ctor: u16,
+         args: u16,
+     },
++    /// The head of a call expanded in place (inline.rs): when `regs[func]`
++    /// is a closure of the function [`RegProto::inlines`]`[site]` names,
++    /// sharing the captured variables the copy reads, the copied body that
++    /// follows runs as the call, one call level deep; otherwise (and always
++    /// under an op budget) this goes to `fail`, the original call op.
++    InlineCall {
++        func: u16,
++        site: u32,
++        fail: u32,
++    },
++    /// The return of a body expanded by [`ROp::InlineCall`]: leave the call
++    /// level it entered, put `regs[src]` in the call's destination `dst`,
++    /// and go on at `target`, the op after the original call.
++    InlineRet {
++        dst: u16,
++        src: u16,
++        target: u32,
++    },
+     Ret {
+         src: u16,
+     },
+@@ -1737,6 +1789,8 @@ pub fn regify(
+         ic,
+         pos: rpos.into_boxed_slice(),
+         kernel_resume: kernel_resume.into_boxed_slice(),
++        inlines: Box::new([]),
++        inline_pos: Box::new([]),
+     })
+ }
+ 
+@@ -2097,7 +2151,7 @@ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u1
+     (min_target as usize >= k).then(|| dsts.into_boxed_slice())
+ }
+ 
+-fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
++pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+     match op {
+         ROp::Jmp { target }
+         | ROp::BrTrue { target, .. }
+@@ -2111,6 +2165,8 @@ fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+         | ROp::CmpBrNil { target, .. }
+         | ROp::CmpBrCellK { target, .. }
+         | ROp::TypeofBr { target, .. }
++        | ROp::InlineCall { fail: target, .. }
++        | ROp::InlineRet { target, .. }
+         | ROp::CompletionJump { target, .. } => Some(target),
+         _ => None,
+     }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 5dcb218..42a4f23 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1962,3 +1962,125 @@ fn finished_calls_keep_no_closure_alive() {
+         "{v:?}"
+     );
+ }
++
++/// A call of a small function declared in an enclosing scope runs a copy
++/// of the callee's code in the caller (inline.rs) behind a guard. Every
++/// part of what the call shows stays: a binding that later holds another
++/// function, two closures of one declaration over different variables,
++/// `this` in sloppy and strict code, missing and extra arguments, writes to
++/// captured variables, a binding in its TDZ, a getter, throws from the
++/// callee and from what it calls (message and stack), a callee that calls,
++/// and a `switch`. Both tiers agree, under every op budget too.
++#[test]
++fn inlined_calls_keep_call_semantics() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var k = 1, count = 0;
++            function inc(x) { count++; return x + k; }
++            function add(a, b) { return a + b; }
++            function pick(s) { switch (s) { case "a": return 1; case "b": return 2; case "c": return 3; default: return 0; } }
++            function guard(a) { if (a === null) throw new Error("bad " + a); return a; }
++            function px(o) { return o.x; }
++            function sl() { return typeof this; }
++            function tdz() { return late; }
++            function twice(x) { return inc(inc(x)); }
++            function user(n) {
++                var s = 0;
++                for (var i = 0; i < n; i++) {
++                    s += inc(i) + add(i, 1, 2) + pick("abcd"[i % 4]) + guard(i) + px({ x: i }) + twice(i);
++                    if (add(i) !== add(i)) s += 1000;
++                }
++                return s;
++            }
++            out.push(user(30), count, sl());
++            var other = function (x) { return -x; };
++            inc = other;
++            out.push(user(3), count);
++            var msg = "";
++            function catcher() {
++                try { guard(null); } catch (e) { msg += e.message + "|" + /at guard/.test(e.stack) + "|"; }
++                try { px(null); } catch (e) { msg += (e instanceof TypeError) + "|" + /at px/.test(e.stack) + "|"; }
++                var g = { get x() { throw new Error("getter"); } };
++                try { px(g); } catch (e) { msg += /at get x[\s\S]*at px/.test(e.stack) + "|"; }
++                try { tdz(); } catch (e) { msg += (e instanceof ReferenceError) + "|"; }
++            }
++            for (var i = 0; i < 3; i++) catcher();
++            let late = 5;
++            out.push(msg, tdz());
++            function mk(v) {
++                function get(o) { return o === v; }
++                function use(o) { return get(o); }
++                return use;
++            }
++            var u1 = mk(1), u2 = mk(2), hits = 0;
++            for (var i = 0; i < 20; i++) hits += u1(1) + u2(1) * 10 + u2(2) * 100;
++            out.push(hits);
++        })();
++        (function () {
++            "use strict";
++            function st() { return typeof this; }
++            function call() { return st(); }
++            out.push(call(), call());
++        })();
++        console.log(out.join(" "));
++    "#;
++    assert!(
++        reg_ops(src)
++            .iter()
++            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
++        "nothing was inlined"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["32340 90 object 3018 90 bad null|true|true|true|true|true|bad null|true|true|true|true|true|bad null|true|true|true|true|true| 5 2020 undefined undefined"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(23).chain(total - 3..=total + 2) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
++
++/// Recursion that passes through a call expanded in place reaches the
++/// call-depth limit at exactly the depth it does on the stack tier: the
++/// copy enters a call level as the call would.
++#[test]
++fn inlined_calls_count_toward_the_depth_limit() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var depth = 0;
++            function down(n) { depth = n; return step(n); }
++            function step(n) { return down(n + 1); }
++            function leaf(n) { return n; }
++            function lean(n) { depth = n; return leaf(n) === -1 ? 0 : lean(leaf(n) + 1); }
++            [down, lean].forEach(function (f) {
++                try { f(0); } catch (e) { out.push(e instanceof RangeError, depth); }
++            });
++        })();
++        console.log(out.join(" "));
++    "#;
++    let src = src.to_string();
++    let got = std::thread::Builder::new()
++        .stack_size(256 << 20)
++        .spawn(move || {
++            let [stack, reg] = both_tiers(&src);
++            (run_budgeted(&stack, None), run_budgeted(&reg, None))
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++    assert_eq!(got.0, got.1);
++    assert!(got.0 .0[0].starts_with("true "), "{got:?}");
++}
+-- 
+2.43.0
+
