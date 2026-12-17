@@ -76,10 +76,22 @@
 //! own `unsafe` blocks.
 //!
 //! Harnesses as verified (Kani 0.68, CBMC 6.11, one at a time on four
-//! shared cores; the any-length ones with `--no-assertion-reach-checks`),
-//! with solver time:
+//! shared cores, with `--no-assertion-reach-checks`), with verification
+//! time. For code of any length:
 //!
-//! TIMINGS
+//! - decoder lemmas, `check::proofs::decode_agrees_with_model` 3.5
+//!   minutes and `a64::proofs::decode_agrees_with_model` 40 seconds;
+//! - the unit-level step, `any_length_flow_x86_{plain,spend,jcc,jmp}`
+//!   3.5, 11, 20 and 11.5 minutes, and
+//!   `any_length_flow_a64_{plain,spend,jcc,jmp}` 2.5, 7, 11 and 7
+//!   minutes (the step harnesses use the kissat solver).
+//!
+//! Bounded: `rules_pass_certify` 10 minutes (16 bytes) and 8 minutes (16
+//! words, kissat); the end-to-end cross-checks
+//! `step_keeps_invariant_and_lowers_rank` 4 minutes (16 bytes),
+//! `unit_keeps_invariant_and_lowers_rank` 12 minutes (16 words), and
+//! `accepted_code_is_safe` 3 minutes (7 words, budget 2). The largest
+//! needs about 11 GB.
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CheckError {
@@ -859,10 +871,12 @@ pub(crate) mod sparse {
 ///   checks the same. This is about what the checker accepts, not about
 ///   safety, which needs only the second stage.
 /// - `step_keeps_invariant_and_lowers_rank`: an independent bounded
-///   cross-check, end to end on EVERY buffer of up to `BYTES` bytes,
-///   against the byte-level model with its own invariant and rank. It
-///   also shows the checker cannot panic on any such buffer, accepted or
-///   not.
+///   cross-check, end to end on EVERY buffer of up to `BYTES` bytes that
+///   the first stage accepts (with `rules_pass_certify`, every buffer the
+///   checker accepts), against the byte-level model with its own invariant
+///   and rank. It also shows the first stage cannot panic on any such
+///   buffer, accepted or not; `rules_pass_certify` shows the same of the
+///   second stage.
 ///
 /// What the theorem still assumes: that [`model`] says what the bytes do
 /// on the processor (cross-checked against real execution by
@@ -872,7 +886,7 @@ pub(crate) mod sparse {
 mod proofs {
     use super::model::{invariant, is_start, rank, step, Machine, Step};
     use super::sparse::{Oracle, Sparse};
-    use super::{certified, certified_unit, check_bytes, decode, rules, Buf, Kind, Mark, MAX_LEN};
+    use super::{certified, certified_unit, decode, rules, Buf, Kind, Mark, MAX_LEN};
 
     const BYTES: usize = 16;
 
@@ -881,7 +895,10 @@ mod proofs {
     /// bound keeps `offset + displacement` inside `i64`.
     pub(crate) const MAX_LEN_PROVED: usize = 1 << 62;
 
-    /// Any accepted buffer, with the checker's marks.
+    /// Any buffer the first stage accepts, with its marks. Up to `BYTES`
+    /// bytes this is any buffer [`check_bytes`] accepts, since there the
+    /// second stage accepts whatever the first does (`rules_pass_certify`);
+    /// running both stages here does not fit in memory.
     fn accepted() -> ([u8; BYTES], usize, usize, [Mark; BYTES]) {
         let code: [u8; BYTES] = kani::any();
         let len: usize = kani::any();
@@ -889,7 +906,7 @@ mod proofs {
         let slots: usize = kani::any();
         let mut marks = [Mark::Inside; BYTES];
         let mut insns = [(0, Kind::Plain); BYTES];
-        let ok = check_bytes(&code[..len], slots, &mut marks[..len], &mut insns[..len]).is_ok();
+        let ok = rules(&code[..len], slots, &mut marks[..len], &mut insns[..len]).is_ok();
         kani::assume(ok);
         (code, len, slots, marks)
     }

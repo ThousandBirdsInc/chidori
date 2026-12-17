@@ -600,14 +600,17 @@ pub(crate) mod model {
 /// units of up to five words.
 ///
 /// - `rules_pass_certify`: the checker's second stage accepts whatever its
-///   first stage does, on EVERY sequence of up to `WORDS` words.
+///   first stage does, on EVERY sequence of up to `WORDS` words; for long
+///   sequences the randomized test `long_random_code_is_safe_on_the_model`
+///   checks the same.
 /// - `unit_keeps_invariant_and_lowers_rank`: an independent bounded
 ///   cross-check, end to end on EVERY sequence of up to `WORDS` words
 ///   against the word-level model with its own invariant and rank. It also
 ///   shows the checker cannot panic on any such sequence.
 /// - `accepted_code_is_safe`: an older, independent cross-check that does
-///   unroll: whole executions from word 0, for up to `RUN_WORDS` words, a
-///   window of up to 3 slots and a budget up to `RUN_BUDGET`.
+///   unroll: whole executions from word 0, for up to `RUN_WORDS` words
+///   that the first stage accepts, a window of up to 3 slots and a budget
+///   up to `RUN_BUDGET`.
 ///
 /// Not covered: that the words mean what the model says (see
 /// `tests/a64.rs`; not run on arm64 hardware); the loader. Float values
@@ -682,8 +685,10 @@ mod proofs {
     }
 
     /// The checker's second stage accepts whatever its first stage does.
+    /// (The default solver runs out of memory here; kissat does not.)
     #[kani::proof]
     #[kani::unwind(18)]
+    #[kani::solver(kissat)]
     fn rules_pass_certify() {
         let words: [u32; WORDS] = kani::any();
         let len: usize = kani::any();
@@ -810,7 +815,10 @@ mod proofs {
         let mut marks = [Mark::Inside; RUN_WORDS];
         let mut units = [(0, Kind::Plain); RUN_WORDS];
         let words = &words[..len];
-        if check_words(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
+        // The first stage only: up to `WORDS` words the second accepts
+        // whatever it does (`rules_pass_certify`), and both together do not
+        // fit in memory here.
+        if rules(words, slots, &mut marks[..len], &mut units[..len]).is_ok() {
             assert!(safe(words, slots, budget));
         }
     }
