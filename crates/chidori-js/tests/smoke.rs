@@ -1713,3 +1713,113 @@ fn locals_with_disjoint_lifetimes_share_slots() {
         );
     }
 }
+
+/// What a call of a small, hot callee must keep however the call is made
+/// (the ground a call-inlining or frameless "leaf" path stands on): a call
+/// site whose callee changes after many calls of one function, `this` in
+/// sloppy and strict callees, the callee's own upvalues (not the
+/// caller's), a cell the callee reads changing between calls, a binding
+/// still in its TDZ, a getter met by a tiny reader, a throw inside a tiny
+/// callee with its stack, and `new` of a tiny function. The same on both
+/// tiers, and under every op budget.
+#[test]
+fn small_hot_callees_keep_call_semantics() {
+    let src = r#"
+        var out = [];
+        function mk(k) { return function get(o) { return o === k ? "k" : o.v; }; }
+        var g1 = mk(1), g2 = mk(2);
+        var site = function (f, o) { return f(o); };
+        var acc = "";
+        for (var i = 0; i < 40; i++) acc += site(g1, { v: i % 3 });
+        acc += site(g1, 1) + site(g2, 1) + site(g2, 2);
+        acc += site(function (o) { return "other" + o.v; }, { v: 7 });
+        out.push(acc);
+        function sloppy() { return typeof this; }
+        function strict() { "use strict"; return typeof this; }
+        var t = "";
+        for (var i = 0; i < 20; i++) t = sloppy() + strict() + sloppy.call(1) + strict.call(1);
+        out.push(t);
+        var cell = 1;
+        function readCell() { return cell; }
+        var s = 0;
+        for (var i = 0; i < 30; i++) { s += readCell(); if (i === 10) cell = 100; }
+        out.push(s);
+        function tdz() { return late; }
+        var r;
+        try { tdz(); } catch (e) { r = e instanceof ReferenceError; }
+        let late = 5;
+        out.push(r, tdz());
+        function px(o) { return o.x; }
+        var plain = { x: 1 }, n = 0;
+        for (var i = 0; i < 30; i++) n += px(plain);
+        var calls = 0;
+        var getter = { get x() { calls++; return 10; } };
+        n += px(getter);
+        out.push(n, calls);
+        function guard(a) { if (a === null) throw new Error("bad " + a); return a; }
+        var g = 0;
+        for (var i = 0; i < 30; i++) g += guard(i);
+        var msg;
+        try { guard(null); } catch (e) { msg = e.message + "|" + /guard/.test(e.stack); }
+        try { px(null); } catch (e) { msg += "|" + (e instanceof TypeError); }
+        out.push(g, msg);
+        function K(a) { this.a = a; }
+        var made = 0;
+        for (var i = 0; i < 30; i++) made += new K(i).a;
+        out.push(made, K(1), typeof K.call({}, 2));
+        console.log(out.join(" "));
+    "#;
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        [
+            "0120120120120120120120120120120120120120kundefinedkother7 objectundefinedobjectnumber 1911 true 5 40 1 435 bad null|true|true 435  undefined"
+        ],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(7).chain(total - 3..=total + 2) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// Recursion through a tiny function reaches the call-depth limit as a
+/// RangeError at the same depth whether the recursion is direct, through
+/// a call site that also calls other small functions, or inside a callback
+/// of a built-in, and the engine calls normally afterwards.
+#[test]
+fn tiny_recursion_reaches_the_depth_limit() {
+    let src = r#"
+        var depth = 0;
+        function down(n) { depth = n; return n === -1 ? 0 : down(n + 1); }
+        function id(x) { return x; }
+        function mixed(n) { depth = n; return id(n) === -1 ? 0 : mixed(id(n) + 1); }
+        var res = [];
+        [down, mixed].forEach(function (f) {
+            var e;
+            try { f(0); } catch (err) { e = err instanceof RangeError; }
+            res.push(e, depth > 100);
+        });
+        var d1, d2;
+        try { down(0); } catch (e) { d1 = depth; }
+        try { down(0); } catch (e) { d2 = depth; }
+        res.push(d1 === d2, id(3));
+        res.join(",")
+    "#;
+    let got = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || run(src))
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got, "true,true,true,true,true,3");
+}
