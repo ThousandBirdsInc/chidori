@@ -148,6 +148,21 @@ fn inline_ups_match(
     })
 }
 
+/// Whether position entry `p` is an op of the copy expanded at `site`, or of
+/// a copy expanded inside it.
+fn inline_pos_within(reg: &crate::reg::RegProto, mut p: Option<u32>, site: u32) -> bool {
+    while let Some(q) = p.filter(|&q| q != crate::reg::NO_POS && q & crate::reg::INLINE_POS != 0) {
+        let Some(&(t, _)) = reg.inline_pos.get((q & !crate::reg::INLINE_POS) as usize) else {
+            return false;
+        };
+        if t == site {
+            return true;
+        }
+        p = reg.inlines.get(t as usize).map(|s| s.call_pos);
+    }
+    false
+}
+
 /// Peek a call op's callee: the Rust closure when it is a native function.
 #[inline]
 fn peek_native(v: &Value) -> Option<NativeFn> {
@@ -7621,6 +7636,14 @@ impl Vm {
         while p != crate::reg::NO_POS && p & crate::reg::INLINE_POS != 0 {
             let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
             let s = reg.inlines.get(site as usize)?;
+            // A handler the copy pushed catches it: the call goes on.
+            if let (Completion::Throw(_), Some(c)) =
+                (comp, frame.handlers.last().and_then(|h| h.catch_ip))
+            {
+                if inline_pos_within(reg, reg.pos.get(c as usize).copied(), site) {
+                    return Some(p);
+                }
+            }
             self.call_depth -= 1;
             if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
                 let at = (cpos != crate::reg::NO_POS).then_some(cpos);

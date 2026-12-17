@@ -44,7 +44,16 @@
 //!   `undefined`), `Arg i` the call's `i`th argument register (or
 //!   `undefined`); a sloppy callee still binds `this` with its own
 //!   `BindThisSloppy`. Callees that use `arguments`, rest parameters,
-//!   cells, closures, handlers, loop kernels or suspension are not copied.
+//!   cells, closures, `finally`, loop kernels or suspension are not copied.
+//! * Captured variables: the copy reads them through the caller's
+//!   upvalues (or its own cells); a caller that does not capture one comes
+//!   to, as does each function between it and the variable's scope.
+//! * `try`/`catch`: the copy pushes its handlers on the caller's frame
+//!   (their slots placed in the copy's registers); a return pops those the
+//!   callee had pushed, and a throw one of them catches stays in the call
+//!   (`Vm::leave_inline` leaves a copy only for a handler outside it).
+//!   Every handler a copy pushes is gone when it is done, so a caller on
+//!   the lean path still leaves with none (`Vm::recycle_lean_frame`).
 //! * Strictness: only a callee as strict as the caller is copied (the ops
 //!   take their mode from the frame's function).
 //! * Throws: a copied op's position entry is marked (`reg::INLINE_POS`)
@@ -94,6 +103,7 @@ struct Callee {
     ic_len: usize,
     direct_args: Vec<u16>,
     consts: Vec<Const>,
+    obj_tpls: Vec<Rc<crate::bytecode::ObjTemplate>>,
     upvalues: Vec<UpvalueSource>,
     is_strict: bool,
     plan: Copyable,
@@ -102,7 +112,8 @@ struct Callee {
 /// What a function enclosing the one being rewritten (or that function
 /// itself, last) tells about its variables.
 struct Level {
-    /// The function's upvalue descriptors (relative to its parent level).
+    /// The function's upvalue descriptors (relative to its parent level),
+    /// with those the rewrite adds (written back once it is done).
     upvalues: Vec<UpvalueSource>,
     /// Cells holding a hoisted function declaration worth copying.
     cells: HashMap<u32, Rc<Callee>>,
@@ -233,7 +244,30 @@ fn visit(f: &mut FuncProto, chain: &mut Vec<Level>, unit: &mut Unit) {
             }
         }
     }
-    chain.pop();
+    // The upvalues copies in it and below needed it to capture too.
+    if let Some(l) = chain.pop() {
+        f.upvalues = l.upvalues;
+    }
+}
+
+/// The index of the upvalue of the function at level `lvl` that holds cell
+/// `w` of an enclosing level, added (and to the levels between, as each
+/// must capture it to hand it on) when it has none.
+fn ensure_up(chain: &mut [Level], lvl: usize, w: (usize, u32)) -> u32 {
+    if let Some(k) = chain[lvl]
+        .upvalues
+        .iter()
+        .position(|d| resolve(chain, lvl - 1, *d) == Some(w))
+    {
+        return k as u32;
+    }
+    let d = if w.0 == lvl - 1 {
+        UpvalueSource::ParentCell(w.1)
+    } else {
+        UpvalueSource::ParentUpvalue(ensure_up(chain, lvl - 1, w))
+    };
+    chain[lvl].upvalues.push(d);
+    chain[lvl].upvalues.len() as u32 - 1
 }
 
 fn level_of(f: &FuncProto, unit: &Unit) -> Level {
@@ -373,6 +407,8 @@ fn ends_flow(op: &ROp) -> bool {
 fn regs_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u16)) -> Option<()> {
     match op {
         ROp::Charge | ROp::Jmp { .. } | ROp::RetUndef | ROp::RetCompletion => {}
+        // A `catch`-only handler (`copyable` turns away a `finally`).
+        ROp::PushTryHandler { .. } | ROp::PopTryHandler => {}
         ROp::Mov { dst, src }
         | ROp::Unary { dst, src, .. }
         | ROp::StoreLocalChecked { local: dst, src } => {
@@ -418,6 +454,7 @@ fn regs_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u16)) -> Option<()> {
         | ROp::GetProp { dst, obj: a, .. }
         | ROp::DelProp { dst, obj: a, .. }
         | ROp::NewArray { dst, at: a, .. }
+        | ROp::NewObjectTpl { dst, at: a, .. }
         | ROp::ConcatStrings { dst, at: a, .. } => {
             f(dst);
             f(a);
@@ -537,6 +574,9 @@ fn succs(code: &[ROp], switches: &[SwitchTable], pc: usize, out: &mut Vec<usize>
     if let Some(t) = rop_target_mut(&mut op.clone()) {
         out.push(*t as usize);
     }
+    if let ROp::PushTryHandler { catch, .. } = op {
+        out.push(*catch as usize);
+    }
 }
 
 /// How a function is copied: which blocks become a jump to the original
@@ -544,6 +584,8 @@ fn succs(code: &[ROp], switches: &[SwitchTable], pc: usize, out: &mut Vec<usize>
 /// (`dropped`: the rest of a cut block, and what nothing reaches), and the
 /// upvalues the copy reads.
 struct Copyable {
+    /// How many try-handlers the function has pushed at each op.
+    handlers: Vec<u16>,
     cut: Vec<bool>,
     dropped: Vec<bool>,
     used_ups: Vec<u32>,
@@ -561,6 +603,7 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
         num_locals: p.num_locals,
         ic_len: reg.ic.len(),
         direct_args: reg.direct_args.as_deref().unwrap_or(&[]).to_vec(),
+        obj_tpls: p.obj_tpls.clone(),
         consts: p
             .consts
             .iter()
@@ -603,11 +646,44 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
         }
     }
     let mut s = Vec::new();
+    // The try-handlers pushed at each op (the same on every path, or the
+    // function is not copied): a return pops them, as the call's return
+    // would have, and only `catch` handlers are copied.
+    let mut handlers: Vec<Option<u16>> = vec![None; n];
+    let mut work = vec![(0usize, 0u16)];
+    while let Some((pc, d)) = work.pop() {
+        if pc >= n {
+            return None;
+        }
+        match handlers[pc] {
+            Some(e) if e == d => continue,
+            Some(_) => return None,
+            None => handlers[pc] = Some(d),
+        }
+        match &code[pc] {
+            ROp::PushTryHandler { catch, finally, .. } => {
+                if *finally != u32::MAX || *catch == u32::MAX {
+                    return None;
+                }
+                work.push((pc + 1, d + 1));
+                work.push((*catch as usize, d));
+            }
+            ROp::PopTryHandler => work.push((pc + 1, d.checked_sub(1)?)),
+            ROp::RetCompletion if d != 0 => return None,
+            _ => {
+                succs(code, &reg.switches, pc, &mut s);
+                work.extend(s.iter().map(|&t| (t, d)));
+            }
+        }
+    }
+    let handlers: Vec<u16> = handlers.into_iter().map(|d| d.unwrap_or(0)).collect();
     // Block starts.
     let mut start = vec![false; n + 1];
     start[0] = true;
     for pc in 0..n {
-        let branches = ends_flow(&code[pc]) || rop_target_mut(&mut code[pc].clone()).is_some();
+        let branches = ends_flow(&code[pc])
+            || rop_target_mut(&mut code[pc].clone()).is_some()
+            || matches!(code[pc], ROp::PushTryHandler { .. });
         succs(code, &reg.switches, pc, &mut s);
         for &t in &s {
             if t > n {
@@ -663,6 +739,7 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
         work.extend_from_slice(&s);
     }
     Some(Copyable {
+        handlers,
         cut,
         dropped: live.iter().map(|l| !l).collect(),
         used_ups,
@@ -685,21 +762,22 @@ struct Site {
 }
 
 /// Rewrite `f`'s call sites (`chain.last()` is `f`'s own level).
-fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     let depth = chain.len() - 1;
     let strict = f.is_strict;
     let me = f as *const FuncProto as usize;
     let mut up_of: Vec<Option<(usize, u32)>> = if depth == 0 {
         Vec::new()
     } else {
-        f.upvalues
+        chain[depth]
+            .upvalues
             .iter()
             .map(|d| resolve(chain, depth - 1, *d))
             .collect()
     };
     let num_locals = f.num_locals;
     let consts = &mut f.consts;
-    let upvalues = &mut f.upvalues;
+    let obj_tpls = &mut f.obj_tpls;
     let Some(reg) = f.reg.as_mut().and_then(Rc::get_mut) else {
         return;
     };
@@ -722,6 +800,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
     }
     let mut sites: Vec<Site> = Vec::new();
     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
+    let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
     for pc in 0..reg.code.len() {
         // The argument registers; a dying temp is tagged `TAKE`.
         let (dst, func, this, has_this, args): (u16, u16, u16, bool, Vec<u16>) = match &reg.code[pc]
@@ -800,8 +879,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
                 break;
             }
             let mut touches = false;
-            if regs_mut(&mut op.clone(), &mut |r| touches |= *r & !TAKE == fr).is_none() {
-                break;
+            match op {
+                // Cell traffic between the load and the call (an argument
+                // read from a captured variable) leaves other registers be.
+                ROp::LoadCell { dst, .. } => touches = *dst == fr,
+                ROp::StoreCell { .. } | ROp::StoreCellChecked { .. } | ROp::InitCell { .. } => {}
+                _ => {
+                    if regs_mut(&mut op.clone(), &mut |r| touches |= *r & !TAKE == fr).is_none() {
+                        break;
+                    }
+                }
             }
             if touches {
                 break;
@@ -836,57 +923,42 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
         // callee declared in the caller, the caller's own cells); one the
         // caller lacks is added to it when its parent can supply it.
         let mut ups: Vec<(u32, u32)> = Vec::new();
-        let mut added: Vec<(UpvalueSource, (usize, u32))> = Vec::new();
-        let mut ok = true;
+        // Every variable the copy reads is the caller's own cell or one of
+        // its upvalues; one it lacks is added (with what each enclosing
+        // function needs to hand it on).
+        let mut ws: Vec<(u32, (usize, u32))> = Vec::new();
         for &i in &cp.plan.used_ups {
-            let Some(w) = cp
+            match cp
                 .upvalues
                 .get(i as usize)
                 .and_then(|d| resolve(chain, lvl, *d))
-            else {
-                ok = false;
-                break;
-            };
+            {
+                Some(w) if w.0 <= depth => ws.push((i, w)),
+                _ => break,
+            }
+        }
+        if ws.len() != cp.plan.used_ups.len() {
+            continue;
+        }
+        for (i, w) in ws {
             if w.0 == depth {
                 ups.push((i, UP_CELL | w.1));
                 continue;
             }
-            if let Some(k) = up_of.iter().position(|u| *u == Some(w)) {
-                ups.push((i, k as u32));
-                continue;
-            }
-            if let Some(k) = added.iter().position(|a| a.1 == w) {
-                ups.push((i, (up_of.len() + k) as u32));
-                continue;
-            }
-            let src = if depth == 0 || w.0 >= depth {
-                None
-            } else if w.0 == depth - 1 {
-                Some(UpvalueSource::ParentCell(w.1))
-            } else {
-                chain[depth - 1]
-                    .upvalues
-                    .iter()
-                    .position(|u| resolve(chain, depth - 2, *u) == Some(w))
-                    .map(|u| UpvalueSource::ParentUpvalue(u as u32))
-            };
-            match src {
-                Some(d) => {
-                    ups.push((i, (up_of.len() + added.len()) as u32));
-                    added.push((d, w));
-                }
+            let k = match up_of.iter().position(|u| *u == Some(w)) {
+                Some(k) => k,
                 None => {
-                    ok = false;
-                    break;
+                    let d = if w.0 == depth - 1 {
+                        UpvalueSource::ParentCell(w.1)
+                    } else {
+                        UpvalueSource::ParentUpvalue(ensure_up(chain, depth - 1, w))
+                    };
+                    chain[depth].upvalues.push(d);
+                    up_of.push(Some(w));
+                    up_of.len() - 1
                 }
-            }
-        }
-        if !ok {
-            continue;
-        }
-        for (d, w) in added {
-            upvalues.push(d);
-            up_of.push(Some(w));
+            };
+            ups.push((i, k as u32));
         }
         let site = inlines.len() as u32;
         let plan = &cp.plan;
@@ -955,15 +1027,36 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
                     None => emit(&mut body, ROp::Undef { dst: m(dst) }),
                 },
                 ROp::NewTarget { dst } => emit(&mut body, ROp::Undef { dst: m(dst) }),
-                ROp::Ret { src } => emit(
+                ROp::Ret { src } => {
+                    for _ in 0..plan.handlers[cpc] {
+                        emit(&mut body, ROp::PopTryHandler);
+                    }
+                    emit(
+                        &mut body,
+                        ROp::InlineRet {
+                            dst,
+                            src: m(src),
+                            target: CONT,
+                        },
+                    );
+                }
+                // The canonical slots start at the callee's own locals.
+                ROp::PushTryHandler {
+                    catch,
+                    finally,
+                    depth,
+                } => emit(
                     &mut body,
-                    ROp::InlineRet {
-                        dst,
-                        src: m(src),
-                        target: CONT,
+                    ROp::PushTryHandler {
+                        catch,
+                        finally,
+                        depth: cbase + cp.num_locals as u16 + depth - num_locals as u16,
                     },
                 ),
                 ROp::RetUndef | ROp::RetCompletion => {
+                    for _ in 0..plan.handlers[cpc] {
+                        emit(&mut body, ROp::PopTryHandler);
+                    }
                     emit(&mut body, ROp::Undef { dst });
                     emit(
                         &mut body,
@@ -1008,6 +1101,13 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
                         | ROp::LoadGlobal { ic, .. } => {
                             *ic += ic_len as u32;
                         }
+                        ROp::NewObjectTpl { tpl, .. } => {
+                            // The template goes in the caller's table.
+                            *tpl = *tpl_map.entry((cp.addr, *tpl)).or_insert_with(|| {
+                                obj_tpls.push(cp.obj_tpls[*tpl as usize].clone());
+                                obj_tpls.len() as u32 - 1
+                            });
+                        }
                         ROp::Switch { table, .. } => {
                             let mut t = cp.switches[*table as usize].clone();
                             for (k, _) in t.strs.iter_mut() {
@@ -1029,6 +1129,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
                 if *t != FALLBACK && *t != CONT {
                     *t = at[*t as usize];
                 }
+            }
+            if let ROp::PushTryHandler { catch, .. } = op {
+                *catch = at[*catch as usize];
             }
         }
         for t in &mut tables {
@@ -1128,6 +1231,9 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
                         CONT => call + 1,
                         local => start + local,
                     };
+                }
+                if let ROp::PushTryHandler { catch, .. } = &mut bop {
+                    *catch += start;
                 }
                 out.push(bop);
                 costs.push(0);

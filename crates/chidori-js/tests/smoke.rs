@@ -2390,3 +2390,122 @@ fn nested_inlined_calls_keep_call_semantics() {
         );
     }
 }
+
+/// A callee with `try`/`catch` is expanded in place too: a throw its own
+/// handler catches stays in the call (from the callee, from what it calls,
+/// from a getter on its receiver), a `return` inside the `try` leaves the
+/// handler behind, a rethrow from the `catch` leaves the call with the
+/// callee's frame on the stack, and a handler of the caller around the
+/// call still catches what the callee lets through. Both tiers agree,
+/// under every op budget too.
+#[test]
+fn inlined_calls_with_try_catch_keep_call_semantics() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var log = "";
+            function boom(x) { if (x > 2) throw new Error("boom " + x); return x; }
+            function safe(o, x) {
+                try { return o.v + boom(x); } catch (e) { log += "c" + x; return -1; }
+            }
+            function strict(o) {
+                try { return o.v; } catch (e) { throw new Error("re " + e.message); }
+            }
+            function twice(o, x) { return safe(o, x) + safe(o, x + 1); }
+            var s = 0;
+            for (var i = 0; i < 5; i++) s += safe({ v: 10 }, i) + twice({ v: 1 }, i);
+            var g = { get v() { throw new Error("getter"); } };
+            out.push(s, log, safe(g, 0), log);
+            var msg = "";
+            for (var i = 0; i < 3; i++) {
+                try { strict(g); } catch (e) { msg += e.message + "|" + /at strict/.test(e.stack) + "|"; }
+                try { strict(null); } catch (e) { msg += /^re /.test(e.message) + "|"; }
+                msg += strict({ v: i }) + "|";
+            }
+            out.push(msg);
+        })();
+        console.log(out.join(" "));
+    "#;
+    // Four `try`s in the source; more once the callees are copied.
+    assert!(
+        reg_ops(src)
+            .iter()
+            .filter(|op| matches!(op, chidori_js::reg::ROp::PushTryHandler { .. }))
+            .count()
+            > 4,
+        "no callee with a handler was inlined"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["37 c3c3c3c4c4c4c5 -1 c3c3c3c4c4c4c5c0 re getter|true|true|0|re getter|true|true|1|re getter|true|true|2|"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(11) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// A callee that builds an object literal, or reads a variable of a scope
+/// the caller does not capture (the caller, and each function between,
+/// comes to capture it), is expanded in place too, as is a call whose
+/// argument is read from a captured variable of the caller. Writes to the
+/// variable after the copy was made are seen through it. Both tiers agree,
+/// under every op budget too.
+#[test]
+fn inlined_calls_reach_far_variables_and_build_literals() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var base = 100;
+            function mk(x) { return { a: x + base, b: x }; }
+            function mid(n) {
+                var seen = 0;
+                function inner(i) { var o = mk(i); return o.a - o.b; }
+                function use() { return mk(seen).b; }
+                var s = 0;
+                for (var i = 0; i < n; i++) { seen = i; s += inner(i) + use(); }
+                return s;
+            }
+            out.push(mid(5));
+            base = 7;
+            out.push(mid(3), JSON.stringify(mk(1)));
+        })();
+        console.log(out.join(" "));
+    "#;
+    // One literal in the source; a copy of `mk` in `inner`, `use`, the
+    // copies of those in `mid`, and the outer function.
+    assert!(
+        reg_ops(src)
+            .iter()
+            .filter(|op| matches!(op, chidori_js::reg::ROp::NewObjectTpl { .. }))
+            .count()
+            >= 5,
+        "the calls were not expanded"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(base.0, [r#"510 24 {"a":8,"b":1}"#], "{base:?}");
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(5) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
