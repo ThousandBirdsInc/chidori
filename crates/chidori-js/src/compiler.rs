@@ -2686,8 +2686,10 @@ impl Compiler {
         // `RegProto::lean`); the translator judged the code.
         let reg = reg.map(|mut r| {
             r.entry_init = r.entry_init.min(loc.entry_init as u16);
-            if cells_live != 0
-                || fc.uses_arguments
+            if cells_live != 0 && r.lean != crate::reg::LEAN_NONE {
+                r.lean = crate::reg::LEAN_CELLS;
+            }
+            if fc.uses_arguments
                 || fn_kernel.is_some()
                 || !matches!(
                     fc.kind,
@@ -2700,6 +2702,7 @@ impl Compiler {
             {
                 r.lean = crate::reg::LEAN_NONE;
             }
+            r.entry_work = r.entry_init != 0 || r.lean == crate::reg::LEAN_CELLS;
             std::rc::Rc::new(r)
         });
         // Definition-site position for stack traces (0 = unknown: synthetic

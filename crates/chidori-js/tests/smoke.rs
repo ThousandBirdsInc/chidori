@@ -2084,3 +2084,147 @@ fn inlined_calls_count_toward_the_depth_limit() {
     assert_eq!(got.0, got.1);
     assert!(got.0 .0[0].starts_with("true "), "{got:?}");
 }
+
+/// Every function of `src` (register tier) with its lean class.
+fn lean_classes(src: &str) -> Vec<(String, u8)> {
+    use chidori_js::bytecode::{Const, FuncProto};
+    fn walk(p: &FuncProto, out: &mut Vec<(String, u8)>) {
+        if let Some(reg) = &p.reg {
+            out.push((p.name.clone(), reg.lean));
+        }
+        for c in &p.consts {
+            if let Const::Func(nested) = c {
+                walk(nested, out);
+            }
+        }
+    }
+    let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
+    let mut out = Vec::new();
+    walk(&proto, &mut out);
+    out
+}
+
+/// A function with captured bindings is entered on the lean path too
+/// (`LEAN_CELLS`): each call gets cells of its own, as the ordinary entry
+/// gives them, whether it comes from script, from a built-in's callback,
+/// from `new` or from itself, and whether it returns or throws. A closure
+/// kept from an earlier call keeps that call's binding; a binding in its
+/// dead zone is still in it on the next call.
+#[test]
+fn lean_calls_with_cells_give_each_call_its_own_cells() {
+    let src = r#"
+        var out = [], kept = [];
+        function counter(start) { var n = start; return function () { return ++n; }; }
+        function pair(a) { var b = a * 2; kept.push(function () { return a + ":" + b; }); return b; }
+        function rec(d) { var mine = d; var get = function () { return mine; }; return d === 0 ? get() : rec(d - 1) + "," + get(); }
+        function thrower(x) { var c = x; var f = function () { return c; }; if (x % 3 === 0) throw new Error("t" + f()); return f(); }
+        function Point(x) { var px = x; this.get = function () { return px; }; }
+        function tdz(f) { var g = function () { return z; }; try { if (f) return g(); } catch (e) { return e.constructor.name; } let z = 7; return g(); }
+        var total = 0;
+        for (var i = 0; i < 30; i++) {
+            var c = counter(i);
+            c(); total += c();
+            total += pair(i);
+            try { total += thrower(i); } catch (e) { out.push(e.message); }
+        }
+        out.push(total, kept.length, kept[0](), kept[17](), kept[29]());
+        out.push(rec(4));
+        out.push([1, 2, 3].map(pair).join("/"), kept[30](), kept[32]());
+        var pts = [];
+        for (var j = 0; j < 5; j++) pts.push(new Point(j * 10));
+        out.push(pts.map(function (p) { return p.get(); }).join("/"));
+        out.push(tdz(true), tdz(false), tdz(true));
+        console.log(out.join(" "));
+    "#;
+    let classes = lean_classes(src);
+    for name in ["counter", "pair", "rec", "thrower", "Point", "tdz"] {
+        assert!(
+            classes
+                .iter()
+                .any(|(n, c)| n == name && *c == chidori_js::reg::LEAN_CELLS),
+            "{name}: {classes:?}"
+        );
+    }
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["t0 t3 t6 t9 t12 t15 t18 t21 t24 t27 1665 30 0:0 17:34 29:58 0,1,2,3,4 2/4/6 1:2 3:6 0/10/20/30/40 ReferenceError 7 ReferenceError"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(97).chain(total - 3..=total + 2) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// The cells a finished lean call gave back keep nothing alive: what only
+/// they held is reclaimed by the next collection, while a closure that
+/// still holds its call's cell keeps that value, and later calls that
+/// reuse the frame and the pooled cells see only their own bindings.
+#[test]
+fn lean_call_cells_keep_nothing_alive() {
+    let mut e = Engine::new();
+    e.vm.gc_auto = false;
+    let v = e
+        .eval(
+            r#"
+            var box = [{ tag: "held" }], keep = null;
+            function cap(o, k) { var c = o; var f = function () { return c.tag; }; if (k) keep = f; return f().length; }
+            cap(box[0], false); cap(box[0], false);
+            box[0]
+            "#,
+        )
+        .unwrap();
+    let chidori_js::Value::Object(held) = v else {
+        panic!("{v:?}")
+    };
+    e.eval("cap({ tag: 'other' }, false); box.length = 0; 0")
+        .unwrap();
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    assert!(held.is_collected());
+    let v = e
+        .eval("var n = 0; for (var i = 0; i < 40; i++) n += cap({ tag: 'k' + i }, i === 7); n + ':' + keep()")
+        .unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "110:k7");
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    let v = e.eval("keep() + ':' + cap({ tag: 'z' }, false)").unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "k7:1");
+}
+
+/// An async function that calls functions with captured bindings on
+/// either side of its awaits, and calls the closures they returned after
+/// resuming, sees each call's own bindings.
+#[test]
+fn lean_call_cells_and_suspension() {
+    let src = r#"
+        function mk(i) { var v = "v" + i; return function () { return v; }; }
+        function bump(o) { var n = o.n; var f = function () { return ++n; }; f(); o.n = f(); return o.n; }
+        async function job(tag, k) {
+            var got = [], o = { n: 0 };
+            for (var i = 0; i < k; i++) {
+                var g = mk(tag + i);
+                await null;
+                bump(o);
+                got.push(g());
+                await Promise.resolve(mk(i)());
+            }
+            return got.join(",") + "/" + o.n;
+        }
+        Promise.all([job("a", 3), job("b", 2)]).then(function (r) { console.log(r.join(" ")); });
+    "#;
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(base.0, ["va0,va1,va2/6 vb0,vb1/4"], "{base:?}");
+    assert_eq!(run_budgeted(&reg, None), base);
+}

@@ -3675,16 +3675,7 @@ impl Vm {
         let live = used.min(frame.locals.len());
         scrub_registers(&mut frame.locals[..live]);
         if !frame.cells.is_empty() {
-            for cell in frame.cells.drain(..) {
-                // A localized binding's slot is the shared placeholder (see
-                // `init_frame`): never poolable (its count is never 1), so
-                // skip the pool probe — this was one out-of-line call per
-                // cell per return, on every call of a function with
-                // localized bindings.
-                if !Rc::ptr_eq(&cell, &self.dummy_cell) {
-                    self.recycle_cell(cell);
-                }
-            }
+            self.release_frame_cells(&mut frame);
         }
         // Clears guarded by "already clear": each unconditional `= Undefined`
         // / `= None` was an out-of-line drop-glue call per field per return,
@@ -3733,7 +3724,10 @@ impl Vm {
     /// but what its class names.
     #[inline]
     fn recycle_lean_frame(&mut self, mut frame: Box<Frame>, used: usize) {
-        if frame.lean == crate::reg::LEAN_FRAME {
+        if frame.lean >= crate::reg::LEAN_FRAME {
+            if frame.lean == crate::reg::LEAN_CELLS {
+                self.release_lean_cells(&mut frame);
+            }
             clear_lean_frame_parts(&mut frame);
         }
         debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
@@ -3765,6 +3759,12 @@ impl Vm {
         self.frame_pool.push(frame);
     }
 
+    /// The lean exit's half of [`crate::reg::LEAN_CELLS`].
+    #[inline(never)]
+    fn release_lean_cells(&mut self, frame: &mut Frame) {
+        self.release_frame_cells(frame);
+    }
+
     /// Clear what lean calls left in the pooled frames (`Frame::stale`,
     /// and the function they ran). The pool is not traced, so an object
     /// only a stale register refers to is reclaimed; the collector calls
@@ -3775,6 +3775,55 @@ impl Vm {
             clear_stale(f);
             if !Rc::ptr_eq(&f.func, &self.dummy_bf) {
                 f.func = self.dummy_bf.clone();
+            }
+        }
+    }
+
+    /// A frame's binding cells: only the leading slots up to the last live
+    /// cell (`cells_live`); a localized index among them gets the shared
+    /// never-read placeholder.
+    #[inline]
+    fn push_frame_cells(&mut self, f: &mut Frame, proto: &crate::bytecode::FuncProto) {
+        for i in 0..proto.cells_live as usize {
+            let c = if proto.localized.get(i).copied().unwrap_or(false) {
+                self.dummy_cell.clone()
+            } else {
+                self.take_cell(Value::Undefined)
+            };
+            f.cells.push(c);
+        }
+    }
+
+    /// What the lean entry does besides binding the arguments
+    /// (`RegProto::entry_work`): reset the registers the code may read
+    /// before writing them (`Frame::stale`), and for a
+    /// [`crate::reg::LEAN_CELLS`] function give the frame its cells, as the
+    /// ordinary entry does (`Vm::init_frame`).
+    #[inline(never)]
+    fn lean_entry_work(&mut self, f: &mut Frame, proto: &crate::bytecode::FuncProto) {
+        let Some(creg) = proto.reg.as_deref() else {
+            return;
+        };
+        if creg.entry_init != 0 {
+            clear_entry(&mut f.locals, creg.entry_init);
+        }
+        if creg.lean == crate::reg::LEAN_CELLS {
+            self.push_frame_cells(f, proto);
+        }
+    }
+
+    /// Give a leaving frame's cells back to the pool (those nothing else
+    /// holds; see [`Vm::recycle_cell`]).
+    #[inline]
+    fn release_frame_cells(&mut self, frame: &mut Frame) {
+        for cell in frame.cells.drain(..) {
+            // A localized binding's slot is the shared placeholder (see
+            // `init_frame`): never poolable (its count is never 1), so
+            // skip the pool probe — this was one out-of-line call per
+            // cell per return, on every call of a function with
+            // localized bindings.
+            if !Rc::ptr_eq(&cell, &self.dummy_cell) {
+                self.recycle_cell(cell);
             }
         }
     }
@@ -3807,7 +3856,8 @@ impl Vm {
     /// enters a callee itself, a pooled frame is given only the arguments
     /// (bound straight to the parameter registers when the function allows
     /// it, with the skipped argument loads charged to the budget here) and
-    /// its class; the caller sets `this`, `new.target` and the function.
+    /// its class (and its cells, `LEAN_CELLS`); the caller sets `this`,
+    /// `new.target` and the function.
     /// `None` when the function, the budget or an empty pool wants the
     /// ordinary entry.
     #[inline]
@@ -3832,8 +3882,8 @@ impl Vm {
         if f.locals.len() < REG_WINDOW {
             f.locals.resize(REG_WINDOW, Value::Undefined);
         }
-        if creg.entry_init != 0 {
-            clear_entry(&mut f.locals, creg.entry_init);
+        if creg.entry_work {
+            self.lean_entry_work(&mut f, bf.proto.get());
         }
         match direct {
             Some(dsts) => {
@@ -3947,16 +3997,7 @@ impl Vm {
     ) {
         f.ip = 0;
         let proto = bf.proto.get();
-        // Only the leading slots up to the last live cell (`cells_live`); a
-        // localized index among them gets the shared never-read placeholder.
-        for i in 0..proto.cells_live as usize {
-            let c = if proto.localized.get(i).copied().unwrap_or(false) {
-                self.dummy_cell.clone()
-            } else {
-                self.take_cell(Value::Undefined)
-            };
-            f.cells.push(c);
-        }
+        self.push_frame_cells(f, proto);
         // One register-file fill: a register-tier function sizes straight to
         // its full register count here (`run_reg_frame`'s resize is then a
         // no-op) instead of two extend passes per call.
@@ -6481,8 +6522,8 @@ impl Vm {
                                 if callee.locals.len() < REG_WINDOW {
                                     callee.locals.resize(REG_WINDOW, Value::Undefined);
                                 }
-                                if creg.entry_init != 0 {
-                                    clear_entry(&mut callee.locals, creg.entry_init);
+                                if creg.entry_work {
+                                    self.lean_entry_work(&mut callee, bf.proto.get());
                                 }
                                 let (at, argc) = ($at as usize, $argc as usize);
                                 match direct {
@@ -11635,7 +11676,7 @@ fn clear_stale_cold(f: &mut Frame) {
 /// The lean entry's half of `Frame::stale`: reset the registers a function
 /// may read before it writes them (`RegProto::entry_init`) to the
 /// `undefined` a fresh frame holds.
-#[inline(never)]
+#[inline]
 fn clear_entry(regs: &mut [Value], n: u16) {
     for slot in &mut regs[..n as usize] {
         if slot.may_be_counted() {

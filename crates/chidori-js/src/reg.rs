@@ -157,7 +157,7 @@ pub struct RegProto {
     /// use of a frame and scrubs only what it can have touched, registers
     /// aside (a pooled frame is blank otherwise; see [`RegProto::entry_init`]
     /// for the registers):
-    /// * [`LEAN_NONE`]: it may not. The function has cells, an `arguments`
+    /// * [`LEAN_NONE`]: it may not. The function has an `arguments`
     ///   object or a function kernel (the compiler clears the class for
     ///   those), or its code suspends or declares globals.
     /// * [`LEAN_REGS`]: the code keeps to the registers, the function,
@@ -165,6 +165,10 @@ pub struct RegProto {
     /// * [`LEAN_FRAME`]: it also uses the argument buffer, try-handlers
     ///   with their parked completions, or for-in enumerators, which are
     ///   cleared when it leaves.
+    /// * [`LEAN_CELLS`]: as [`LEAN_FRAME`], and the function has cells
+    ///   (the compiler raises the class to this when it has any): the lean
+    ///   entry gives the frame its cells as the ordinary one does, and
+    ///   leaving gives them back.
     pub lean: u8,
     /// How many leading registers the lean entry resets to `undefined`:
     /// one past the highest localized binding the code may read before
@@ -174,6 +178,10 @@ pub struct RegProto {
     /// written before it is read: a later binding by its first store, an
     /// operand slot by the op that pushes it.
     pub entry_init: u16,
+    /// Whether the lean entry has more to do than bind the arguments:
+    /// registers to reset (`entry_init`) or cells to give the frame
+    /// ([`LEAN_CELLS`]). Set by the compiler.
+    pub entry_work: bool,
     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
     /// indexed by the op's `ic` payload. Same key-verified discipline as
     /// [`crate::bytecode::FuncProto::ic`].
@@ -1782,6 +1790,7 @@ pub fn regify(
         direct_units,
         lean,
         entry_init: num_locals as u16,
+        entry_work: true,
         code: e.code,
         costs: e.costs.into_boxed_slice(),
         num_regs: num_regs as u16,
@@ -1800,6 +1809,8 @@ pub const LEAN_NONE: u8 = 0;
 pub const LEAN_REGS: u8 = 1;
 /// See [`RegProto::lean`].
 pub const LEAN_FRAME: u8 = 2;
+/// See [`RegProto::lean`].
+pub const LEAN_CELLS: u8 = 3;
 
 /// The [`RegProto::lean`] class of `code` (a function's ops after the
 /// argument loads a direct call skips). The function-level conditions are
@@ -1808,11 +1819,15 @@ fn lean_class(code: &[ROp]) -> u8 {
     let mut class = LEAN_REGS;
     for op in code {
         match op {
-            // Cells need a frame's cell vector; `arguments` needs the
-            // function object; a suspended frame leaves the loop whole;
-            // global declarations belong to scripts.
+            // `arguments` needs the function object; a suspended frame
+            // leaves the loop whole; global declarations belong to scripts.
             ROp::Arguments { .. }
-            | ROp::LoadCell { .. }
+            | ROp::Await { .. }
+            | ROp::DeclareGlobal { .. }
+            | ROp::CanDeclareGlobalFunc { .. }
+            | ROp::DefineGlobalFunc { .. } => return LEAN_NONE,
+            // Cells need a frame's cell vector.
+            ROp::LoadCell { .. }
             | ROp::StoreCell { .. }
             | ROp::StoreCellChecked { .. }
             | ROp::InitCell { .. }
@@ -1821,11 +1836,7 @@ fn lean_class(code: &[ROp]) -> u8 {
             | ROp::LoadCellInit { .. }
             | ROp::AddCellK { .. }
             | ROp::ArithCellK { .. }
-            | ROp::CmpBrCellK { .. }
-            | ROp::Await { .. }
-            | ROp::DeclareGlobal { .. }
-            | ROp::CanDeclareGlobalFunc { .. }
-            | ROp::DefineGlobalFunc { .. } => return LEAN_NONE,
+            | ROp::CmpBrCellK { .. } => class = LEAN_CELLS,
             ROp::Arg { .. }
             | ROp::RestArgs { .. }
             | ROp::ArgsLength { .. }
@@ -1838,7 +1849,7 @@ fn lean_class(code: &[ROp]) -> u8 {
             | ROp::IteratorClose { .. }
             | ROp::ForInEnumerate { .. }
             | ROp::ForInNext { .. }
-            | ROp::ForInPop => class = LEAN_FRAME,
+            | ROp::ForInPop => class = class.max(LEAN_FRAME),
             _ => {}
         }
     }
