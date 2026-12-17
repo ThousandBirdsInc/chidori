@@ -149,6 +149,10 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0140 | Callees with try/catch, object literals and far captures are inlined | Instructions −0.37% |
 | 0141 | An inline guard's hit skips the cell check when there are no cells | Instructions −0.45%, D1 read misses −2.1% |
 | 0142 | An inline guard compares its last pair by address, without a borrow | Instructions −0.6%, D1 read misses +1.6% |
+| 0143 | An inlined copy resets only the callee variables it may read first | Instructions −0.5%, D1 read misses −0.6% |
+| 0144 | An inlined copy reads a read-only parameter from its argument | Instructions −1.5%, D1 read misses −1.0% |
+| 0145 | An inlined copy keeps the blocks that call, cutting only throws | Instructions −1.2%, D1 read misses −1.4% |
+| 0146 | Inline `new` of a plain function declaration | Instructions −0.6%, D1 read misses −1.6% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

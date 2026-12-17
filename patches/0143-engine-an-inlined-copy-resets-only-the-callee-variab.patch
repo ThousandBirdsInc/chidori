@@ -1,0 +1,143 @@
+From c397b4cc922a8cbc17d76cc5df9b87d3edc89d33 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 17:02:10 +0000
+Subject: [PATCH] engine: an inlined copy resets only the callee variables it
+ may read first
+
+A copy started by writing `undefined` into every callee local that is not
+a leading parameter, as a fresh frame would. The lean call entry already
+knows which registers a function's code may read before writing
+(`RegProto::entry_init`/`entry_mask`); every other one is written first
+on every path, so its reset is dead. The copy now resets only those.
+
+On the console benchmark this removes 2.8M of the 4.3M `Undef` ops
+executed; Ir 11,198.9M -> 11,147.6M (-0.46%), D1mr 85.14M -> 84.64M,
+the whole gain in the register loop (no other function changes).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/inline.rs  | 14 ++++++-
+ crates/chidori-js/tests/smoke.rs | 69 ++++++++++++++++++++++++++++++++
+ 2 files changed, 81 insertions(+), 2 deletions(-)
+
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 088861a..d88db4b 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -100,6 +100,10 @@ struct Callee {
+     pos: Box<[u32]>,
+     num_regs: u16,
+     num_locals: u32,
++    /// [`crate::reg::RegProto::entry_init`]/`entry_mask`: the locals the
++    /// callee's code may read before it writes them.
++    entry_init: u16,
++    entry_mask: u64,
+     ic_len: usize,
+     direct_args: Vec<u16>,
+     consts: Vec<Const>,
+@@ -601,6 +605,8 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
+         pos: reg.pos.clone(),
+         num_regs: reg.num_regs,
+         num_locals: p.num_locals,
++        entry_init: reg.entry_init,
++        entry_mask: reg.entry_mask,
+         ic_len: reg.ic.len(),
+         direct_args: reg.direct_args.as_deref().unwrap_or(&[]).to_vec(),
+         obj_tpls: p.obj_tpls.clone(),
+@@ -982,9 +988,13 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             INLINE_POS | (inline_pos.len() as u32 - 1)
+         };
+         // The callee's own variables start `undefined`, as in a fresh
+-        // frame, except parameters bound by the leading argument loads.
++        // frame, except parameters bound by the leading argument loads and
++        // those the code writes before it reads them (the registers the
++        // lean entry leaves alone, `RegProto::entry_init`).
++        let read_first =
++            |l: u16| l < cp.entry_init && (cp.entry_init > 64 || cp.entry_mask >> l & 1 != 0);
+         for l in 0..cp.num_locals.min(cp.num_regs as u32) as u16 {
+-            if !cp.direct_args.contains(&l) {
++            if read_first(l) && !cp.direct_args.contains(&l) {
+                 body.push(ROp::Undef { dst: m(l) });
+                 bpos.push(mark(&mut inline_pos, 0));
+             }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index a266ebd..6efec88 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2509,3 +2509,72 @@ fn inlined_calls_reach_far_variables_and_build_literals() {
+         );
+     }
+ }
++
++/// An expanded call resets only the callee variables its code may read
++/// before writing them (a `var` read on a path that never assigned it
++/// still reads `undefined`, never what an earlier run of the copy left),
++/// and a parameter the callee only reads is read from the argument's own
++/// register: the same register passed twice, an argument the call's result
++/// overwrites, a missing argument, a copy that falls back to the call or
++/// throws, and a parameter the callee assigns (the caller's variable keeps
++/// its value) all agree on both tiers, under every op budget too.
++#[test]
++fn inlined_calls_bind_read_only_parameters_in_place() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var log = [];
++            function side(a) { log.push(a); return a * 100; }
++            function pick(a) { var x; if (a) x = a * 2; return x; }
++            function first(a) { let y = a + 1; return y; }
++            function bump(a) { a = a + 1; return a; }
++            function inc(a) { return a + 1; }
++            function sum3(a, b, c) { return a + b + c; }
++            function twice(a, b) { return a * 10 + b; }
++            function late(a, b) { return b === undefined ? "u" + a : a + b; }
++            function far(a, b) { if (a > 3) return side(a + b); return a - b; }
++            function chk(a, b) { if (a === 3) throw new Error("e" + a + b); return a; }
++            var acc = [];
++            for (var i = 0; i < 6; i++) {
++                var v = i;
++                acc.push(pick(i % 2), first(i), bump(v), v, sum3(v, i, v), twice(v, v));
++                acc.push(late(i), late(i, 1), far(i, v), far(v, 1));
++                v = inc(v);
++                acc.push(v);
++                try { acc.push(chk(i, v)); } catch (e) { acc.push(e.message, i, v); }
++            }
++            out.push(acc.join(","), log.join(","));
++        })();
++        console.log(out.join(" "));
++    "#;
++    assert!(
++        reg_ops(src)
++            .iter()
++            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
++            .count()
++            >= 9,
++        "the calls were not expanded"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        [",1,1,0,0,0,u0,1,0,-1,1,0,2,2,2,1,3,11,u1,2,0,0,2,1,\
++             ,3,3,2,6,22,u2,3,0,1,3,2,2,4,4,3,9,33,u3,4,0,2,4,e34,3,4,\
++             ,5,5,4,12,44,u4,5,800,500,5,4,2,6,6,5,15,55,u5,6,1000,600,6,5 \
++             8,5,10,6"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(13) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+

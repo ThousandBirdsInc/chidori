@@ -1,0 +1,465 @@
+From 2f17f6df39d50f2b76fa8e29a6836bcd450c3c0b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 16:32:00 +0000
+Subject: [PATCH] engine: inline `new` of a plain function declaration
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A `new c(…)` whose constructor is a small plain function declaration of
+an enclosing scope gets the same guarded copy a call gets, behind a new
+InlineNew op: past the call guard it reads the constructor's own
+`prototype` data property and, when it is an object, puts a fresh object
+inheriting from it in a register above the copy's (anything else takes the
+original `new`). This reads that register, NewTarget the constructor
+register, `return x` gives x when it is an object and `this` otherwise
+(InlineRetNew), and `return;` gives `this`. The guard and allocation sit in
+one out-of-line helper, and inline_guard is forced inline so InlineCall's
+copy of it stays in the loop. Tk, Element and Node constructions (127K per
+run) no longer go through construct.
+
+full.js callgrind: Ir 11,064.2M -> 11,002.8M (-0.55%), D1mr 83.81M -> 82.46M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 78 +++++++++++++++++++++++++-
+ crates/chidori-js/src/inline.rs  | 94 ++++++++++++++++++++++++++++----
+ crates/chidori-js/src/reg.rs     | 22 ++++++++
+ crates/chidori-js/tests/smoke.rs | 87 +++++++++++++++++++++++++++++
+ 4 files changed, 268 insertions(+), 13 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 8d64ded..f4ef728 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -79,7 +79,7 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
+ /// The guard of an expanded call ([`crate::reg::ROp::InlineCall`]):
+ /// whether `callee` runs the body that was copied, over the same captured
+ /// variables the copy reads through `caller`'s.
+-#[inline]
++#[inline(always)]
+ fn inline_guard(
+     site: Option<&crate::reg::InlineSite>,
+     callee: &Value,
+@@ -7389,6 +7389,47 @@ impl Vm {
+                         wr!(*dst, rd!(*src));
+                         ops = code[*target as usize..].iter();
+                     }
++                    ROp::InlineNew {
++                        func,
++                        this,
++                        site,
++                        fail,
++                    } => {
++                        let made = if COUNTING {
++                            None
++                        } else {
++                            self.inline_new_this(
++                                reg.inlines.get(*site as usize),
++                                &regs[*func as usize & RM],
++                                &frame.func,
++                                &frame.cells,
++                                frame.with_scope.is_empty(),
++                            )
++                        };
++                        match made {
++                            Some(t) => {
++                                self.call_depth += 1;
++                                wr!(*this, t);
++                            }
++                            None => ops = code[*fail as usize..].iter(),
++                        }
++                    }
++                    ROp::InlineRetNew {
++                        dst,
++                        src,
++                        this,
++                        target,
++                    } => {
++                        self.call_depth -= 1;
++                        let v = rd!(*src);
++                        let v = if matches!(v, Value::Object(_)) {
++                            v
++                        } else {
++                            rd!(*this)
++                        };
++                        wr!(*dst, v);
++                        ops = code[*target as usize..].iter();
++                    }
+                     ROp::Ret { src } => {
+                         // `rd!` honors the translator's consume marker: `return x`
+                         // of a LOCAL clones (an enclosing `finally` can still read
+@@ -7652,6 +7693,41 @@ impl Vm {
+         Some(p)
+     }
+ 
++    /// The guard of an expanded `new` ([`crate::reg::ROp::InlineNew`]) of
++    /// constructor `ctor` (that of [`crate::reg::ROp::InlineCall`]), and
++    /// its `this`: a fresh object inheriting from `ctor`'s own `prototype`
++    /// data property, as [[Construct]] makes it. `None` (the original `new`
++    /// runs) when the guard fails or that is not an object.
++    #[inline(never)]
++    fn inline_new_this(
++        &mut self,
++        site: Option<&crate::reg::InlineSite>,
++        ctor: &Value,
++        caller: &Rc<BytecodeFunction>,
++        cells: &[Rc<RefCell<Value>>],
++        no_with: bool,
++    ) -> Option<Value> {
++        if self.call_depth >= self.max_call_depth
++            || self.trace_sink.is_some()
++            || !no_with
++            || !inline_guard(site, ctor, caller, cells)
++        {
++            return None;
++        }
++        let Value::Object(o) = ctor else {
++            return None;
++        };
++        let proto = match o
++            .borrow()
++            .own_get(&crate::value::StrKeyRef("prototype"))
++            .and_then(|p| p.value().cloned())
++        {
++            Some(Value::Object(p)) => p,
++            _ => return None,
++        };
++        Some(Value::Object(self.alloc_ordinary(Some(proto))))
++    }
++
+     /// `ROp::NewObjectTpl` body: build the literal from template `tpl`,
+     /// MOVING its `n` values out of the registers at `at..at+n`.
+     #[inline(never)]
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index b2383d8..ff1e921 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -45,6 +45,13 @@
+ //!   `undefined`); a sloppy callee still binds `this` with its own
+ //!   `BindThisSloppy`. Callees that use `arguments`, rest parameters,
+ //!   cells, closures, `finally`, loop kernels or suspension are not copied.
++//! * `new`: a `new c(…)` of a plain function `c` is expanded the same way
++//!   behind [`ROp::InlineNew`], which also makes the fresh `this` (from
++//!   `c`'s own `prototype` data property, which must be an object, or the
++//!   original `new` runs) in a register above the copy's. `This` reads it,
++//!   `NewTarget` the callee register, a `return x` gives `x` when it is an
++//!   object and `this` otherwise ([`ROp::InlineRetNew`]), and a `return;`
++//!   gives `this`.
+ //! * Captured variables: the copy reads them through the caller's
+ //!   upvalues (or its own cells); a caller that does not capture one comes
+ //!   to, as does each function between it and the variable's scope.
+@@ -114,6 +121,7 @@ struct Callee {
+     obj_tpls: Vec<Rc<crate::bytecode::ObjTemplate>>,
+     upvalues: Vec<UpvalueSource>,
+     is_strict: bool,
++    kind: FuncKind,
+     plan: Copyable,
+ }
+ 
+@@ -673,6 +681,7 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
+             .collect(),
+         upvalues: p.upvalues.clone(),
+         is_strict: p.is_strict,
++        kind: p.kind,
+         plan,
+     })
+ }
+@@ -812,6 +821,8 @@ struct Site {
+     site: u32,
+     /// The call's callee register.
+     func: u16,
++    /// For a `new`, where its `this` goes.
++    new_this: Option<u16>,
+     /// The copied body, its targets local (see `splice`).
+     body: Vec<ROp>,
+     pos: Vec<u32>,
+@@ -852,7 +863,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+     // An expanded call's own op (the guard's fallback) stays a call.
+     let mut fallback = std::collections::HashSet::new();
+     for op in reg.code.iter() {
+-        if let ROp::InlineCall { fail, .. } = op {
++        if let ROp::InlineCall { fail, .. } | ROp::InlineNew { fail, .. } = op {
+             fallback.insert(*fail as usize);
+         }
+     }
+@@ -861,8 +872,24 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
+     for pc in 0..reg.code.len() {
+         // The argument registers; a dying temp is tagged `TAKE`.
++        let mut is_new = false;
+         let (dst, func, this, has_this, args): (u16, u16, u16, bool, Vec<u16>) = match &reg.code[pc]
+         {
++            ROp::New {
++                dst,
++                ctor,
++                at,
++                argc,
++            } => {
++                is_new = true;
++                (
++                    *dst,
++                    *ctor,
++                    0,
++                    false,
++                    (*at..*at + *argc).map(|r| r | TAKE).collect(),
++                )
++            }
+             ROp::Call {
+                 dst,
+                 func,
+@@ -973,7 +1000,14 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         } else {
+             base
+         };
+-        let top = cbase as usize + cp.num_regs as usize;
++        // Only a plain function constructs (an arrow does not).
++        if is_new && cp.kind != FuncKind::Normal {
++            continue;
++        }
++        // An expanded `new` keeps its `this` just above the callee's
++        // registers.
++        let new_this = cbase + cp.num_regs;
++        let top = cbase as usize + cp.num_regs as usize + usize::from(is_new);
+         if top > REG_WINDOW || top >= TAKE as usize {
+             continue;
+         }
+@@ -1100,6 +1134,20 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                     Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
+                     None => emit(&mut body, ROp::Undef { dst: m(dst) }),
+                 },
++                ROp::This { dst } if is_new => emit(
++                    &mut body,
++                    ROp::Mov {
++                        dst: m(dst),
++                        src: new_this,
++                    },
++                ),
++                ROp::NewTarget { dst } if is_new => emit(
++                    &mut body,
++                    ROp::Mov {
++                        dst: m(dst),
++                        src: func & !TAKE,
++                    },
++                ),
+                 ROp::This { dst } => match this_reg {
+                     Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
+                     None => emit(&mut body, ROp::Undef { dst: m(dst) }),
+@@ -1109,14 +1157,21 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                     for _ in 0..plan.handlers[cpc] {
+                         emit(&mut body, ROp::PopTryHandler);
+                     }
+-                    emit(
+-                        &mut body,
++                    let ret = if is_new {
++                        ROp::InlineRetNew {
++                            dst,
++                            src: m(src),
++                            this: new_this,
++                            target: CONT,
++                        }
++                    } else {
+                         ROp::InlineRet {
+                             dst,
+                             src: m(src),
+                             target: CONT,
+-                        },
+-                    );
++                        }
++                    };
++                    emit(&mut body, ret);
+                 }
+                 // The canonical slots start at the callee's own locals.
+                 ROp::PushTryHandler {
+@@ -1135,12 +1190,18 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                     for _ in 0..plan.handlers[cpc] {
+                         emit(&mut body, ROp::PopTryHandler);
+                     }
+-                    emit(&mut body, ROp::Undef { dst });
++                    // A constructor's `return;` gives its `this`.
++                    let src = if is_new {
++                        new_this
++                    } else {
++                        emit(&mut body, ROp::Undef { dst });
++                        dst
++                    };
+                     emit(
+                         &mut body,
+                         ROp::InlineRet {
+                             dst,
+-                            src: dst,
++                            src,
+                             target: CONT,
+                         },
+                     );
+@@ -1240,6 +1301,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             pc,
+             site,
+             func,
++            new_this: is_new.then_some(new_this),
+             body,
+             pos: bpos,
+             tables: first_table..switches.len(),
+@@ -1295,10 +1357,18 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
+             let s = sites.next().expect("peeked");
+             let start = out.len() as u32 + 1;
+             let call = start + s.body.len() as u32;
+-            out.push(ROp::InlineCall {
+-                func: s.func,
+-                site: s.site,
+-                fail: call,
++            out.push(match s.new_this {
++                Some(this) => ROp::InlineNew {
++                    func: s.func,
++                    this,
++                    site: s.site,
++                    fail: call,
++                },
++                None => ROp::InlineCall {
++                    func: s.func,
++                    site: s.site,
++                    fail: call,
++                },
+             });
+             costs.push(0);
+             pos.push(old_pos[pc]);
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index f4cf5a7..ea5034b 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -880,6 +880,26 @@ pub enum ROp {
+         site: u32,
+         fail: u32,
+     },
++    /// The head of a `new` expanded in place (inline.rs): as
++    /// [`ROp::InlineCall`], and when the guard passes and `regs[func]`'s
++    /// own `prototype` is an object, a fresh object inheriting from it goes
++    /// in `regs[this]` (what [[Construct]] would make). A `prototype` that
++    /// is anything else goes to `fail` too, before anything is made.
++    InlineNew {
++        func: u16,
++        this: u16,
++        site: u32,
++        fail: u32,
++    },
++    /// A `return` in a body expanded by [`ROp::InlineNew`]: as
++    /// [`ROp::InlineRet`], with the constructor's result — `regs[src]` when
++    /// it is an object, `regs[this]` otherwise.
++    InlineRetNew {
++        dst: u16,
++        src: u16,
++        this: u16,
++        target: u32,
++    },
+     /// The return of a body expanded by [`ROp::InlineCall`]: leave the call
+     /// level it entered, put `regs[src]` in the call's destination `dst`,
+     /// and go on at `target`, the op after the original call.
+@@ -2200,7 +2220,9 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+         | ROp::CmpBrCellK { target, .. }
+         | ROp::TypeofBr { target, .. }
+         | ROp::InlineCall { fail: target, .. }
++        | ROp::InlineNew { fail: target, .. }
+         | ROp::InlineRet { target, .. }
++        | ROp::InlineRetNew { target, .. }
+         | ROp::CompletionJump { target, .. } => Some(target),
+         _ => None,
+     }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 6efec88..abb473c 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2578,3 +2578,90 @@ fn inlined_calls_bind_read_only_parameters_in_place() {
+         );
+     }
+ }
++
++/// A `new` of a plain function declaration is expanded in place: the copy
++/// makes `this` from the constructor's `prototype` (a replaced one after
++/// many calls, or one that is not an object, which falls back to
++/// `Object.prototype`), sees `new.target`, gives back an object it returns
++/// and `this` for anything else, leaves the call level and the trace on a
++/// throw, and serves a subclass that calls it. A block that calls on the
++/// hot path is copied with its call. Both tiers agree, under every op
++/// budget too.
++#[test]
++fn inlined_constructors_behave_as_new() {
++    let src = r#"
++        var out = [];
++        (function () {
++            function P(a, b) { this.a = a; this.b = b; }
++            P.prototype.sum = function () { return this.a + this.b; };
++            function Q(x) { this.x = x; return { y: x }; }
++            function R(x) { this.x = x; return 5; }
++            function T() { this.t = new.target === T; }
++            function E(x) { if (x > 3) throw new Error("bad" + x); this.x = x; }
++            function U(x) { this.u = x; if (x > 2) return; this.v = x; }
++            function twice(x) { return x * 2; }
++            function V(x) { this.w = x > 1 ? twice(x) : -x; }
++            function B(x) { P.call(this, x, 1); this.c = 3; }
++            B.prototype = Object.create(P.prototype);
++            class C extends P { constructor(x) { super(x, 2); this.d = 4; } }
++            function run(n) {
++                var s = 0;
++                for (var i = 0; i < n; i++) {
++                    var p = new P(i, 1); s += p.sum();
++                    var q = new Q(i); s += q.y + (q.x === undefined ? 1 : 0) + (q instanceof Q ? 100 : 0);
++                    var r = new R(i); s += r.x + (r instanceof R ? 1 : 0);
++                    s += new T().t ? 1 : 0;
++                    var u = new U(i); s += u.u + (u.v === undefined ? 10 : u.v);
++                    s += new V(i).w;
++                    var b = new B(i); s += b.sum() + b.c + (b instanceof P ? 1 : 0);
++                    var c = new C(i); s += c.sum() + c.d;
++                }
++                return s;
++            }
++            out.push(run(20));
++            var msg = "";
++            for (var j = 0; j < 6; j++) {
++                try { new E(j); msg += j; } catch (e) {
++                    msg += "|" + e.message + "|" + /at E \(/.test(e.stack);
++                }
++            }
++            out.push(msg);
++            P.prototype = { sum: function () { return -1; } };
++            out.push(run(3));
++            P.prototype = 7;
++            var o = new P(1, 2);
++            out.push(Object.getPrototypeOf(o) === Object.prototype, o.a + o.b);
++            function Count(x) { this.k = x; }
++            var made = 0;
++            Object.defineProperty(Count, "prototype", { value: { m: 1 }, writable: false });
++            for (var k = 0; k < 5; k++) made += new Count(k).m + new Count(k).k;
++            out.push(made);
++        })();
++        console.log(out.join(" "));
++    "#;
++    assert!(
++        reg_ops(src)
++            .iter()
++            .any(|op| matches!(op, chidori_js::reg::ROp::InlineNew { .. })),
++        "no `new` was expanded"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["1990 0123|bad4|true|bad5|true 57 true 3 15"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(13) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+

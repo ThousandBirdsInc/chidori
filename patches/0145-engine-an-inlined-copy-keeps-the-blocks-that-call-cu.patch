@@ -1,0 +1,77 @@
+From 8cc406a6e78b99660cd4d728073b3e4148eb1957 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 16:16:43 +0000
+Subject: [PATCH] engine: an inlined copy keeps the blocks that call, cutting
+ only throws
+
+A copy used to replace every block that calls, reached only through
+effect-free ops, with a jump back to the original call. Where that block
+is the hot path (aa's li/Vb branches, oe's qg branch, ej) the guard passed
+and the copy then always fell back: 300K wasted guards per run, and the
+callee never ran inline. Now only a block that throws is cut; a call in a
+copy is copied as it is (and expanded in turn by the next round).
+
+full.js callgrind: Ir 11,194.3M -> 11,064.2M (-1.16%), D1mr 85.03M -> 83.81M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/inline.rs | 27 ++++++++++-----------------
+ 1 file changed, 10 insertions(+), 17 deletions(-)
+
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 03c01f5..b2383d8 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -60,9 +60,9 @@
+ //!   and names the callee position; a throw there adds the callee's frame
+ //!   to the stack trace at that position, then the caller's at the call.
+ //! * Calls inside the callee: copied as they are (they run one level
+-//!   deeper, as they would have). A block that calls (or throws) and is
+-//!   reached only through ops without effects (a guard clause's error path,
+-//!   a rare slow path) is not copied: its first op becomes a jump to the
++//!   deeper, as they would have). A block that throws (calls on its way
++//!   or not) and is reached only through ops without effects (a guard
++//!   clause's error path) is not copied: its first op becomes a jump to the
+ //!   original call, which then runs the whole call from the start — nothing
+ //!   done so far was observable.
+ //! * A call inside a copy is expanded in turn by the next round (two in
+@@ -381,19 +381,12 @@ fn pure(op: &ROp) -> bool {
+     }
+ }
+ 
+-/// Calls and throws: a block holding one is better not copied when it
+-/// need not be (see [`Copyable`]).
++/// Throws: a block ending in one is better not copied when it need not be
++/// (see [`Copyable`]). A block that only calls is copied: the path through
++/// it is often the hot one, and a copy that jumps back to the call there
++/// runs the guard and its work for nothing.
+ fn leaves_copy(op: &ROp) -> bool {
+-    matches!(
+-        op,
+-        ROp::Call { .. }
+-            | ROp::CallRegs { .. }
+-            | ROp::New { .. }
+-            | ROp::CallSpread { .. }
+-            | ROp::NewSpread { .. }
+-            | ROp::Throw { .. }
+-            | ROp::ThrowConstAssign
+-    )
++    matches!(op, ROp::Throw { .. } | ROp::ThrowConstAssign)
+ }
+ 
+ /// Ops that end a block without falling through.
+@@ -777,8 +770,8 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
+             work.push((t, d));
+         }
+     }
+-    // A block that calls or throws, reached only through ops without an
+-    // effect, need not be copied: it becomes a jump to the original call.
++    // A block that throws, reached only through ops without an effect,
++    // need not be copied: it becomes a jump to the original call.
+     let mut cut = vec![false; n];
+     for x in 0..n {
+         if !leaves_copy(&code[x]) || !(seen[x][0] || seen[x][1]) {
+-- 
+2.43.0
+
