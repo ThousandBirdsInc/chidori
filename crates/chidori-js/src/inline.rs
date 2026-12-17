@@ -1351,6 +1351,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             call_pos: reg.pos[pc],
             seen: Default::default(),
             seen_at: Default::default(),
+            seen_obj: Default::default(),
         });
         sites.push(Site {
             pc,

@@ -125,8 +125,23 @@ thread_local! {
     /// slots released by a finished VM are reused by the next one.
     static POOL: RefCell<Vec<&'static GcBox>> = const { RefCell::new(Vec::new()) };
     static NEXT_HEAP: Cell<u32> = const { Cell::new(1) };
+    /// Bumped whenever slots are freed on this thread (a sweep that
+    /// reclaims anything, a heap released): while it stays put, a slot
+    /// holds the same object it did, so a cache may know an object by its
+    /// slot's address and the epoch it saw it at.
+    static SLOT_EPOCH: Cell<u64> = const { Cell::new(0) };
     /// Every live [`Rooted`] value on this thread.
     static ROOTS: RefCell<RootTable> = RefCell::new(RootTable::default());
+}
+
+/// See `SLOT_EPOCH`.
+#[inline(always)]
+pub(crate) fn slot_epoch() -> u64 {
+    SLOT_EPOCH.with(|e| e.get())
+}
+
+fn bump_slot_epoch() {
+    SLOT_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
 }
 
 /// Move a batch of free slots into `into`, allocating a new chunk when the
@@ -848,6 +863,7 @@ impl Vm {
             // A dictionary-mode prototype cached by an inline cache may have
             // been reclaimed; a new object in its slot must not match.
             crate::value::bump_dict_epoch();
+            bump_slot_epoch();
         }
 
         self.gc_collections.set(self.gc_collections.get() + 1);
@@ -907,6 +923,7 @@ impl Vm {
         // Compiled code outlives a VM in the per-thread source caches, and its
         // inline caches may name dictionary-mode objects of this heap.
         crate::value::bump_dict_epoch();
+        bump_slot_epoch();
         lists.free.append(&mut lists.quarantine);
         // `try_with`: during thread teardown the pool may already be gone,
         // in which case the slots are simply not reused.

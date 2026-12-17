@@ -2819,3 +2819,73 @@ fn inlined_calls_read_their_arguments_where_they_are() {
         );
     }
 }
+
+/// An inline guard that knows its callee by the heap slot of the function
+/// object it last let through forgets it once slots are freed: functions
+/// allocated after the one it knew was collected (one of them in its slot)
+/// never run that one's copy. A callee that captures the caller's own
+/// variables, and a `new`, keep checking the function itself.
+#[test]
+fn inlined_call_guard_forgets_freed_slots() {
+    let mut e = Engine::new();
+    e.vm.gc_auto = false;
+    // Register-tier code, so the calls are expanded.
+    fn eval(e: &mut Engine, src: &str) -> chidori_js::Value {
+        let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
+        let f = e.vm.make_closure(std::rc::Rc::new(proto), Vec::new());
+        let v =
+            e.vm.call(
+                chidori_js::Value::Object(f),
+                chidori_js::Value::Undefined,
+                &[],
+            )
+            .expect("runs");
+        e.vm.release_host_roots();
+        v
+    }
+    let v = eval(
+        &mut e,
+        r#"
+            function c(x) { return x + 1; }
+            function P(x) { this.x = x; }
+            function mk(m) { return (x) => x * m; }
+            function user() { try { return c(0) + c(1) + c(2); } catch (e) { return -1; } }
+            function made() { return new P(1).x + new P(2).x + new P(3).x; }
+            function outer(n) {
+                var k = n;
+                function own(x) { return x + k; }
+                return own(0) + own(1) + own(2);
+            }
+            user() + ":" + made() + ":" + outer(1) + ":" + outer(2);
+            "#,
+    );
+    assert_eq!(e.vm.to_string_lossy(&v), "6:6:6:9");
+    let v = eval(&mut e, "c");
+    let chidori_js::Value::Object(old) = v else {
+        panic!("{v:?}")
+    };
+    eval(&mut e, "c = null; 0");
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    assert!(old.is_collected());
+    // The first loop makes one function object a turn, and the first few
+    // take the slots the collection freed, `c`'s among them. (Each `try`
+    // keeps its code from running as a loop or function kernel, which
+    // would make the calls itself.)
+    let v = eval(
+        &mut e,
+        r#"
+            var cs = [], r = [];
+            for (var k = 0; k < 40; k++) cs.push(mk(k));
+            for (var k = 0; k < 40; k++) { try { c = cs[k]; r.push(user()); } catch (e) {} }
+            r.join(",")
+            "#,
+    );
+    let want: Vec<String> = (0..40).map(|k| (3 * k).to_string()).collect();
+    assert_eq!(e.vm.to_string_lossy(&v), want.join(","));
+    let v = eval(
+        &mut e,
+        "P = function (x) { this.x = -x; }; made() + ':' + outer(3)",
+    );
+    assert_eq!(e.vm.to_string_lossy(&v), "-6:12");
+}

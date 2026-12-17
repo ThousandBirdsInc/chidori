@@ -89,16 +89,40 @@ fn inline_guard(
     let (Some(site), Value::Object(o)) = (site, callee) else {
         return false;
     };
+    let me = Rc::as_ptr(caller) as usize;
+    if site.seen_obj.get() == (o.ptr_id(), me, crate::gc::slot_epoch()) && site.cell_ups == 0 {
+        return true;
+    }
+    inline_guard_obj(site, *o, caller, cells)
+}
+
+/// [`inline_guard`] past its object check: look at the function the
+/// object holds.
+#[inline(never)]
+fn inline_guard_obj(
+    site: &crate::reg::InlineSite,
+    o: JsObject,
+    caller: &Rc<BytecodeFunction>,
+    cells: &[Rc<RefCell<Value>>],
+) -> bool {
     let b = o.borrow();
     let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
         return false;
     };
     let hit = site.seen_at.get() == (Rc::as_ptr(bf) as usize, Rc::as_ptr(caller) as usize);
-    if hit {
+    let ok = if hit {
         site.cell_ups == 0 || inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
     } else {
         inline_guard_full(site, bf, caller, cells)
+    };
+    if ok {
+        site.seen_obj.set((
+            o.ptr_id(),
+            Rc::as_ptr(caller) as usize,
+            crate::gc::slot_epoch(),
+        ));
     }
+    ok
 }
 
 /// [`inline_guard`] for a callee and caller it has not just seen: check

@@ -254,6 +254,12 @@ pub struct InlineSite {
     /// borrow (`seen` keeps both allocations, so no other closure can come
     /// to have either address while they are here).
     pub seen_at: std::cell::Cell<(usize, usize)>,
+    /// The heap slot of the function object whose closure `seen.0` is,
+    /// with the caller's address and the slot epoch
+    /// ([`crate::gc::slot_epoch`]) the guard let it through at: until
+    /// slots are freed the slot holds that same function, so a callee in
+    /// it passes without a look inside (but for the caller's own cells).
+    pub seen_obj: std::cell::Cell<(usize, usize, u64)>,
 }
 
 /// Marks a [`RegProto::pos`] entry of an expanded body's op.
