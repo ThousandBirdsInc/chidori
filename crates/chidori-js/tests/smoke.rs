@@ -2228,3 +2228,45 @@ fn lean_call_cells_and_suspension() {
     assert_eq!(base.0, ["va0,va1,va2/6 vb0,vb1/4"], "{base:?}");
     assert_eq!(run_budgeted(&reg, None), base);
 }
+
+/// The lean entry resets exactly the registers a function may read before
+/// writing them (`RegProto::entry_mask`): with the others written first in
+/// between (holes in the mask), and past the 64 registers the mask covers
+/// (every register below the bound then), what an earlier call left is
+/// never what a later one reads.
+#[test]
+fn lean_entry_resets_what_is_read_first() {
+    let src = r#"
+        function holes(a, k) { var x = a + 1; var y; var z = x * 2; var w; if (k & 1) y = z; if (k & 2) w = x; var t = z + x; return typeof y + typeof w + t; }
+        BIG
+        var seen = {};
+        for (var i = 0; i < 24; i++) {
+            seen[holes(i, i % 4)] = 1;
+            seen[holes({}, 0)] = 1;
+            seen["big:" + big(i, i % 2)] = 1;
+            [0, 1].map(function (k) { return holes(k, 0); }).forEach(function (r) { seen["m:" + r] = 1; });
+        }
+        console.log(Object.keys(seen).length, Object.keys(seen).filter(function (k) { return /undefined/.test(k); }).length);
+    "#.replace("BIG", "function big(p, q) { var v0 = p + 0; var v1 = p + 1; var v2 = p + 2; var v3 = p + 3; var v4 = p + 4; var v5 = p + 5; var v6 = p + 6; var v7 = p + 7; var v8 = p + 8; var v9 = p + 9; var v10 = p + 10; var v11 = p + 11; var v12 = p + 12; var v13 = p + 13; var v14 = p + 14; var v15 = p + 15; var v16 = p + 16; var v17 = p + 17; var v18 = p + 18; var v19 = p + 19; var v20 = p + 20; var v21 = p + 21; var v22 = p + 22; var v23 = p + 23; var v24 = p + 24; var v25 = p + 25; var v26 = p + 26; var v27 = p + 27; var v28 = p + 28; var v29 = p + 29; var v30 = p + 30; var v31 = p + 31; var v32 = p + 32; var v33 = p + 33; var v34 = p + 34; var v35 = p + 35; var v36 = p + 36; var v37 = p + 37; var v38 = p + 38; var v39 = p + 39; var v40 = p + 40; var v41 = p + 41; var v42 = p + 42; var v43 = p + 43; var v44 = p + 44; var v45 = p + 45; var v46 = p + 46; var v47 = p + 47; var v48 = p + 48; var v49 = p + 49; var v50 = p + 50; var v51 = p + 51; var v52 = p + 52; var v53 = p + 53; var v54 = p + 54; var v55 = p + 55; var v56 = p + 56; var v57 = p + 57; var v58 = p + 58; var v59 = p + 59; var v60 = p + 60; var v61 = p + 61; var v62 = p + 62; var v63 = p + 63; var v64 = p + 64; var v65 = p + 65; var v66 = p + 66; var v67 = p + 67; var late; if (q) late = 1; return typeof late + (v0 + v1 + v2 + v3 + v4 + v5 + v6 + v7 + v8 + v9 + v10 + v11 + v12 + v13 + v14 + v15 + v16 + v17 + v18 + v19 + v20 + v21 + v22 + v23 + v24 + v25 + v26 + v27 + v28 + v29 + v30 + v31 + v32 + v33 + v34 + v35 + v36 + v37 + v38 + v39 + v40 + v41 + v42 + v43 + v44 + v45 + v46 + v47 + v48 + v49 + v50 + v51 + v52 + v53 + v54 + v55 + v56 + v57 + v58 + v59 + v60 + v61 + v62 + v63 + v64 + v65 + v66 + v67); }");
+    let [stack, reg] = both_tiers(&src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(run_budgeted(&reg, None), base);
+    assert!(base.1.is_empty(), "{base:?}");
+    assert_eq!(base.0, ["51 33"], "{base:?}");
+    let reg_of = |name: &str| {
+        use chidori_js::bytecode::Const;
+        reg.consts
+            .iter()
+            .find_map(|c| match c {
+                Const::Func(p) if p.name == name => p.reg.clone(),
+                _ => None,
+            })
+            .expect("register program")
+    };
+    let (h, b) = (reg_of("holes"), reg_of("big"));
+    assert!(
+        h.entry_init <= 64 && h.entry_mask != (1 << h.entry_init) - 1,
+        "{h:?}"
+    );
+    assert!(b.entry_init > 64, "{b:?}");
+}

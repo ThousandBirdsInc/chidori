@@ -67,12 +67,26 @@ pub struct Localized {
     /// hold `undefined` in when the body starts. Every slot at or above it
     /// is written before it is read. `num_locals` when not worked out.
     pub entry_init: u32,
+    /// The slots below `entry_init` the code may read before writing them,
+    /// one bit each, when `entry_init` is at most 64 (it writes the others
+    /// first); every bit below `entry_init` otherwise.
+    pub entry_mask: u64,
+}
+
+/// Every bit below `n` (all 64 from 64 up).
+pub fn low_bits(n: u32) -> u64 {
+    if n >= 64 {
+        u64::MAX
+    } else {
+        (1u64 << n) - 1
+    }
 }
 
 fn bail(code: Vec<Op>, num_cells: u32) -> Localized {
     Localized {
         code,
         entry_init: 0,
+        entry_mask: 0,
         num_locals: 0,
         localized: vec![false; num_cells as usize].into_boxed_slice(),
     }
@@ -175,11 +189,12 @@ pub fn localize(
         *op = rewrite;
     }
 
-    let (num_locals, entry_init) = share_slots(&mut out, num_locals);
+    let (num_locals, entry_init, entry_mask) = share_slots(&mut out, num_locals);
     let localized: Box<[bool]> = protected.iter().map(|p| !p).collect();
     Localized {
         code: out,
         entry_init,
+        entry_mask,
         num_locals,
         localized,
     }
@@ -263,13 +278,13 @@ fn ones(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
 /// (generators, async) and parameters bound by the prologue keep the old
 /// layout among themselves.
 ///
-/// Also returns the slot bound [`Localized::entry_init`], from the same
-/// liveness: a local live into the entry block is one the code may read
-/// before writing it.
-fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32) {
+/// Also returns the slot bound [`Localized::entry_init`] and the slots
+/// [`Localized::entry_mask`], from the same liveness: a local live into the
+/// entry block is one the code may read before writing it.
+fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32, u64) {
     let n = num_locals as usize;
     let len = code.len();
-    let unchanged = (num_locals, num_locals);
+    let unchanged = (num_locals, num_locals, low_bits(num_locals));
     // Bound the analysis cost (blocks × locals bits, locals² interference)
     // for pathological bodies; they keep one slot per local.
     if !(1..=4096).contains(&n) || len == 0 || len.saturating_mul(n) > 64 << 20 {
@@ -497,14 +512,19 @@ fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32) {
         .map(|l| color[l as usize] + 1)
         .max()
         .unwrap_or(0);
+    let entry_mask = if entry_init <= 64 {
+        ones(&live_in[..w]).fold(0u64, |m, l| m | 1 << color[l as usize])
+    } else {
+        u64::MAX
+    };
     if slots == num_locals {
         debug_assert!(color.iter().enumerate().all(|(l, &c)| c == l as u32));
-        return (num_locals, entry_init);
+        return (num_locals, entry_init, entry_mask);
     }
     for op in code.iter_mut() {
         if let Some(l) = local_mut(op) {
             *l = color[*l as usize];
         }
     }
-    (slots, entry_init)
+    (slots, entry_init, entry_mask)
 }

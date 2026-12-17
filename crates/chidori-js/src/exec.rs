@@ -3728,7 +3728,17 @@ impl Vm {
             if frame.lean == crate::reg::LEAN_CELLS {
                 self.release_lean_cells(&mut frame);
             }
-            clear_lean_frame_parts(&mut frame);
+            // Those parts are nearly always empty again by the time the
+            // code leaves: asked here, so that only one that holds
+            // something costs a call.
+            if !(frame.args.is_empty()
+                && frame.handlers.is_empty()
+                && frame.pending_completion.is_none()
+                && frame.finally_parks.is_empty()
+                && frame.enumerators.is_empty())
+            {
+                clear_lean_frame_parts(&mut frame);
+            }
         }
         debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
         debug_assert!(matches!(frame.new_target, Value::Undefined));
@@ -3805,7 +3815,7 @@ impl Vm {
             return;
         };
         if creg.entry_init != 0 {
-            clear_entry(&mut f.locals, creg.entry_init);
+            clear_entry(&mut f.locals, creg.entry_init, creg.entry_mask);
         }
         if creg.lean == crate::reg::LEAN_CELLS {
             self.push_frame_cells(f, proto);
@@ -11675,15 +11685,27 @@ fn clear_stale_cold(f: &mut Frame) {
 
 /// The lean entry's half of `Frame::stale`: reset the registers a function
 /// may read before it writes them (`RegProto::entry_init`) to the
-/// `undefined` a fresh frame holds.
+/// `undefined` a fresh frame holds: those `mask` names when `n` is at
+/// most 64 (`RegProto::entry_mask`), the first `n` otherwise.
 #[inline]
-fn clear_entry(regs: &mut [Value], n: u16) {
-    for slot in &mut regs[..n as usize] {
+fn clear_entry(regs: &mut [Value], n: u16, mask: u64) {
+    #[inline(always)]
+    fn reset(slot: &mut Value) {
         if slot.may_be_counted() {
             Value::clear(slot);
         } else {
             std::mem::forget(std::mem::replace(slot, Value::Undefined));
         }
+    }
+    if n <= 64 {
+        let regs = &mut regs[..64];
+        let mut m = mask;
+        while m != 0 {
+            reset(&mut regs[m.trailing_zeros() as usize]);
+            m &= m - 1;
+        }
+    } else {
+        regs[..n as usize].iter_mut().for_each(reset);
     }
 }
 

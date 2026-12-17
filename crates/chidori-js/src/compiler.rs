@@ -2618,6 +2618,7 @@ impl Compiler {
                 code: fc.code,
                 num_locals: 0,
                 entry_init: 0,
+                entry_mask: 0,
                 localized: vec![false; fc.num_cells as usize].into_boxed_slice(),
             }
         };
@@ -2685,7 +2686,10 @@ impl Compiler {
         // The function-level half of the lean call path's conditions (see
         // `RegProto::lean`); the translator judged the code.
         let reg = reg.map(|mut r| {
-            r.entry_init = r.entry_init.min(loc.entry_init as u16);
+            if u32::from(r.entry_init) >= loc.entry_init {
+                r.entry_init = loc.entry_init as u16;
+                r.entry_mask = loc.entry_mask;
+            }
             if cells_live != 0 && r.lean != crate::reg::LEAN_NONE {
                 r.lean = crate::reg::LEAN_CELLS;
             }

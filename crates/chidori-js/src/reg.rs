@@ -178,6 +178,12 @@ pub struct RegProto {
     /// written before it is read: a later binding by its first store, an
     /// operand slot by the op that pushes it.
     pub entry_init: u16,
+    /// When `entry_init` is at most 64: the registers below it the lean
+    /// entry resets, one bit each
+    /// ([`crate::localize::Localized::entry_mask`]); the code writes the
+    /// others before it reads them too. Above 64 every register below
+    /// `entry_init` is reset.
+    pub entry_mask: u64,
     /// Whether the lean entry has more to do than bind the arguments:
     /// registers to reset (`entry_init`) or cells to give the frame
     /// ([`LEAN_CELLS`]). Set by the compiler.
@@ -1790,6 +1796,7 @@ pub fn regify(
         direct_units,
         lean,
         entry_init: num_locals as u16,
+        entry_mask: crate::localize::low_bits(num_locals),
         entry_work: true,
         code: e.code,
         costs: e.costs.into_boxed_slice(),
