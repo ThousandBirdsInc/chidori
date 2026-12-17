@@ -5,7 +5,8 @@
 //! exists. With it on, every op the register loop executes is counted by
 //! SITE (the address of the op in its function's code), together with the
 //! site executed just before it, so a report can rank ops, adjacent op
-//! pairs and (with `CHIDORI_REG_DUMP=<file>`) every site with its operands.
+//! pairs and (with `CHIDORI_REG_DUMP=<file>`) every site with its operands,
+//! the function named with its code's address (`name#addr@pc`).
 //!
 //! Pure instrumentation: it reads nothing but the op and never changes what
 //! runs.
@@ -43,10 +44,12 @@ pub fn record(op: &ROp, func: &str, pc: usize) {
     HIST.with(|h| {
         let mut h = h.borrow_mut();
         h.total += 1;
-        let e = h
-            .sites
-            .entry(addr)
-            .or_insert_with(|| (0, variant(op), format!("{func}@{pc}: {op:?}")));
+        let e = h.sites.entry(addr).or_insert_with(|| {
+            // The code's base address tells apart functions that share a
+            // (minified) name.
+            let base = addr - pc * std::mem::size_of::<ROp>();
+            (0, variant(op), format!("{func}#{base:x}@{pc}: {op:?}"))
+        });
         e.0 += 1;
         let prev = h.prev;
         if prev != 0 {
