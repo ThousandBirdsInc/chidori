@@ -76,6 +76,42 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
     None
 }
 
+/// The guard of an expanded call ([`crate::reg::ROp::InlineCall`]):
+/// whether `callee` runs the body that was copied, over the same captured
+/// variables the copy reads through `caller`'s.
+#[inline]
+fn inline_guard(
+    site: Option<&crate::reg::InlineSite>,
+    callee: &Value,
+    caller: &BytecodeFunction,
+    cells: &[Rc<RefCell<Value>>],
+) -> bool {
+    let (Some(site), Value::Object(o)) = (site, callee) else {
+        return false;
+    };
+    let Some(proto) = site.proto.get() else {
+        return false;
+    };
+    let b = o.borrow();
+    let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
+        return false;
+    };
+    Rc::ptr_eq(bf.proto.get(), proto)
+        && bf.captured_with.is_empty()
+        && bf.captured_priv_env.is_none()
+        && site.ups.iter().all(|&(c, a)| {
+            let mine = if a & crate::inline::UP_CELL != 0 {
+                cells.get((a & !crate::inline::UP_CELL) as usize)
+            } else {
+                caller.upvalues.get(a as usize)
+            };
+            match (bf.upvalues.get(c as usize), mine) {
+                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+                _ => false,
+            }
+        })
+}
+
 /// Peek a call op's callee: the Rust closure when it is a native function.
 #[inline]
 fn peek_native(v: &Value) -> Option<NativeFn> {
@@ -7231,6 +7267,28 @@ impl Vm {
                         let v = tryv!(self.construct(&ctor_v, args, &ctor_v));
                         wr!(*dst, v);
                     }
+                    ROp::InlineCall { func, site, fail } => {
+                        if !COUNTING
+                            && self.call_depth < self.max_call_depth
+                            && self.trace_sink.is_none()
+                            && frame.with_scope.is_empty()
+                            && inline_guard(
+                                reg.inlines.get(*site as usize),
+                                &regs[*func as usize & RM],
+                                &frame.func,
+                                &frame.cells,
+                            )
+                        {
+                            self.call_depth += 1;
+                        } else {
+                            ops = code[*fail as usize..].iter();
+                        }
+                    }
+                    ROp::InlineRet { dst, src, target } => {
+                        self.call_depth -= 1;
+                        wr!(*dst, rd!(*src));
+                        ops = code[*target as usize..].iter();
+                    }
                     ROp::Ret { src } => {
                         // `rd!` honors the translator's consume marker: `return x`
                         // of a LOCAL clones (an enclosing `finally` can still read
@@ -7411,6 +7469,13 @@ impl Vm {
         comp: Completion,
         throw_pos: Option<u32>,
     ) -> Result<RegCtl, Value> {
+        // A throw from a call body expanded in place leaves that call here:
+        // the callee's frame goes on the trace, and the throw is this
+        // frame's from the call.
+        let throw_pos = match throw_pos {
+            Some(p) if p & crate::reg::INLINE_POS != 0 => self.leave_inline(frame, &comp, p),
+            p => p,
+        };
         // Original-site attribution: a `finally` may park this throw and
         // re-raise it from a later op, so remember where it really started.
         if frame.unwind_pos.is_none() && matches!(comp, Completion::Throw(_)) {
@@ -7452,6 +7517,25 @@ impl Vm {
             Completion::Throw(e) => Err(e),
             Completion::Jump { target, .. } => Ok(RegCtl::Jump(target as usize)),
         }
+    }
+
+    /// Leave the expanded call whose body op at position entry `p` (an
+    /// `INLINE_POS` mark) threw: the call level it entered ends, the
+    /// callee's activation is added to the trace at its own position, and
+    /// the caller's position is the call's.
+    #[cold]
+    #[inline(never)]
+    fn leave_inline(&mut self, frame: &Frame, comp: &Completion, p: u32) -> Option<u32> {
+        let proto = frame.func.proto.get();
+        let reg = proto.reg.as_ref()?;
+        let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
+        let s = reg.inlines.get(site as usize)?;
+        self.call_depth -= 1;
+        if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
+            let at = (cpos != crate::reg::NO_POS).then_some(cpos);
+            self.record_unwind_frame(e, callee, at);
+        }
+        Some(s.call_pos)
     }
 
     /// `ROp::NewObjectTpl` body: build the literal from template `tpl`,

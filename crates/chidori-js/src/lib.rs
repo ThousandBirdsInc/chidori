@@ -36,6 +36,7 @@ pub mod generator;
 pub mod host;
 mod ic;
 pub mod image;
+pub mod inline;
 pub mod iter;
 /// Cranelift baseline JIT for the typed kernel tier; present only under the
 /// opt-in `jit` feature (see docs/cranelift-jit.md and the lint note above).

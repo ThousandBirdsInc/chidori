@@ -131,6 +131,12 @@ impl FuncRef {
         Rc::ptr_eq(&a.0, &b.0)
     }
 
+    /// The compiled function to change in place, when this reference is
+    /// its only holder and it is compiled (not still encoded).
+    pub fn get_mut(&mut self) -> Option<&mut FuncProto> {
+        Rc::get_mut(Rc::get_mut(&mut self.0)?.ready.get_mut()?)
+    }
+
     /// The compiled function, decoding it on first use.
     pub fn get(&self) -> &Rc<FuncProto> {
         self.0.ready.get_or_init(|| {

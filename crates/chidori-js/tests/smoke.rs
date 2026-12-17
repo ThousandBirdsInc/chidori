@@ -1962,3 +1962,125 @@ fn finished_calls_keep_no_closure_alive() {
         "{v:?}"
     );
 }
+
+/// A call of a small function declared in an enclosing scope runs a copy
+/// of the callee's code in the caller (inline.rs) behind a guard. Every
+/// part of what the call shows stays: a binding that later holds another
+/// function, two closures of one declaration over different variables,
+/// `this` in sloppy and strict code, missing and extra arguments, writes to
+/// captured variables, a binding in its TDZ, a getter, throws from the
+/// callee and from what it calls (message and stack), a callee that calls,
+/// and a `switch`. Both tiers agree, under every op budget too.
+#[test]
+fn inlined_calls_keep_call_semantics() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var k = 1, count = 0;
+            function inc(x) { count++; return x + k; }
+            function add(a, b) { return a + b; }
+            function pick(s) { switch (s) { case "a": return 1; case "b": return 2; case "c": return 3; default: return 0; } }
+            function guard(a) { if (a === null) throw new Error("bad " + a); return a; }
+            function px(o) { return o.x; }
+            function sl() { return typeof this; }
+            function tdz() { return late; }
+            function twice(x) { return inc(inc(x)); }
+            function user(n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    s += inc(i) + add(i, 1, 2) + pick("abcd"[i % 4]) + guard(i) + px({ x: i }) + twice(i);
+                    if (add(i) !== add(i)) s += 1000;
+                }
+                return s;
+            }
+            out.push(user(30), count, sl());
+            var other = function (x) { return -x; };
+            inc = other;
+            out.push(user(3), count);
+            var msg = "";
+            function catcher() {
+                try { guard(null); } catch (e) { msg += e.message + "|" + /at guard/.test(e.stack) + "|"; }
+                try { px(null); } catch (e) { msg += (e instanceof TypeError) + "|" + /at px/.test(e.stack) + "|"; }
+                var g = { get x() { throw new Error("getter"); } };
+                try { px(g); } catch (e) { msg += /at get x[\s\S]*at px/.test(e.stack) + "|"; }
+                try { tdz(); } catch (e) { msg += (e instanceof ReferenceError) + "|"; }
+            }
+            for (var i = 0; i < 3; i++) catcher();
+            let late = 5;
+            out.push(msg, tdz());
+            function mk(v) {
+                function get(o) { return o === v; }
+                function use(o) { return get(o); }
+                return use;
+            }
+            var u1 = mk(1), u2 = mk(2), hits = 0;
+            for (var i = 0; i < 20; i++) hits += u1(1) + u2(1) * 10 + u2(2) * 100;
+            out.push(hits);
+        })();
+        (function () {
+            "use strict";
+            function st() { return typeof this; }
+            function call() { return st(); }
+            out.push(call(), call());
+        })();
+        console.log(out.join(" "));
+    "#;
+    assert!(
+        reg_ops(src)
+            .iter()
+            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
+        "nothing was inlined"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["32340 90 object 3018 90 bad null|true|true|true|true|true|bad null|true|true|true|true|true|bad null|true|true|true|true|true| 5 2020 undefined undefined"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(23).chain(total - 3..=total + 2) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// Recursion that passes through a call expanded in place reaches the
+/// call-depth limit at exactly the depth it does on the stack tier: the
+/// copy enters a call level as the call would.
+#[test]
+fn inlined_calls_count_toward_the_depth_limit() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var depth = 0;
+            function down(n) { depth = n; return step(n); }
+            function step(n) { return down(n + 1); }
+            function leaf(n) { return n; }
+            function lean(n) { depth = n; return leaf(n) === -1 ? 0 : lean(leaf(n) + 1); }
+            [down, lean].forEach(function (f) {
+                try { f(0); } catch (e) { out.push(e instanceof RangeError, depth); }
+            });
+        })();
+        console.log(out.join(" "));
+    "#;
+    let src = src.to_string();
+    let got = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let [stack, reg] = both_tiers(&src);
+            (run_budgeted(&stack, None), run_budgeted(&reg, None))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got.0, got.1);
+    assert!(got.0 .0[0].starts_with("true "), "{got:?}");
+}

@@ -269,6 +269,13 @@ thread_local! {
     static TIER_POLICY: std::cell::Cell<TierPolicy> = const { std::cell::Cell::new(TierPolicy::ALL) };
 }
 
+/// Whether calls are expanded in place (inline.rs); `CHIDORI_INLINE=0`
+/// turns it off, for same-binary comparisons.
+fn inline_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("CHIDORI_INLINE").is_none_or(|v| v != "0"))
+}
+
 /// The tier policy in force on this thread.
 pub fn tier_policy() -> TierPolicy {
     TIER_POLICY.with(|p| p.get())
@@ -2708,7 +2715,7 @@ impl Compiler {
         } else {
             Some(self.source_info().clone())
         };
-        FuncProto {
+        let mut proto = FuncProto {
             eval_scopes: fc.eval_scopes.clone(),
             name: fc.name,
             kernels,
@@ -2751,7 +2758,13 @@ impl Compiler {
             inherit_home: fc.inherit_home,
             templates: fc.templates,
             obj_tpls: fc.obj_tpls,
+        };
+        // The whole unit is compiled once its root is: expand small calls
+        // in place throughout it (inline.rs).
+        if self.fns.is_empty() && self.regify && inline_enabled() {
+            crate::inline::inline_tree(&mut proto);
         }
+        proto
     }
 
     // ---- hoisting ----

@@ -195,7 +195,41 @@ pub struct RegProto {
     pub kernel_resume: Box<[(u32, u32)]>,
     /// Jump tables of the [`ROp::Switch`] ops, indexed by the op's `table`.
     pub switches: Box<[SwitchTable]>,
+    /// The calls expanded in place by inline.rs, indexed by the `site` of
+    /// their [`ROp::InlineCall`]. Not kept in the compiled-code cache: a
+    /// program read back from it has none, and each `InlineCall` then always
+    /// takes its call.
+    #[serde(skip)]
+    pub inlines: Box<[InlineSite]>,
+    /// Where an op of an expanded body stands in the function it was copied
+    /// from: the [`RegProto::pos`] entry of such an op is
+    /// `INLINE_POS | k`, and entry `k` here is `(site, position in the
+    /// callee)` ([`NO_POS`] for none). A throw there reports the callee's
+    /// frame at that position, then this one at the call.
+    #[serde(skip)]
+    pub inline_pos: Box<[(u32, u32)]>,
 }
+
+/// One call expanded in place ([`RegProto::inlines`]).
+#[derive(Debug)]
+pub struct InlineSite {
+    /// The address of the function whose body was copied, while the unit
+    /// is being rewritten.
+    pub addr: usize,
+    /// That function (set once the whole unit is rewritten).
+    pub proto: std::cell::OnceCell<std::rc::Rc<crate::bytecode::FuncProto>>,
+    /// `(callee upvalue, caller upvalue)`: the captured variables the copy
+    /// reads through the caller's upvalue of the same variable. The guard
+    /// checks each pair holds the same cell.
+    pub ups: Box<[(u32, u32)]>,
+    /// The position of the original call.
+    pub call_pos: u32,
+}
+
+/// Marks a [`RegProto::pos`] entry of an expanded body's op.
+pub const INLINE_POS: u32 = 0x8000_0000;
+/// No position (in [`RegProto::inline_pos`]).
+pub const NO_POS: u32 = u32::MAX;
 
 /// Where one outcome of a [`ROp::Switch`] goes, and what it costs.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -214,7 +248,7 @@ pub struct SwitchArm {
 /// value of the constant's own type, so numbers and strings are looked up
 /// separately; among equal constants the earliest compare wins, as it
 /// would in the run.
-#[derive(serde::Serialize, serde::Deserialize, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct SwitchTable {
     /// `dense[v]` is the outcome for the integer `v` (`0` covers `-0` too:
     /// they are strictly equal). A `v` that is no case holds `default`.
@@ -805,6 +839,24 @@ pub enum ROp {
         dst: u16,
         ctor: u16,
         args: u16,
+    },
+    /// The head of a call expanded in place (inline.rs): when `regs[func]`
+    /// is a closure of the function [`RegProto::inlines`]`[site]` names,
+    /// sharing the captured variables the copy reads, the copied body that
+    /// follows runs as the call, one call level deep; otherwise (and always
+    /// under an op budget) this goes to `fail`, the original call op.
+    InlineCall {
+        func: u16,
+        site: u32,
+        fail: u32,
+    },
+    /// The return of a body expanded by [`ROp::InlineCall`]: leave the call
+    /// level it entered, put `regs[src]` in the call's destination `dst`,
+    /// and go on at `target`, the op after the original call.
+    InlineRet {
+        dst: u16,
+        src: u16,
+        target: u32,
     },
     Ret {
         src: u16,
@@ -1737,6 +1789,8 @@ pub fn regify(
         ic,
         pos: rpos.into_boxed_slice(),
         kernel_resume: kernel_resume.into_boxed_slice(),
+        inlines: Box::new([]),
+        inline_pos: Box::new([]),
     })
 }
 
@@ -2097,7 +2151,7 @@ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u1
     (min_target as usize >= k).then(|| dsts.into_boxed_slice())
 }
 
-fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
     match op {
         ROp::Jmp { target }
         | ROp::BrTrue { target, .. }
@@ -2111,6 +2165,8 @@ fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
         | ROp::CmpBrNil { target, .. }
         | ROp::CmpBrCellK { target, .. }
         | ROp::TypeofBr { target, .. }
+        | ROp::InlineCall { fail: target, .. }
+        | ROp::InlineRet { target, .. }
         | ROp::CompletionJump { target, .. } => Some(target),
         _ => None,
     }
