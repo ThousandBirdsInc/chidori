@@ -7384,6 +7384,36 @@ impl Vm {
                             ops = code[*fail as usize..].iter();
                         }
                     }
+                    ROp::InlineCallUp {
+                        func,
+                        idx,
+                        site,
+                        fail,
+                    } => {
+                        let cell = &frame.func.upvalues[*idx as usize];
+                        if !COUNTING
+                            && self.call_depth < self.max_call_depth
+                            && self.trace_sink.is_none()
+                            && frame.with_scope.is_empty()
+                            && inline_guard(
+                                reg.inlines.get(*site as usize),
+                                &cell.borrow(),
+                                &frame.func,
+                                &frame.cells,
+                            )
+                        {
+                            self.call_depth += 1;
+                        } else {
+                            // The `LoadUpvalue` the guard stood in for.
+                            let slot = cell.borrow();
+                            if matches!(*slot, Value::Uninitialized) {
+                                drop(slot);
+                                tdz_throw!();
+                            }
+                            Value::put(&mut regs[*func as usize & RM], slot.clone());
+                            ops = code[*fail as usize..].iter();
+                        }
+                    }
                     ROp::InlineRet { dst, src, target } => {
                         self.call_depth -= 1;
                         wr!(*dst, rd!(*src));

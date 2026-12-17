@@ -863,7 +863,10 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     // An expanded call's own op (the guard's fallback) stays a call.
     let mut fallback = std::collections::HashSet::new();
     for op in reg.code.iter() {
-        if let ROp::InlineCall { fail, .. } | ROp::InlineNew { fail, .. } = op {
+        if let ROp::InlineCall { fail, .. }
+        | ROp::InlineCallUp { fail, .. }
+        | ROp::InlineNew { fail, .. } = op
+        {
             fallback.insert(*fail as usize);
         }
     }
@@ -1336,6 +1339,41 @@ fn arms_mut(t: &mut SwitchTable) -> impl Iterator<Item = &mut crate::reg::Switch
         .chain(std::iter::once(&mut t.default))
 }
 
+/// Which ops of `code` something other than falling through reaches: a
+/// branch, a handler, a switch arm or a loop kernel's exit.
+fn targeted(code: &[ROp], switches: &[SwitchTable], resume: &[(u32, u32)]) -> Vec<bool> {
+    let mut t = vec![false; code.len() + 1];
+    let mut mark = |x: u32| {
+        if let Some(b) = t.get_mut(x as usize) {
+            *b = true;
+        }
+    };
+    for op in code {
+        if let Some(x) = rop_target_mut(&mut op.clone()) {
+            mark(*x);
+        }
+        if let ROp::PushTryHandler { catch, finally, .. } = op {
+            mark(*catch);
+            mark(*finally);
+        }
+    }
+    for tab in switches {
+        for arm in tab
+            .dense
+            .iter()
+            .chain(tab.nums.iter().map(|(_, a)| a))
+            .chain(tab.strs.iter().map(|(_, a)| a))
+            .chain(std::iter::once(&tab.default))
+        {
+            mark(arm.target);
+        }
+    }
+    for &(_, x) in resume {
+        mark(x);
+    }
+    t
+}
+
 /// Put each site's guard and body in front of its call op, and move every
 /// original target to where its op went.
 fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
@@ -1350,28 +1388,59 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
     let mut costs: Vec<u32> = Vec::with_capacity(out.capacity());
     let mut pos: Vec<u32> = Vec::with_capacity(out.capacity());
     let mut orig: Vec<bool> = Vec::with_capacity(out.capacity());
+    let targeted = targeted(&old, &switches[..first_site_table], &reg.kernel_resume);
     let mut sites = sites.into_iter().peekable();
     for (pc, op) in old.into_iter().enumerate() {
         map[pc] = out.len() as u32;
         if sites.peek().is_some_and(|s| s.pc == pc) {
             let s = sites.next().expect("peeked");
+            // A call whose callee is loaded from an upvalue just before it
+            // (and consumed by it) has the load fused into the guard
+            // (`ROp::InlineCallUp`): the guard takes the load's place, its
+            // cost and its position.
+            let fused = match (out.last(), orig.last()) {
+                (Some(&ROp::LoadUpvalue { dst, idx }), Some(true))
+                    if s.new_this.is_none()
+                        && s.func & TAKE != 0
+                        && dst == s.func & !TAKE
+                        && !targeted[pc] =>
+                {
+                    Some(idx)
+                }
+                _ => None,
+            };
+            let (cost, at) = match fused {
+                Some(_) => {
+                    out.pop();
+                    orig.pop();
+                    let at = pos.pop().unwrap_or(NO_POS);
+                    (costs.pop().unwrap_or(0), at)
+                }
+                None => (0, old_pos[pc]),
+            };
             let start = out.len() as u32 + 1;
             let call = start + s.body.len() as u32;
-            out.push(match s.new_this {
-                Some(this) => ROp::InlineNew {
+            out.push(match (s.new_this, fused) {
+                (Some(this), _) => ROp::InlineNew {
                     func: s.func,
                     this,
                     site: s.site,
                     fail: call,
                 },
-                None => ROp::InlineCall {
+                (None, Some(idx)) => ROp::InlineCallUp {
+                    func: s.func & !TAKE,
+                    idx,
+                    site: s.site,
+                    fail: call,
+                },
+                (None, None) => ROp::InlineCall {
                     func: s.func,
                     site: s.site,
                     fail: call,
                 },
             });
-            costs.push(0);
-            pos.push(old_pos[pc]);
+            costs.push(cost);
+            pos.push(at);
             orig.push(false);
             for (mut bop, p) in s.body.into_iter().zip(s.pos) {
                 if let Some(t) = rop_target_mut(&mut bop) {

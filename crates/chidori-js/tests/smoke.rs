@@ -2026,9 +2026,10 @@ fn inlined_calls_keep_call_semantics() {
         console.log(out.join(" "));
     "#;
     assert!(
-        reg_ops(src)
-            .iter()
-            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
+        reg_ops(src).iter().any(|op| matches!(
+            op,
+            chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
+        )),
         "nothing was inlined"
     );
     let [stack, reg] = both_tiers(src);
@@ -2302,9 +2303,10 @@ fn inlined_call_guard_sees_a_new_closure() {
         console.log(out.join(" "));
     "#;
     assert!(
-        reg_ops(src)
-            .iter()
-            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
+        reg_ops(src).iter().any(|op| matches!(
+            op,
+            chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
+        )),
         "nothing was inlined"
     );
     let [stack, reg] = both_tiers(src);
@@ -2365,7 +2367,10 @@ fn nested_inlined_calls_keep_call_semantics() {
     let ops = reg_ops(src);
     assert!(
         ops.iter()
-            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
+            .filter(|op| matches!(
+                op,
+                chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
+            ))
             .count()
             >= 12,
         "the nested call was not expanded"
@@ -2550,7 +2555,10 @@ fn inlined_calls_bind_read_only_parameters_in_place() {
     assert!(
         reg_ops(src)
             .iter()
-            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
+            .filter(|op| matches!(
+                op,
+                chidori_js::reg::ROp::InlineCall { .. } | chidori_js::reg::ROp::InlineCallUp { .. }
+            ))
             .count()
             >= 9,
         "the calls were not expanded"
@@ -2658,6 +2666,73 @@ fn inlined_constructors_behave_as_new() {
             .2
             .expect("budget installed");
     for k in (0..=total + 2).step_by(13) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// A call whose callee is loaded from an upvalue just before it has the
+/// load folded into its guard (`ROp::InlineCallUp`): the guard reads the
+/// variable itself, and only a failing guard loads it for the original
+/// call. A binding that comes to hold another function and then the first
+/// one again, missing arguments, a throw that leaves the copy for the
+/// original call, a caught throw, recursion through the copy and a throw's
+/// stack all stay as the call has them. Both tiers agree, under every op
+/// budget too.
+#[test]
+fn inlined_calls_read_their_callee_in_the_guard() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var k = 2;
+            function f(a, b) { return b === undefined ? a * k : a + b; }
+            function g(a) { if (a < 0) throw new Error("neg" + a); return a + 1; }
+            function h(n) { return n <= 0 ? 0 : n + h2(n - 1); }
+            function h2(n) { return h(n); }
+            function t(a) { try { return g(a); } catch (e) { return e.message; } }
+            function user(n) {
+                var s = [];
+                for (var i = -2; i < n; i++) {
+                    s.push(f(i), f(i, 3), t(i), h(i > 0 ? i : 0));
+                    try { s.push(g(i)); } catch (e) { s.push(e.message, /at g/.test(e.stack)); }
+                }
+                return s.join(",");
+            }
+            out.push(user(5));
+            var saved = f;
+            f = function (a) { return "x" + a; };
+            out.push(user(1));
+            f = saved;
+            k = 3;
+            out.push(user(1));
+        })();
+        console.log(out.join(" "));
+    "#;
+    assert!(
+        reg_ops(src)
+            .iter()
+            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCallUp { .. })),
+        "no guard reads its callee"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["-4,1,neg-2,0,neg-2,true,-2,2,neg-1,0,neg-1,true,0,3,1,0,1,2,4,2,1,2,\
+          4,5,3,3,3,6,6,4,6,4,8,7,5,10,5 \
+          x-2,x-2,neg-2,0,neg-2,true,x-1,x-1,neg-1,0,neg-1,true,x0,x0,1,0,1 \
+          -6,1,neg-2,0,neg-2,true,-3,2,neg-1,0,neg-1,true,0,3,1,0,1"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(7) {
         assert_eq!(
             run_budgeted(&stack, Some(k)),
             run_budgeted(&reg, Some(k)),

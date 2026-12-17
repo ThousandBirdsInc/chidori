@@ -880,6 +880,18 @@ pub enum ROp {
         site: u32,
         fail: u32,
     },
+    /// `LoadUpvalue { dst: func, idx }` fused with the [`ROp::InlineCall`]
+    /// that follows it: the guard reads the callee from upvalue `idx`
+    /// itself, and only when it fails is the callee loaded into
+    /// `regs[func]` (as the `LoadUpvalue` would have, uninitialized binding
+    /// and all) on the way to `fail`. The call op consumes `regs[func]`, so
+    /// nothing else reads it.
+    InlineCallUp {
+        func: u16,
+        idx: u32,
+        site: u32,
+        fail: u32,
+    },
     /// The head of a `new` expanded in place (inline.rs): as
     /// [`ROp::InlineCall`], and when the guard passes and `regs[func]`'s
     /// own `prototype` is an object, a fresh object inheriting from it goes
@@ -2220,6 +2232,7 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
         | ROp::CmpBrCellK { target, .. }
         | ROp::TypeofBr { target, .. }
         | ROp::InlineCall { fail: target, .. }
+        | ROp::InlineCallUp { fail: target, .. }
         | ROp::InlineNew { fail: target, .. }
         | ROp::InlineRet { target, .. }
         | ROp::InlineRetNew { target, .. }
