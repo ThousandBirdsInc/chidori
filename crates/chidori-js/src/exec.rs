@@ -99,7 +99,7 @@ fn inline_guard(
             && std::ptr::eq(seen.1.as_ptr(), Rc::as_ptr(caller))
     };
     if hit {
-        inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
+        site.cell_ups == 0 || inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
     } else {
         inline_guard_full(site, bf, caller, cells)
     }
