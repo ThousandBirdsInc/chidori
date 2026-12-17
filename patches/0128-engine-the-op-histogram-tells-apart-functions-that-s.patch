@@ -1,0 +1,58 @@
+From 7b2d1410e097f8a7c37b85cad22542e14cf14dc9 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 03:26:04 +0000
+Subject: [PATCH] engine: the op histogram tells apart functions that share a
+ name
+
+The per-site dump (`reg-histogram`, `CHIDORI_REG_DUMP`) named each site
+`name@pc`. In a minified bundle many functions share one-letter names, so
+sites of different functions merged in the text and a call site could not
+be matched to its callee. Sites are now written `name#addr@pc`, where
+`addr` is the address of the function's code, which is what the call-site
+analysis for call inlining needed (each call op's successor site names its
+callee).
+
+Instrumentation only: the default build does not compile this module, so
+instruction counts are unchanged (benchmark 12.19 billion, 108.79 million
+ops).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/regstats.rs | 13 ++++++++-----
+ 1 file changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/crates/chidori-js/src/regstats.rs b/crates/chidori-js/src/regstats.rs
+index cf1f645..82a0994 100644
+--- a/crates/chidori-js/src/regstats.rs
++++ b/crates/chidori-js/src/regstats.rs
+@@ -5,7 +5,8 @@
+ //! exists. With it on, every op the register loop executes is counted by
+ //! SITE (the address of the op in its function's code), together with the
+ //! site executed just before it, so a report can rank ops, adjacent op
+-//! pairs and (with `CHIDORI_REG_DUMP=<file>`) every site with its operands.
++//! pairs and (with `CHIDORI_REG_DUMP=<file>`) every site with its operands,
++//! the function named with its code's address (`name#addr@pc`).
+ //!
+ //! Pure instrumentation: it reads nothing but the op and never changes what
+ //! runs.
+@@ -43,10 +44,12 @@ pub fn record(op: &ROp, func: &str, pc: usize) {
+     HIST.with(|h| {
+         let mut h = h.borrow_mut();
+         h.total += 1;
+-        let e = h
+-            .sites
+-            .entry(addr)
+-            .or_insert_with(|| (0, variant(op), format!("{func}@{pc}: {op:?}")));
++        let e = h.sites.entry(addr).or_insert_with(|| {
++            // The code's base address tells apart functions that share a
++            // (minified) name.
++            let base = addr - pc * std::mem::size_of::<ROp>();
++            (0, variant(op), format!("{func}#{base:x}@{pc}: {op:?}"))
++        });
+         e.0 += 1;
+         let prev = h.prev;
+         if prev != 0 {
+-- 
+2.43.0
+

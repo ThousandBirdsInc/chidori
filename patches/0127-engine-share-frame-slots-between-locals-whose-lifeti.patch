@@ -1,0 +1,560 @@
+From 407f3654931931a00926e149c269973be01b1688 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 02:20:21 +0000
+Subject: [PATCH] engine: share frame slots between locals whose lifetimes
+ never overlap
+
+Every localized binding used to get a slot of its own, so a function with
+many short-lived variables (one per switch case, per block, per loop) had
+a register file as large as its declaration count, and every lean return
+cleared all of it. The localization pass now runs a liveness analysis
+over the stack bytecode and gives locals that are never live at the same
+time the same slot (greedy coloring of the interference graph). The
+register tier, loop kernels and function kernels are all built after this
+pass, so they see the smaller numbering.
+
+The rewrite keeps every slot read seeing the value it saw before: a write
+conflicts with everything live after it, the implicit `undefined` of a
+fresh frame counts as live from the entry, and the TDZ marker written by
+`InitLocalTdz` is an ordinary definition. Locals live into any catch,
+finally or delegation handler keep a slot of their own, `EndFinally` may
+continue at any parked completion's target, parameters bound by the
+prologue stay distinct, and generator and async functions are left alone.
+
+On the console benchmark the hottest functions shrink a lot: xk 67 -> 16
+registers, Qk 38 -> 20, Fi 33 -> 21, Ha 21 -> 10; the register slots
+cleared on frame recycle fall from 67.0M to 49.1M.
+
+callgrind (full.js): I refs 12,190.0M -> 12,113.6M (-0.63%), D1 misses
+111.6M -> 108.5M, LLd 15.09M -> 15.09M, recycle_lean_frame self 634.0M ->
+550.5M. The analysis adds about 11M of compile time, included above.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/kernel.rs   |   7 +-
+ crates/chidori-js/src/localize.rs | 318 ++++++++++++++++++++++++++++++
+ crates/chidori-js/tests/smoke.rs  | 145 ++++++++++++++
+ 3 files changed, 469 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/kernel.rs b/crates/chidori-js/src/kernel.rs
+index 55598e8..0ce34bc 100644
+--- a/crates/chidori-js/src/kernel.rs
++++ b/crates/chidori-js/src/kernel.rs
+@@ -322,6 +322,12 @@ pub fn kernelize_function(
+ /// let the pass treat a jumped-into loop as single-entry.
+ fn op_targets(op: &Op) -> Vec<u32> {
+     let mut out = Vec::new();
++    op_targets_into(op, &mut out);
++    out
++}
++
++/// [`op_targets`], appended to `out` (no allocation of its own).
++pub(crate) fn op_targets_into(op: &Op, out: &mut Vec<u32>) {
+     match op {
+         Op::Jump(t)
+         | Op::JumpIfTrue(t)
+@@ -349,7 +355,6 @@ fn op_targets(op: &Op) -> Vec<u32> {
+         Op::MarkDelegationHandler(t) if *t != u32::MAX => out.push(*t),
+         _ => {}
+     }
+-    out
+ }
+ 
+ /// A virtual operand-stack entry during translation. The entry at stack
+diff --git a/crates/chidori-js/src/localize.rs b/crates/chidori-js/src/localize.rs
+index 3a54109..0e409bf 100644
+--- a/crates/chidori-js/src/localize.rs
++++ b/crates/chidori-js/src/localize.rs
+@@ -43,6 +43,10 @@
+ //! carry `Load/StoreCell` fallbacks), or an `arguments` object (parameter
+ //! aliasing). Bailing preserves the status quo exactly.
+ //!
++//! Localized bindings whose live ranges never overlap then share a slot
++//! ([`share_slots`]), so the local file — and the register file built on
++//! it — holds no more slots than the function keeps values at once.
++//!
+ //! Determinism: this is a compile-time-only rewrite; for a given source it
+ //! always produces the same bytecode, and the runtime semantics of every
+ //! rewritten op are identical to the original (same values, same TDZ
+@@ -165,6 +169,7 @@ pub fn localize(
+         *op = rewrite;
+     }
+ 
++    let num_locals = share_slots(&mut out, num_locals);
+     let localized: Box<[bool]> = protected.iter().map(|p| !p).collect();
+     Localized {
+         code: out,
+@@ -172,3 +177,316 @@ pub fn localize(
+         localized,
+     }
+ }
++
++/// How an op touches a local slot (only the four local ops exist before
++/// fusion, which runs after this pass).
++#[derive(Clone, Copy)]
++enum Access {
++    Read(u32),
++    /// Overwrites the slot without reading it.
++    Write(u32),
++    /// Reads the slot (the TDZ check) and then overwrites it.
++    ReadWrite(u32),
++}
++
++fn access(op: &Op) -> Option<Access> {
++    match *op {
++        Op::LoadLocal(l) => Some(Access::Read(l)),
++        Op::StoreLocal(l) | Op::InitLocalTdz(l) => Some(Access::Write(l)),
++        Op::StoreLocalChecked(l) => Some(Access::ReadWrite(l)),
++        _ => None,
++    }
++}
++
++fn local_mut(op: &mut Op) -> Option<&mut u32> {
++    match op {
++        Op::LoadLocal(l) | Op::StoreLocal(l) | Op::InitLocalTdz(l) | Op::StoreLocalChecked(l) => {
++            Some(l)
++        }
++        _ => None,
++    }
++}
++
++/// Bit `i` of the set stored in `words`.
++fn bit(words: &[u64], i: u32) -> bool {
++    words[i as usize / 64] & (1 << (i % 64)) != 0
++}
++
++fn set_bit(words: &mut [u64], i: u32) {
++    words[i as usize / 64] |= 1 << (i % 64);
++}
++
++fn clear_bit(words: &mut [u64], i: u32) {
++    words[i as usize / 64] &= !(1 << (i % 64));
++}
++
++/// The members of the set stored in `words`, ascending.
++fn ones(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
++    words.iter().enumerate().flat_map(|(w, &bits)| {
++        let mut b = bits;
++        std::iter::from_fn(move || {
++            if b == 0 {
++                return None;
++            }
++            let t = b.trailing_zeros();
++            b &= b - 1;
++            Some(w as u32 * 64 + t)
++        })
++    })
++}
++
++/// Give locals whose live ranges never overlap the same slot, so the
++/// frame's local (and register) file shrinks: every slot a function
++/// addresses is cleared when its frame is recycled, and fewer slots touch
++/// fewer cache lines. Returns the new number of slots.
++///
++/// The slot-level behavior of the code is unchanged: two locals share a
++/// slot only when neither is live (may still be read) at any point where
++/// the other is written, so every read sees exactly the value it saw
++/// before — including the implicit `undefined` a fresh frame starts with
++/// (a local read before any write is live from the entry) and the TDZ
++/// marker `InitLocalTdz` writes (that write is a definition like any
++/// other, and a TDZ-checking store is a read).
++///
++/// Control flow the op stream does not spell out is handled
++/// conservatively: a local live on entry to any exception handler (catch,
++/// finally, or `yield*` delegation) may be needed after a throw from
++/// anywhere, so it keeps a slot of its own; a finally's `EndFinally` may
++/// continue at any parked completion's target. Functions that suspend
++/// (generators, async) and parameters bound by the prologue keep the old
++/// layout among themselves.
++fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
++    let n = num_locals as usize;
++    let len = code.len();
++    // Bound the analysis cost (blocks × locals bits, locals² interference)
++    // for pathological bodies; they keep one slot per local.
++    if !(2..=4096).contains(&n) || len.saturating_mul(n) > 64 << 20 {
++        return num_locals;
++    }
++    // Block leaders, handler entries and parked-completion targets.
++    let mut leader = vec![false; len + 1];
++    leader[0] = true;
++    let mut handlers: Vec<u32> = Vec::new();
++    let mut completions: Vec<u32> = Vec::new();
++    let mut targets: Vec<u32> = Vec::new();
++    for (i, op) in code.iter().enumerate() {
++        if matches!(
++            op,
++            Op::Yield
++                | Op::YieldStar
++                | Op::Await
++                | Op::GeneratorStart
++                | Op::AsyncReturn
++                | Op::DisposeAsyncNext
++        ) {
++            return num_locals;
++        }
++        targets.clear();
++        crate::kernel::op_targets_into(op, &mut targets);
++        for &t in &targets {
++            match leader.get_mut(t as usize) {
++                Some(l) => *l = true,
++                None => return num_locals,
++            }
++        }
++        match op {
++            Op::PushTryHandler { .. } | Op::MarkDelegationHandler(_) => {
++                handlers.extend_from_slice(&targets)
++            }
++            Op::CompletionJump { target, .. } => completions.push(*target),
++            _ => {}
++        }
++        if !targets.is_empty()
++            || matches!(
++                op,
++                Op::Jump(_) | Op::Return | Op::ReturnUndefined | Op::Throw | Op::EndFinally
++            )
++        {
++            leader[i + 1] = true;
++        }
++    }
++    // Basic blocks: ops `starts[b]..starts[b + 1]`.
++    let mut starts: Vec<u32> = Vec::new();
++    let mut block_of = vec![u32::MAX; len];
++    for i in 0..len {
++        if leader[i] {
++            starts.push(i as u32);
++        }
++        block_of[i] = starts.len() as u32 - 1;
++    }
++    let nb = starts.len();
++    starts.push(len as u32);
++    let ops = |b: usize| &code[starts[b] as usize..starts[b + 1] as usize];
++    // Successor lists, flattened: `succ[succ_at[b]..succ_at[b + 1]]`. A
++    // target at the end of the code returns: nothing is live there.
++    let mut succ_at: Vec<u32> = Vec::with_capacity(nb + 1);
++    let mut succ: Vec<u32> = Vec::new();
++    for b in 0..nb {
++        succ_at.push(succ.len() as u32);
++        let last = &code[starts[b + 1] as usize - 1];
++        targets.clear();
++        crate::kernel::op_targets_into(last, &mut targets);
++        if !matches!(
++            last,
++            Op::Jump(_) | Op::Return | Op::ReturnUndefined | Op::Throw
++        ) {
++            targets.push(starts[b + 1]);
++        }
++        if matches!(last, Op::EndFinally) {
++            targets.extend_from_slice(&completions);
++            targets.extend_from_slice(&handlers);
++        }
++        let from = succ.len();
++        succ.extend(
++            targets
++                .iter()
++                .filter(|&&t| (t as usize) < len)
++                .map(|&t| block_of[t as usize]),
++        );
++        succ[from..].sort_unstable();
++        let mut keep = from;
++        for k in from..succ.len() {
++            if k == from || succ[k] != succ[keep - 1] {
++                succ[keep] = succ[k];
++                keep += 1;
++            }
++        }
++        succ.truncate(keep);
++    }
++    succ_at.push(succ.len() as u32);
++    // Per-block sets, `w` words each: upward-exposed reads (`gen`), slots
++    // the block touches (`kill`), and liveness.
++    let w = n.div_ceil(64);
++    let mut gen = vec![0u64; nb * w];
++    let mut kill = vec![0u64; nb * w];
++    for b in 0..nb {
++        let (g, k) = (&mut gen[b * w..][..w], &mut kill[b * w..][..w]);
++        for op in ops(b).iter().rev() {
++            match access(op) {
++                Some(Access::Read(l)) | Some(Access::ReadWrite(l)) => {
++                    set_bit(g, l);
++                    set_bit(k, l);
++                }
++                Some(Access::Write(l)) => {
++                    clear_bit(g, l);
++                    set_bit(k, l);
++                }
++                None => {}
++            }
++        }
++    }
++    // Backward liveness to a fixpoint.
++    let mut live_in = gen.clone();
++    let mut live_out = vec![0u64; nb * w];
++    let mut changed = true;
++    while changed {
++        changed = false;
++        for b in (0..nb).rev() {
++            for k in 0..w {
++                let mut out = 0;
++                for &s in &succ[succ_at[b] as usize..succ_at[b + 1] as usize] {
++                    out |= live_in[s as usize * w + k];
++                }
++                live_out[b * w + k] = out;
++                let inn = (out & !kill[b * w + k]) | gen[b * w + k];
++                if inn != live_in[b * w + k] {
++                    live_in[b * w + k] = inn;
++                    changed = true;
++                }
++            }
++        }
++    }
++    // A local live into a handler may be read after a throw from anywhere:
++    // it keeps a slot of its own.
++    let mut pinned = vec![0u64; w];
++    for &h in &handlers {
++        if (h as usize) < len {
++            let hb = block_of[h as usize] as usize;
++            for k in 0..w {
++                pinned[k] |= live_in[hb * w + k];
++            }
++        }
++    }
++    // Interference: a write conflicts with everything live after it.
++    let mut conflict = vec![0u64; n * w];
++    let mut live = vec![0u64; w];
++    for b in 0..nb {
++        live.copy_from_slice(&live_out[b * w..][..w]);
++        for op in ops(b).iter().rev() {
++            match access(op) {
++                Some(a @ (Access::Write(l) | Access::ReadWrite(l))) => {
++                    let row = &mut conflict[l as usize * w..][..w];
++                    for k in 0..w {
++                        row[k] |= live[k];
++                    }
++                    clear_bit(&mut live, l);
++                    if matches!(a, Access::ReadWrite(_)) {
++                        set_bit(&mut live, l);
++                    }
++                }
++                Some(Access::Read(l)) => set_bit(&mut live, l),
++                None => {}
++            }
++        }
++    }
++    // Parameters bound by the prologue (`LoadArg`/`LoadRestArgs` then a
++    // store) keep distinct slots: the direct-argument plan writes them all
++    // before the body runs.
++    let mut params = vec![0u64; w];
++    for pair in code.windows(2) {
++        if let (Op::LoadArg(_) | Op::LoadRestArgs(_), Op::StoreLocal(l)) = (&pair[0], &pair[1]) {
++            set_bit(&mut params, *l);
++        }
++    }
++    for l in ones(&params).collect::<Vec<_>>() {
++        let row = &mut conflict[l as usize * w..][..w];
++        for k in 0..w {
++            row[k] |= params[k];
++        }
++    }
++    // Make the relation symmetric (and irreflexive).
++    for l in 0..n as u32 {
++        for u in ones(&conflict[l as usize * w..][..w]).collect::<Vec<_>>() {
++            set_bit(&mut conflict[u as usize * w..][..w], l);
++        }
++    }
++    for l in 0..n as u32 {
++        clear_bit(&mut conflict[l as usize * w..][..w], l);
++    }
++    // Greedy coloring in declaration order; pinned locals take a slot of
++    // their own.
++    let mut color = vec![u32::MAX; n];
++    let mut exclusive: Vec<bool> = Vec::new();
++    let mut taken: Vec<bool> = Vec::new();
++    for l in 0..n {
++        let c = if bit(&pinned, l as u32) {
++            exclusive.len()
++        } else {
++            taken.clear();
++            taken.resize(exclusive.len(), false);
++            for u in ones(&conflict[l * w..][..w]) {
++                let c = color[u as usize];
++                if c != u32::MAX {
++                    taken[c as usize] = true;
++                }
++            }
++            (0..exclusive.len())
++                .find(|&c| !taken[c] && !exclusive[c])
++                .unwrap_or(exclusive.len())
++        };
++        if c == exclusive.len() {
++            exclusive.push(bit(&pinned, l as u32));
++        }
++        color[l] = c as u32;
++    }
++    let slots = exclusive.len() as u32;
++    if slots == num_locals {
++        return num_locals;
++    }
++    for op in code.iter_mut() {
++        if let Some(l) = local_mut(op) {
++            *l = color[*l as usize];
++        }
++    }
++    slots
++}
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 383676d..7245cf5 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1568,3 +1568,148 @@ fn cached_array_length_reads_see_every_receiver() {
+     "#;
+     assert_eq!(run(src), "0,4,7,2,3,2,42,4,2,99,5,1,2");
+ }
++
++/// Locals whose live ranges never overlap share one frame slot, so a
++/// function's register file is no bigger than the most values it holds at
++/// once. Every shape where a shared slot could leak a stale value — a
++/// `let` read in its TDZ, a loop re-entering a block, a value live into a
++/// catch or finally, a generator or async function resuming, a binding a
++/// closure captures, a sloppy `arguments` alias, parameters a direct call
++/// writes up front — behaves as with no localization at all, on both
++/// tiers and under every op budget.
++#[test]
++fn locals_with_disjoint_lifetimes_share_slots() {
++    let src = r#"
++        var out = [];
++        function tdz(n) {
++            { let a = n * 2; out.push(a); }
++            { try { out.push(b); } catch (e) { out.push(e.name); } let b = n + 1; out.push(b); }
++            { let c = "c" + n; out.push(c); }
++            try { d = 4; } catch (e) { out.push("w" + e.name); }
++            let d = 3;
++            return d;
++        }
++        function loops(n) {
++            var s = 0;
++            for (let i = 0; i < n; i++) {
++                try { out.push(c); } catch (e) { out.push(e.name); }
++                let c = i * 3;
++                var u;
++                out.push(String(u));
++                u = c + 1;
++                { let t = c + u; s += t; }
++            }
++            for (var j = 0; j < n; j++) { var k = j + s; s = k; }
++            return s;
++        }
++        function handlers(n) {
++            var x = 1, log = [];
++            try {
++                var y = n + 1;
++                x = y * 2;
++                if (n > 1) throw new Error("t" + y);
++                var z = x + 1;
++                log.push(z);
++            } catch (e) {
++                var m = e.message;
++                log.push(m, x);
++            } finally {
++                var f = x + 100;
++                log.push(f);
++            }
++            var w = 7;
++            for (var i = 0; i < n; i++) {
++                try { if (i === 1) continue; if (i === 3) break; var q = i * 2; log.push(q); }
++                finally { log.push("f" + i + x); }
++            }
++            return log.join(" ") + ":" + (x + w);
++        }
++        function* gen(n) {
++            let a = n;
++            yield a;
++            { let t = a * 5; yield t; }
++            try { let r = a + 1; yield r; } finally { out.push("gfin" + a); }
++            let b = a + 2;
++            yield b;
++        }
++        async function later(n) {
++            { let p = n * 2; out.push("p" + p); }
++            let v = await Promise.resolve(n);
++            { let q = v + 1; out.push("q" + q); }
++            return v;
++        }
++        function closures(n) {
++            let a = n;
++            const get = () => a;
++            { let t = n + 9; out.push(t); }
++            { let u = n + 8; a = u; }
++            let fs = [];
++            for (let i = 0; i < 3; i++) { let k = i * n; fs.push(() => k); }
++            return get() + ":" + fs.map((g) => g()).join(",");
++        }
++        function sloppy(p, q) {
++            { let t = p * 2; out.push(t); }
++            arguments[0] = 9;
++            out.push(p);
++            let u = q + 1;
++            return u + arguments.length;
++        }
++        function deadParams(a, b, c) { return c; }
++        function swap(a, b) { var t = a; a = b; b = t; return a + "-" + b; }
++        function cases(k) {
++            var r;
++            switch (k) {
++                case 0: var a0 = k + 1; r = a0; break;
++                case 1: var a1 = k * 10, b1 = a1 + 1; r = b1; break;
++                case 2: var a2 = "two"; r = a2 + k; break;
++                default: var a3; r = String(a3);
++            }
++            var tail;
++            return r + ":" + String(tail);
++        }
++        out.push(tdz(1), loops(3), handlers(1), handlers(4));
++        out.push([...gen(2)].join(","));
++        out.push(closures(2), sloppy(1, 2), deadParams(1, 2, 3), swap(1, 2));
++        out.push(cases(0), cases(1), cases(2), cases(3));
++        later(5).then((v) => { out.push("done" + v); console.log(out.join("|")); });
++    "#;
++    // Oracle: every binding a heap cell, so no slot is shared.
++    let cells = std::rc::Rc::new(
++        chidori_js::compiler::compile_script_passes(src, true, false).expect("compiles"),
++    );
++    let want = run_budgeted(&cells, None);
++    assert_eq!(want.1, "");
++    let [stack, reg] = both_tiers(src);
++    assert_eq!(run_budgeted(&stack, None).0, want.0);
++    assert_eq!(run_budgeted(&reg, None).0, want.0);
++    // The sharing does happen: `cases` holds at most three values at once.
++    fn find<'a>(
++        p: &'a chidori_js::bytecode::FuncProto,
++        name: &str,
++    ) -> Option<&'a chidori_js::bytecode::FuncProto> {
++        if p.name == name {
++            return Some(p);
++        }
++        p.consts.iter().find_map(|c| match c {
++            chidori_js::bytecode::Const::Func(f) => find(f, name),
++            _ => None,
++        })
++    }
++    let cases = find(&reg, "cases").expect("cases");
++    assert!(
++        cases.num_locals <= 4,
++        "cases keeps {} slots",
++        cases.num_locals
++    );
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in 0..=total + 2 {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+

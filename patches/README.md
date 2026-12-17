@@ -133,6 +133,9 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0124 | Functions that use `this` bind their parameters for a direct call | Ops −1.2%, instructions −0.54% |
 | 0125 | A write site that adds a property does the add from the register loop | Instructions −0.89%, D1 misses −3.9% |
 | 0126 | A property read the monomorphic check misses costs less on its way through the caches | Instructions −0.34% |
+| 0127 | Locals whose lifetimes never overlap share one frame slot, so frames are smaller and cheaper to clear on return | Instructions −0.63%, D1 read misses −3.8% |
+| 0128 | The op histogram tells apart minified functions that share a name | Analysis build only |
+| 0129 | Tests for what a call of a small hot function must keep (callee change, `this`, upvalues, TDZ, throws, `new`, depth limit) | Tests only |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
