@@ -1,0 +1,450 @@
+From 973b2aa6f0fcc4ebd7328c910fd6794bde4bfa50 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 21:58:37 +0000
+Subject: [PATCH] engine: a jump to a short block runs a copy of the block
+ instead
+
+A Jmp whose target is a short straight run of ops ending in a return, a
+throw, a jump or a conditional branch is replaced by a copy of that run.
+A jump to a jump goes straight to the second target. At a loop's
+back-edge the copied branch is reversed when that keeps the loop going on
+its taken edge, so each round runs one branch where it ran a jump and a
+branch; a Jmp after the copy runs only on the other edge, so no path runs
+more ops than before. The jump's budget units move to the first copied
+op, and copies share their original's inline cache. The pass runs last,
+after the switch tables are built, and remaps their targets.
+
+Console benchmark: register ops 112.50M -> 110.09M (Jmp 3.78M -> 1.37M);
+I refs 12,520.8M -> 12,480.2M (-0.32%); D1 misses 113.79M -> 115.34M;
+LLd misses 15.09M -> 15.09M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs     | 241 ++++++++++++++++++++++++++++++-
+ crates/chidori-js/tests/smoke.rs | 143 ++++++++++++++++++
+ 2 files changed, 379 insertions(+), 5 deletions(-)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 11229e0..f2329cd 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1689,13 +1689,12 @@ pub fn regify(
+     if num_regs >= TAKE as u32 || num_regs as usize > REG_WINDOW {
+         return None;
+     }
+-    let ic = (0..e.ics).map(|_| IcEntry::new()).collect();
+-    debug_assert_eq!(e.code.len(), e.costs.len());
+-    debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
+-    let kernel_resume: Vec<(u32, u32)> = kernel_resume_ips
++    let mut kernel_resume: Vec<(u32, u32)> = kernel_resume_ips
+         .iter()
+         .map(|&sip| (sip, rpc_at[sip as usize]))
+         .collect();
++    debug_assert_eq!(e.code.len(), e.costs.len());
++    debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
+     let direct_args = direct_args(&mut e.code, &kernel_resume);
+     let direct_units = direct_args
+         .as_deref()
+@@ -1704,7 +1703,19 @@ pub fn regify(
+     // not count against the function.
+     let lean = lean_class(&e.code[direct_args.as_deref().map_or(0, <[u16]>::len)..]);
+     // Last: every pass above reads branch targets off the ops themselves.
+-    let switches = build_switches(&mut e.code, &e.costs, consts).into_boxed_slice();
++    let mut switches = build_switches(&mut e.code, &e.costs, consts);
++    // After everything that reads the op sequence: it only adds ops after
++    // the argument loads, of kinds already present.
++    let mut rpos = rpos;
++    copy_jump_targets(
++        &mut e.code,
++        &mut e.costs,
++        &mut rpos,
++        &mut kernel_resume,
++        &mut switches,
++    );
++    let ic = (0..e.ics).map(|_| IcEntry::new()).collect();
++    let switches = switches.into_boxed_slice();
+     Some(RegProto {
+         switches,
+         direct_units,
+@@ -1770,6 +1781,226 @@ fn lean_class(code: &[ROp]) -> u8 {
+     class
+ }
+ 
++/// The most ops (besides the one that ends it) that [`copy_jump_targets`]
++/// copies in place of a jump.
++const COPY_MAX: usize = 4;
++
++/// Where the block a jump lands on ends, when [`copy_jump_targets`] may
++/// copy it: a short straight run of ops that ends in a return, a throw, a
++/// jump or a conditional branch.
++fn copy_block_end(code: &[ROp], start: usize) -> Option<usize> {
++    for (k, op) in code.iter().enumerate().skip(start).take(COPY_MAX + 1) {
++        match op {
++            ROp::Ret { .. }
++            | ROp::RetUndef
++            | ROp::RetCompletion
++            | ROp::Throw { .. }
++            | ROp::ThrowConstAssign
++            | ROp::Jmp { .. }
++            | ROp::BrTrue { .. }
++            | ROp::BrFalse { .. }
++            | ROp::CmpBr { .. }
++            | ROp::CmpBrK { .. }
++            | ROp::CmpBrNil { .. }
++            | ROp::CmpBrCellK { .. }
++            | ROp::TypeofBr { .. } => return Some(k),
++            // Ops tied to where they stand: the handler and completion
++            // machinery, a kernel and its fallback twin, a resume point,
++            // and the argument loads a direct call skips.
++            ROp::LoopKernel { .. }
++            | ROp::PushTryHandler { .. }
++            | ROp::PopTryHandler
++            | ROp::CompletionJump { .. }
++            | ROp::EnterFinally
++            | ROp::EndFinally
++            | ROp::IteratorClose { .. }
++            | ROp::Await { .. }
++            | ROp::Arg { .. }
++            | ROp::RestArgs { .. }
++            | ROp::Arguments { .. }
++            | ROp::ArgsLength { .. }
++            | ROp::ArgsGet { .. }
++            | ROp::Switch { .. }
++            | ROp::BrFalsyKeep { .. }
++            | ROp::BrTruthyKeep { .. }
++            | ROp::BrNotNullishKeep { .. }
++            | ROp::BrNullishUndef { .. } => return None,
++            _ => {}
++        }
++    }
++    None
++}
++
++/// The conditional branch `op` with its sense reversed, or `None` for an op
++/// that is not one.
++fn invert_branch(op: &ROp) -> Option<ROp> {
++    let mut op = op.clone();
++    match &mut op {
++        ROp::BrTrue { src, target } => {
++            op = ROp::BrFalse {
++                src: *src,
++                target: *target,
++            }
++        }
++        ROp::BrFalse { src, target } => {
++            op = ROp::BrTrue {
++                src: *src,
++                target: *target,
++            }
++        }
++        ROp::CmpBr { if_true, .. }
++        | ROp::CmpBrK { if_true, .. }
++        | ROp::CmpBrNil { if_true, .. }
++        | ROp::CmpBrCellK { if_true, .. } => *if_true = !*if_true,
++        ROp::TypeofBr { br_on_eq, .. } => *br_on_eq = !*br_on_eq,
++        _ => return None,
++    }
++    Some(op)
++}
++
++/// Replace each `Jmp` by a copy of the short block it lands on (see
++/// [`copy_block_end`]), so the jump itself no longer runs:
++///
++/// * a jump to a jump goes straight to the second one's target;
++/// * a jump to a block ending in a return, a throw or a jump becomes that
++///   block;
++/// * a jump to a block ending in a conditional branch becomes the block,
++///   whose branch is followed by a `Jmp` to where the original falls
++///   through. At a loop's back-edge the copied branch is reversed when that
++///   keeps the loop going on its taken edge: the loop then runs one branch
++///   per round where it ran a jump and a branch, and the `Jmp` runs only on
++///   the way out. Either way neither path runs more ops than before.
++///
++/// Budget units stay exact: the jump's own units are charged by the first
++/// copied op (nothing observable runs between them), each copied op
++/// charges what its original does, and the added `Jmp` charges nothing.
++/// The copies are ordinary ops: a call or a throw inside one resumes or
++/// reports at the copy, whose source position is the original's, and
++/// try-handlers are pushed and popped by ops, never by code ranges, so a
++/// copy runs under the same handlers as the jump it replaces.
++fn copy_jump_targets(
++    code: &mut Vec<ROp>,
++    costs: &mut Vec<u32>,
++    rpos: &mut Vec<u32>,
++    kernel_resume: &mut [(u32, u32)],
++    switches: &mut [SwitchTable],
++) {
++    let n = code.len();
++    // A jump to a jump takes the second one's target and units (bounded: a
++    // cycle of jumps must not spin here).
++    for i in 0..n {
++        for _ in 0..8 {
++            let ROp::Jmp { target } = &code[i] else { break };
++            let t = *target as usize;
++            match code.get(t) {
++                Some(ROp::Jmp { target: u }) if t != i && *u as usize != t => {
++                    let u = *u;
++                    costs[i] += costs[t];
++                    code[i] = ROp::Jmp { target: u };
++                }
++                _ => break,
++            }
++        }
++    }
++    let has_pos = rpos.len() == n;
++    let mut out: Vec<ROp> = Vec::with_capacity(n + n / 4);
++    let mut out_costs: Vec<u32> = Vec::with_capacity(n + n / 4);
++    let mut out_pos: Vec<u32> = Vec::new();
++    let mut map: Vec<u32> = vec![0; n + 1];
++    let mut changed = false;
++    for i in 0..n {
++        map[i] = out.len() as u32;
++        let copy = match &code[i] {
++            ROp::Jmp { target } if *target as usize != i => {
++                let t = *target as usize;
++                copy_block_end(code, t).map(|b| (t, b))
++            }
++            _ => None,
++        };
++        let Some((t, b)) = copy else {
++            out.push(code[i].clone());
++            out_costs.push(costs[i]);
++            if has_pos {
++                out_pos.push(rpos[i]);
++            }
++            continue;
++        };
++        changed = true;
++        let mut extra_units = costs[i];
++        for k in t..=b {
++            // A copied property or global access shares its original's
++            // inline cache: the same name at the same place in the source
++            // meets the same receivers, and an entry is used only after
++            // its key is verified.
++            out.push(code[k].clone());
++            out_costs.push(costs[k] + std::mem::take(&mut extra_units));
++            if has_pos {
++                out_pos.push(rpos[k]);
++            }
++        }
++        let last = out.len() - 1;
++        if let Some(inverted) = invert_branch(&out[last]) {
++            let taken = rop_target_mut(&mut out[last]).map_or(0, |t| *t);
++            let fall = (b + 1) as u32;
++            // At a back-edge, keep the loop (the code from the jump's target
++            // up to the jump) on the taken edge.
++            let inside = |x: u32| (t..=i).contains(&(x as usize));
++            let reverse = t <= i && !inside(taken) && inside(fall);
++            let rest = if reverse {
++                out[last] = inverted;
++                if let Some(tt) = rop_target_mut(&mut out[last]) {
++                    *tt = fall;
++                }
++                taken
++            } else {
++                fall
++            };
++            out.push(ROp::Jmp { target: rest });
++            out_costs.push(0);
++            if has_pos {
++                out_pos.push(rpos[b]);
++            }
++        }
++    }
++    if !changed {
++        return;
++    }
++    map[n] = out.len() as u32;
++    for op in &mut out {
++        if let ROp::PushTryHandler { catch, finally, .. } = op {
++            if *catch != u32::MAX {
++                *catch = map[*catch as usize];
++            }
++            if *finally != u32::MAX {
++                *finally = map[*finally as usize];
++            }
++            continue;
++        }
++        if let Some(t) = rop_target_mut(op) {
++            *t = map[*t as usize];
++        }
++    }
++    for (_, rpc) in kernel_resume.iter_mut() {
++        *rpc = map[*rpc as usize];
++    }
++    for table in switches.iter_mut() {
++        let arms = table
++            .dense
++            .iter_mut()
++            .chain(table.nums.iter_mut().map(|(_, a)| a))
++            .chain(table.strs.iter_mut().map(|(_, a)| a))
++            .chain(std::iter::once(&mut table.default));
++        for arm in arms {
++            arm.target = map[arm.target as usize];
++        }
++    }
++    *code = out;
++    *costs = out_costs;
++    if has_pos {
++        *rpos = out_pos;
++    }
++}
++
+ /// See [`RegProto::direct_args`].
+ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u16]>> {
+     let mut dsts = Vec::new();
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index cce4338..1f5ecd5 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1259,3 +1259,146 @@ fn tdz_dataflow_through_loops_finally_and_many_locals() {
+         "1,2,3"
+     );
+ }
++
++/// `src` compiled for the stack tier and for the register tier.
++fn both_tiers(src: &str) -> [std::rc::Rc<chidori_js::bytecode::FuncProto>; 2] {
++    [false, true].map(|regs| {
++        std::rc::Rc::new(chidori_js::compiler::compile_script_regs(src, regs).expect("compiles"))
++    })
++}
++
++/// Runs `proto` under an op budget of `budget` (none when `None`): console
++/// lines, the error (empty when none) and the budget left.
++fn run_budgeted(
++    proto: &std::rc::Rc<chidori_js::bytecode::FuncProto>,
++    budget: Option<u64>,
++) -> (Vec<String>, String, Option<u64>) {
++    let mut engine = Engine::new();
++    engine.vm.op_budget = budget;
++    let func = engine.vm.make_closure(proto.clone(), Vec::new());
++    let res = engine.vm.call(
++        chidori_js::Value::Object(func),
++        chidori_js::Value::Undefined,
++        &[],
++    );
++    let _ = engine.vm.run_jobs_until_blocked();
++    let err = match res {
++        Ok(_) => String::new(),
++        Err(e) => engine.vm.error_to_string(&e),
++    };
++    (engine.console().to_vec(), err, engine.vm.op_budget)
++}
++
++/// Every register op of every function in `src` (register tier).
++fn reg_ops(src: &str) -> Vec<chidori_js::reg::ROp> {
++    use chidori_js::bytecode::{Const, FuncProto};
++    fn walk(p: &FuncProto, out: &mut Vec<chidori_js::reg::ROp>) {
++        if let Some(reg) = &p.reg {
++            out.extend(reg.code.iter().cloned());
++        }
++        for c in &p.consts {
++            if let Const::Func(nested) = c {
++                walk(nested, out);
++            }
++        }
++    }
++    let proto = chidori_js::compiler::compile_script_regs(src, true).expect("compiles");
++    let mut out = Vec::new();
++    walk(&proto, &mut out);
++    out
++}
++
++/// A jump to a short block is replaced by a copy of the block: loops test
++/// at the bottom, an `if` arm that jumps to a `return` returns, and a jump
++/// to a jump goes straight on. Shapes where the copy must stop short or
++/// stay out (a try-handler, a `finally`, labelled `break`/`continue`, a
++/// generator, a jump landing inside a block, a temporary read twice, a
++/// `switch` run) keep their behaviour on both tiers, under every op budget
++/// too.
++#[test]
++fn jumps_to_short_blocks_are_copied() {
++    let src = r#"
++        function loops(n) {
++            var s = 0, i = 0;
++            while (i < n) { s += i; i++; }
++            for (var j = 0; j < n; j++) { if (j === 2) continue; s += j * 10; }
++            do { s++; } while (s < 50);
++            var o = { a: 1, b: 2, c: 3 }, keys = "";
++            for (var k in o) { if (k === "b") continue; keys += k; }
++            var p = { next: { next: { next: null } } }, depth = 0;
++            while (p.next !== null) { p = p.next; depth++; }
++            return s + ":" + keys + ":" + depth;
++        }
++        function rets(x) { var r; if (x) { r = 1; } else { r = 2; } return r; }
++        function twice(x) { var t = x ? x.v : 0; return t + t; }
++        function labels(n) {
++            var out = [];
++            outer: for (var i = 0; i < n; i++) {
++                inner: for (var j = 0; j < n; j++) {
++                    if (j === 1) continue outer;
++                    if (i === 2) break outer;
++                    out.push(i + "" + j);
++                }
++            }
++            return out.join(",");
++        }
++        function fin(n) {
++            var log = [];
++            for (var i = 0; i < n; i++) {
++                try { if (i === 1) continue; if (i === 3) break; log.push("t" + i); }
++                finally { log.push("f" + i); }
++            }
++            try { for (var j = 0; j < n; j++) { if (j === 2) throw new Error("e" + j); } }
++            catch (e) { log.push(e.message); }
++            return log.join(" ");
++        }
++        function* gen(n) { var i = 0; while (i < n) { yield i; i++; } }
++        function join(a, b) { var x = a ? b ? 1 : 2 : 3; return x; }
++        function sw(x, y) {
++            var r = y ? "y" : "n";
++            switch (x) { case 1: return r + 1; case 2: return r + 2; case "a": return r + "a"; default: return r; }
++        }
++        var g = [];
++        for (var v of gen(4)) g.push(v);
++        console.log(loops(5), loops(0), rets(true), rets(false), twice({ v: 4 }), twice(null));
++        console.log(labels(4), fin(5), g.join(""), join(1, 1), join(1, 0), join(0, 1));
++        console.log(sw(1, 1), sw(2, 0), sw("a", 1), sw(3, 0));
++    "#;
++    let [stack, reg] = both_tiers(src);
++    let out = run_budgeted(&stack, None);
++    assert_eq!(out, run_budgeted(&reg, None));
++    assert_eq!(
++        out.0,
++        [
++            "91:ac:2 50:ac:2 1 2 8 0",
++            "00,10 t0 f0 f1 t2 f2 f3 e2 0123 1 2 3",
++            "y1 n2 ya n",
++        ]
++    );
++    // A loop's back-edge is its conditional branch, not a jump. (A loop
++    // over numbers would be a loop kernel, whose fallback keeps its jump.)
++    let ops = reg_ops(
++        "function f(p) { var d = 0; while (p.next !== null) { p = p.next; d++; } return d; }",
++    );
++    use chidori_js::reg::ROp;
++    let back = |want_jmp: bool| {
++        ops.iter().enumerate().any(|(i, op)| match op {
++            ROp::Jmp { target } => want_jmp && (*target as usize) < i,
++            ROp::CmpBrNil { target, .. } => !want_jmp && (*target as usize) < i,
++            _ => false,
++        })
++    };
++    assert!(back(false) && !back(true), "{ops:?}");
++    // Op budgets stay exact through the copies.
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in 0..=total + 2 {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+

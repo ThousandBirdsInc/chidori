@@ -1,0 +1,220 @@
+From a01246cb231ee756058346d1b7ce9435e1b0431c Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 22:35:51 +0000
+Subject: [PATCH] engine: the register translator's dataflow sweeps less and
+ copies less
+
+The depth and maybe-TDZ dataflow that runs before every function is
+translated to registers did more work than its answer needs:
+
+- A sweep only asks for another when it changed the state of a label it
+  has already passed (a loop header reached by a back edge). A change to
+  a label further on is seen when the sweep gets there, so a function
+  without loops now converges in one sweep instead of two.
+- A function without a `finally` runs the dataflow once: the pass that
+  leaves out the finally edges draws the same edges as the one with them.
+- Label states live in a map keyed with the engine's Fx hasher instead of
+  SipHash, labels are found in a bit vector instead of by binary search,
+  and the maybe-TDZ set keeps its first 64 locals inline, so copying a
+  label's state no longer allocates.
+
+The translated programs are unchanged; only compile time falls.
+
+Benchmark (console-bench full.js, callgrind): 12,532.9M -> 12,493.0M
+instructions (-0.32%), register ops unchanged at 112.50M; D1 misses
+114.7M -> 114.2M, LLd misses 15.09M -> 15.11M. The translator's dataflow
+closure fell from 21.8M to 4.2M instructions; its hashing from 5.5M to
+about 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/reg.rs | 89 ++++++++++++++++++++++++++----------
+ 1 file changed, 64 insertions(+), 25 deletions(-)
+
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 3ab23a7..11229e0 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1081,30 +1081,45 @@ fn flow_of(op: &Op) -> FlowKind {
+ // =============================================================================
+ 
+ /// Bitset over local slots that MIGHT hold the TDZ marker at a program point.
++/// The first 64 slots live inline (the dataflow copies a set per label, and
++/// most functions have no more locals than that), the rest in `hi`.
+ #[derive(Clone, PartialEq, Eq)]
+ struct TdzSet {
+-    bits: Box<[u64]>,
++    lo: u64,
++    hi: Box<[u64]>,
+ }
+ 
+ impl TdzSet {
+     fn empty(n: u32) -> TdzSet {
+         TdzSet {
+-            bits: vec![0u64; n.div_ceil(64) as usize].into_boxed_slice(),
++            lo: 0,
++            hi: vec![0u64; n.saturating_sub(64).div_ceil(64) as usize].into_boxed_slice(),
++        }
++    }
++    fn word(&mut self, i: u32) -> &mut u64 {
++        match i / 64 {
++            0 => &mut self.lo,
++            w => &mut self.hi[w as usize - 1],
+         }
+     }
+     fn set(&mut self, i: u32) {
+-        self.bits[(i / 64) as usize] |= 1 << (i % 64);
++        *self.word(i) |= 1 << (i % 64);
+     }
+     fn clear(&mut self, i: u32) {
+-        self.bits[(i / 64) as usize] &= !(1 << (i % 64));
++        *self.word(i) &= !(1 << (i % 64));
+     }
+     fn get(&self, i: u32) -> bool {
+-        (self.bits[(i / 64) as usize] >> (i % 64)) & 1 != 0
++        let w = match i / 64 {
++            0 => self.lo,
++            w => self.hi[w as usize - 1],
++        };
++        (w >> (i % 64)) & 1 != 0
+     }
+     /// Join: a local is maybe-TDZ after the join if it is on ANY inflow edge.
+     fn union_with(&mut self, other: &TdzSet) -> bool {
+-        let mut changed = false;
+-        for (a, b) in self.bits.iter_mut().zip(other.bits.iter()) {
++        let mut changed = self.lo | other.lo != self.lo;
++        self.lo |= other.lo;
++        for (a, b) in self.hi.iter_mut().zip(other.hi.iter()) {
+             let n = *a | *b;
+             if n != *a {
+                 *a = n;
+@@ -1138,6 +1153,9 @@ fn tdz_transfer(op: &Op, tdz: &mut TdzSet) {
+     }
+ }
+ 
++/// Label states by stack ip.
++type LabelMap = HashMap<u32, LabelState, std::hash::BuildHasherDefault<crate::fxhash::FxHasher>>;
++
+ /// Per-label converged state from the pre-emission dataflow.
+ struct LabelState {
+     depth: u32,
+@@ -1319,7 +1337,13 @@ pub fn regify(
+     kernel_resume_ips.dedup();
+     labels.sort_unstable();
+     labels.dedup();
+-    let is_label = |ip: u32| labels.binary_search(&ip).is_ok();
++    let mut label_bits = vec![false; code.len() + 1];
++    for &l in &labels {
++        if let Some(b) = label_bits.get_mut(l as usize) {
++            *b = true;
++        }
++    }
++    let is_label = |ip: u32| label_bits.get(ip as usize).copied().unwrap_or(false);
+ 
+     // The conservative maybe-TDZ set for handler entries: a throw can occur
+     // at ANY point in the guarded region, so a catch/finally label assumes
+@@ -1353,10 +1377,9 @@ pub fn regify(
+     // normally-unreachable `EndFinally` as terminal.
+     let dataflow = |handler_edges: bool,
+                     endfin_linear: &dyn Fn(u32) -> bool|
+-     -> Option<(HashMap<u32, LabelState>, Vec<bool>)> {
+-        // Never iterated (get/insert only), so hasher nondeterminism is
+-        // unobservable.
+-        let mut label_states: HashMap<u32, LabelState> = HashMap::new();
++     -> Option<(LabelMap, Vec<bool>)> {
++        // Never iterated (get/insert only).
++        let mut label_states = LabelMap::default();
+         let mut visited = vec![false; code.len()];
+         let mut changed = true;
+         while changed {
+@@ -1367,18 +1390,17 @@ pub fn regify(
+                     // Merge fall-in state into the label, then continue FROM
+                     // the label's converged state.
+                     if let Some((depth, tdz)) = cur.take() {
++                        // The sweep continues from this label's state, so a
++                        // change here needs no further sweep.
+                         match label_states.get_mut(&ip) {
+                             Some(st) => {
+                                 if st.depth != depth {
+                                     return None;
+                                 }
+-                                if st.tdz.union_with(&tdz) {
+-                                    changed = true;
+-                                }
++                                st.tdz.union_with(&tdz);
+                             }
+                             None => {
+                                 label_states.insert(ip, LabelState { depth, tdz });
+-                                changed = true;
+                             }
+                         }
+                     }
+@@ -1402,17 +1424,20 @@ pub fn regify(
+                     return None;
+                 }
+                 tdz_transfer(op, &mut tdz);
+-                // Propagate to the branch target (if any).
++                // Propagate to the branch target (if any). Only a target
++                // this sweep has already passed needs another sweep: a later
++                // one is reached with the merged state.
+                 let mut edge = |target: u32, depth: u32, tdz: &TdzSet| -> Option<()> {
+                     if target as usize > code.len() {
+                         return None;
+                     }
++                    let behind = target <= ip;
+                     match label_states.get_mut(&target) {
+                         Some(st) => {
+                             if st.depth != depth {
+                                 return None;
+                             }
+-                            if st.tdz.union_with(tdz) {
++                            if st.tdz.union_with(tdz) && behind {
+                                 changed = true;
+                             }
+                         }
+@@ -1424,7 +1449,9 @@ pub fn regify(
+                                     tdz: tdz.clone(),
+                                 },
+                             );
+-                            changed = true;
++                            if behind {
++                                changed = true;
++                            }
+                         }
+                     }
+                     Some(())
+@@ -1467,12 +1494,24 @@ pub fn regify(
+         }
+         Some((label_states, visited))
+     };
+-    // Pass A: no finally edges; every EndFinally provisionally falls through.
+-    let (_, normal_visited) = dataflow(false, &|_| true)?;
+-    // Pass B: handler edges; an EndFinally falls through iff its pad is ever
+-    // entered on the normal path.
+-    let endfin_linear = |ip: u32| normal_visited[ip as usize];
+-    let (label_states, _) = dataflow(true, &endfin_linear)?;
++    // Without a `finally` the two passes draw the same edges: one does.
++    let has_finally = code.iter().any(|op| match real(op) {
++        Op::PushTryHandler { finally, .. } => *finally != u32::MAX,
++        Op::EndFinally => true,
++        _ => false,
++    });
++    let (label_states, normal_visited) = if has_finally {
++        // Pass A: no finally edges; every EndFinally provisionally falls
++        // through.
++        let (_, normal_visited) = dataflow(false, &|_| true)?;
++        // Pass B: handler edges; an EndFinally falls through iff its pad is
++        // ever entered on the normal path.
++        let endfin_linear = |ip: u32| normal_visited[ip as usize];
++        let (label_states, _) = dataflow(true, &endfin_linear)?;
++        (label_states, normal_visited)
++    } else {
++        dataflow(true, &|_| true)?
++    };
+ 
+     // Embedded-kernel validation: every kernel exit must land on a SEEDED
+     // label whose operand depth equals the exit shape's length — that is
+-- 
+2.43.0
+

@@ -1,0 +1,200 @@
+From 4c33fcfd5e14a59014c5b615b30936a557f04bd7 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 22:14:06 +0000
+Subject: [PATCH] engine: a write site that adds a property does the add from
+ the register loop
+
+A constructor that initialises `this` (`this.tag = a; this.key = c; ...`)
+adds a property at every site, on every object. The cached transition for
+that was only reachable through `ic_set_prop`: the register loop's in-place
+write missed (the site had no monomorphic shape), and the call re-borrowed
+the object and re-checked everything before reaching the write entries.
+
+Such a site now takes the shape it adds the property to as its monomorphic
+shape, with a slot no object has (`IcEntry::ADDS`). The in-place write finds
+the shape, finds no property to overwrite, and asks the site's write entries
+directly (`ic::mono_add`), which perform the cached add. A site that later
+overwrites the property on objects that have it replaces that shape as
+before. Non-extensible receivers, setters or read-only properties that
+appear up the chain, and proxies all still miss into the ordinary path.
+
+Console benchmark (callgrind, profiling build): 12,526.6M -> 12,415.6M
+instructions (-0.89%); D1 misses 117.2M -> 112.6M; LLd 15.10M -> 15.11M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |  5 +++
+ crates/chidori-js/src/exec.rs     | 11 +++--
+ crates/chidori-js/src/ic.rs       | 24 +++++++++++
+ crates/chidori-js/tests/smoke.rs  | 71 +++++++++++++++++++++++++++++++
+ 4 files changed, 108 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index a933393..8eb79b8 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -451,6 +451,11 @@ impl Default for IcEntry {
+ }
+ 
+ impl IcEntry {
++    /// [`IcEntry::own_slot`] of a write site whose monomorphic shape is one
++    /// it ADDS the property to (`crate::ic::mono_add`): no object has a slot
++    /// this high, so the in-place overwrite never takes it.
++    pub const ADDS: u32 = u32::MAX - 1;
++
+     /// A fresh, empty entry.
+     #[inline]
+     pub fn new() -> IcEntry {
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 581d044..99f679d 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4995,8 +4995,11 @@ impl Vm {
+                     }
+                     let key = PropertyKey::Str(name.clone());
+                     let new_shape = b.own_shape().cloned();
+-                    let mono_taken =
+-                        ic.own_id.get() != 0 && new_shape.as_ref().is_some_and(|s| !ic.own_is(s));
++                    // A shape the site only adds the property to gives way
++                    // to one it overwrites the property of.
++                    let mono_taken = ic.own_id.get() != 0
++                        && ic.own_slot.get() != crate::bytecode::IcEntry::ADDS
++                        && new_shape.as_ref().is_some_and(|s| !ic.own_is(s));
+                     let mut absent = true;
+                     if let Some((idx, _, prop)) = b.own_get_full_mut(&key) {
+                         absent = false;
+@@ -11702,6 +11705,8 @@ fn ic_own_store(obj: &Value, ic: &crate::bytecode::IcEntry, value: &Value) -> bo
+             Value::put(slot, value.clone());
+             true
+         }
+-        _ => false,
++        Some(PropertyKind::Accessor(_)) => false,
++        // The site adds the property to objects of this shape.
++        None => crate::ic::mono_add(&mut b, ic, value),
+     }
+ }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index c2b27e5..5e7ef6d 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -395,6 +395,22 @@ pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bo
+     }
+ }
+ 
++/// A named write to a plain object (already mutably borrowed as `b`) whose
++/// shape is the site's monomorphic one but which has no property at the
++/// site's slot: the site recorded a write that ADDS the property to objects
++/// of that shape (see [`Vm::set_add_fill`]), and its write entries say
++/// whether this one still may. Called from the register loop's in-place
++/// write, so the add a constructor makes on every object it initialises is
++/// done without entering [`Vm::ic_set_prop`]. `true` means the write was
++/// performed; `false` that nothing was done.
++#[inline(never)]
++pub(crate) fn mono_add(b: &mut ObjectData, ic: &IcEntry, value: &Value) -> bool {
++    match ic.poly() {
++        Some(cold) => set_lookup(b, cold, value),
++        None => false,
++    }
++}
++
+ /// The write entry after the first that applies, for [`set_lookup`].
+ #[inline(never)]
+ fn later_set_entry<'a>(
+@@ -784,6 +800,14 @@ impl Vm {
+             for level in &chain {
+                 level.borrow_mut().watch_chain_level();
+             }
++            // A site that has cached nothing else takes the starting shape
++            // as its monomorphic one, with no slot (`IcEntry::ADDS`): the
++            // register loop's in-place write finds the shape but no property
++            // to overwrite, and goes to [`mono_add`] instead (see there).
++            if ic.own_id.get() == 0 {
++                ic.own_slot.set(IcEntry::ADDS);
++                ic.set_own_shape(Some(from.clone()));
++            }
+             push_set(
+                 ic,
+                 SetIc {
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 65aa4a7..8a265e6 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1466,3 +1466,74 @@ fn this_functions_take_direct_arguments() {
+         );
+     }
+ }
++
++/// Writes that ADD a property (a constructor initialising `this`), once the
++/// site has cached the transition: every way the cached add must give way to
++/// the ordinary `[[Set]]`.
++#[test]
++fn cached_property_adds_respect_the_object_and_its_chain() {
++    let src = r#"
++        var log = [];
++        function P(a, b) { this.a = a; this.b = b; this[1] = a; }
++        // Warm the sites on plain receivers.
++        for (var i = 0; i < 50; i++) new P(i, i + 1);
++        var plain = new P(1, 2);
++        log.push(Object.keys(plain).join(",") + ":" + plain.a + plain.b + plain[1]);
++
++        // A non-extensible receiver at the cached starting shape: in strict
++        // code the add throws, in sloppy code it is ignored.
++        function SP(o, v) { "use strict"; o.a = v; }
++        function LP(o, v) { o.a = v; }
++        for (var i = 0; i < 50; i++) { SP({}, i); LP({}, i); }
++        var f = Object.preventExtensions({});
++        try { SP(f, 1); log.push("no throw"); } catch (e) { log.push(e instanceof TypeError); }
++        LP(f, 1);
++        log.push("a" in f);
++        var fr = Object.freeze({});
++        LP(fr, 2);
++        log.push(Object.keys(fr).length);
++
++        // A setter that appears up the prototype chain after the site cached
++        // its add: the setter runs and no own property is made.
++        var seen = [];
++        Object.defineProperty(P.prototype, "b", {
++            set: function (v) { seen.push(v); }, configurable: true });
++        var q = new P(7, 8);
++        log.push(q.hasOwnProperty("b") + ":" + seen.join(","));
++        delete P.prototype.b;
++        var q2 = new P(3, 4);
++        log.push(q2.hasOwnProperty("b") + ":" + q2.b);
++
++        // A read-only property inherited from a new prototype.
++        function C() { this.x = 1; }
++        for (var i = 0; i < 50; i++) new C();
++        var ro = Object.create(Object.defineProperty({}, "x", { value: 9, writable: false }));
++        C.call(ro);
++        log.push(ro.hasOwnProperty("x") + ":" + ro.x);
++
++        // A Proxy receiver at the same site sees its trap.
++        var trapped = [];
++        var px = new Proxy({}, { set: function (t, k, v) { trapped.push(k); t[k] = v; return true; } });
++        C.call(px);
++        log.push(trapped.join(",") + ":" + px.x);
++
++        // A symbol and an integer-like key added by the same kind of site.
++        var s = Symbol("s");
++        function K(v) { this[s] = v; this["2"] = v; this.n = v; }
++        for (var i = 0; i < 50; i++) new K(i);
++        var k = new K(5);
++        log.push(k[s] + ":" + k[2] + ":" + Object.keys(k).join(","));
++
++        // A site that first adds the property and then overwrites it on
++        // objects that already have it keeps both working.
++        function setX(o, v) { o.x = v; }
++        var objs = [];
++        for (var i = 0; i < 50; i++) { var o = {}; setX(o, i); setX(o, i * 2); objs.push(o.x); }
++        log.push(objs[49]);
++        log.join("|")
++    "#;
++    assert_eq!(
++        run(src),
++        "1,a,b:121|true|false|0|false:8|true:4|false:9|x:1|5:5:2,n|98"
++    );
++}
+-- 
+2.43.0
+

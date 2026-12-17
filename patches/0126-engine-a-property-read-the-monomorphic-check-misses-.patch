@@ -1,0 +1,191 @@
+From a047d0dbb493c4191848abcdee9ffcec16c634d3 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 23:06:54 +0000
+Subject: [PATCH] engine: a property read the monomorphic check misses costs
+ less on its way through the caches
+
+Two changes to the path a register-tier `GetProp` takes when the in-loop
+check of the site's own shape does not answer:
+
+- A site that reads `length` off arrays is marked as such
+  (`IcEntry::ARRAY_LENGTH`, set only when the site has no monomorphic shape)
+  and `first_entry_value` answers it from an array with no reified own
+  properties, instead of falling through to `ic_get_prop`. Any other
+  receiver at such a site still goes the ordinary way.
+- A cached entry's value on a prototype is read with the slot lookup inlined
+  (`ObjectData::own_kind_at_inline`) rather than through a call, and the
+  first entry's answer is returned without holding the entry borrowed.
+
+Console benchmark (callgrind, profiling build): 12,415.6M -> 12,370.5M
+instructions (-0.36%); LLd 15.11M -> 15.09M; D1 112.6M -> 116.2M. Of the
+D1 rise, 0.55M is in `first_entry_value` (it now reads the site's slot
+field first); the rest is spread over the register loop and code this
+change does not touch, which moves by as much between two builds of the
+same code.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |  5 +++++
+ crates/chidori-js/src/exec.rs     |  5 +++++
+ crates/chidori-js/src/ic.rs       | 27 +++++++++++++++++++++------
+ crates/chidori-js/src/value.rs    | 15 +++++++++++++++
+ crates/chidori-js/tests/smoke.rs  | 31 +++++++++++++++++++++++++++++++
+ 5 files changed, 77 insertions(+), 6 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 8eb79b8..943b3f5 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -456,6 +456,11 @@ impl IcEntry {
+     /// this high, so the in-place overwrite never takes it.
+     pub const ADDS: u32 = u32::MAX - 1;
+ 
++    /// [`IcEntry::own_slot`] of a read site, with no monomorphic shape, that
++    /// reads `length` off arrays (`crate::ic::first_entry_value` answers
++    /// those from the array itself).
++    pub const ARRAY_LENGTH: u32 = u32::MAX - 2;
++
+     /// A fresh, empty entry.
+     #[inline]
+     pub fn new() -> IcEntry {
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 99f679d..6a67a3c 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4789,6 +4789,11 @@ impl Vm {
+                 // only live in `props`, which is empty here).
+                 if is_arr && b.own_is_empty() && name.is_str("length") {
+                     if let Internal::Array(a) = &b.internal {
++                        // The register loop's next visit answers it before
++                        // coming here (see `IcEntry::ARRAY_LENGTH`).
++                        if ic.own_id.get() == 0 {
++                            ic.own_slot.set(crate::bytecode::IcEntry::ARRAY_LENGTH);
++                        }
+                         return Ok(Value::Number(a.len() as f64));
+                     }
+                 }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 5e7ef6d..741d7aa 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -224,15 +224,19 @@ fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -
+ /// further receiver shape), or one level up (a method read off the prototype
+ /// of instances that have own fields), or the key's recorded absence from a
+ /// chain that short. The checks are [`entry_lookup`]'s.
++///
++/// A site that reads `length` off arrays (see [`IcEntry::ARRAY_LENGTH`]) is
++/// answered here as well, from an array that has no reified own properties.
+ #[inline(never)]
+ pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
++    if ic.own_slot.get() == IcEntry::ARRAY_LENGTH {
++        return array_length(o);
++    }
+     let cold = ic.poly()?;
+     let b = o.borrow();
+-    {
+-        let first = cold.chain0.borrow();
+-        if let Some(v) = entry_value(first.as_ref()?, o, &b) {
+-            return Some(v);
+-        }
++    let v = entry_value(cold.chain0.borrow().as_ref()?, o, &b);
++    if v.is_some() {
++        return v;
+     }
+     later_entry_value(o, &b, cold)
+ }
+@@ -258,6 +262,17 @@ fn entry_value(e: &ChainIc, o: &JsObject, b: &ObjectData) -> Option<Value> {
+     None
+ }
+ 
++/// `o.length` for an array `o` whose length is its dense storage's (it has
++/// no reified own properties), for [`first_entry_value`].
++#[inline(never)]
++fn array_length(o: &JsObject) -> Option<Value> {
++    let b = o.borrow();
++    match &b.internal {
++        Internal::Array(a) if b.own_is_empty() => Some(Value::Number(a.len() as f64)),
++        _ => None,
++    }
++}
++
+ /// The entries after the first, for [`first_entry_value`]. At a site that
+ /// keeps hints the entry this receiver was answered from last time is read
+ /// directly, as the first entry is; anything else is [`later_entries`]'.
+@@ -289,7 +304,7 @@ fn slot_value(b: &ObjectData, slot: u32) -> Option<Value> {
+     if slot == ChainIc::ABSENT {
+         return b.proto.is_none().then_some(Value::Undefined);
+     }
+-    match b.own_kind_at(slot as usize)? {
++    match b.own_kind_at_inline(slot as usize)? {
+         PropertyKind::Data { value, .. } => Some(value.clone()),
+         PropertyKind::Accessor(_) => None,
+     }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 0c67351..3795a51 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -2945,6 +2945,21 @@ impl ObjectData {
+         }
+     }
+ 
++    /// [`Self::own_kind_at`], always inlined: for the cache paths that read
++    /// a slot off an object other than the receiver (a prototype), where the
++    /// call would otherwise stay out of line.
++    #[inline(always)]
++    pub fn own_kind_at_inline(&self, i: usize) -> Option<&PropertyKind> {
++        match &self.props {
++            PropStorage::Shaped { slots, .. } => match slots.get(i) {
++                Some(k) => Some(k),
++                None if i == 0 && self.one_inline => Some(&self.slot0),
++                None => None,
++            },
++            PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
++        }
++    }
++
+     /// Mutable variant of [`Self::own_kind_at`] for a SHAPED object (`None`
+     /// in dictionary mode). The caller must already know the slot is
+     /// writable — a cache that recorded a writable data property under the
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 8a265e6..383676d 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1537,3 +1537,34 @@ fn cached_property_adds_respect_the_object_and_its_chain() {
+         "1,a,b:121|true|false|0|false:8|true:4|false:9|x:1|5:5:2,n|98"
+     );
+ }
++
++/// A read site that has settled on `length` of arrays, and every receiver
++/// that must not be answered from an array's dense storage.
++#[test]
++fn cached_array_length_reads_see_every_receiver() {
++    let src = r#"
++        function len(a) { return a.length; }
++        var out = [];
++        for (var i = 0; i < 50; i++) len([1, 2, i]);
++        out.push(len([]), len([1, 2, 3, 4]));
++        var holes = [1, , 3]; holes.length = 7;
++        out.push(len(holes));
++        var extra = [1, 2]; extra.foo = 1;
++        out.push(len(extra));
++        var frozen = Object.freeze([1, 2, 3]);
++        out.push(len(frozen));
++        var ro = [1, 2]; Object.defineProperty(ro, "length", { writable: false });
++        out.push(len(ro));
++        out.push(len({ length: 42 }), len("abcd"), len(function (a, b) {}));
++        out.push(len(new Proxy([1, 2, 3], { get: function (t, k) { return k === "length" ? 99 : t[k]; } })));
++        class MyArr extends Array {}
++        var m = new MyArr(); m.push(1, 2, 3, 4, 5);
++        out.push(len(m));
++        var withProto = [1];
++        Object.setPrototypeOf(withProto, Object.create(Array.prototype, { length: { get: function () { return -1; } } }));
++        out.push(len(withProto));
++        out.push(len([9, 8]));
++        out.join(",")
++    "#;
++    assert_eq!(run(src), "0,4,7,2,3,2,42,4,2,99,5,1,2");
++}
+-- 
+2.43.0
+

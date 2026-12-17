@@ -126,6 +126,13 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0117 | A sloppy function binds `this` in the local that holds it | Instructions −0.22% |
 | 0118 | A run of strict compares against constants is one table lookup | Ops executed −3.8%, instructions −0.81% |
 | 0119 | The in-place native call test runs on a stack big enough for an unoptimised build | Test only |
+| 0120 | The register translator's dataflow sweeps less and copies less | Instructions −0.32% (compile time) |
+| 0121 | The compiler finds a scope's bindings through a name index | Instructions −0.31% (compile time) |
+| 0122 | Tests for scope lookup and the translator's dataflow | Test only |
+| 0123 | A jump to a short block runs a copy of the block instead | Ops −2.1%, instructions −0.32% |
+| 0124 | Functions that use `this` bind their parameters for a direct call | Ops −1.2%, instructions −0.54% |
+| 0125 | A write site that adds a property does the add from the register loop | Instructions −0.89%, D1 misses −3.9% |
+| 0126 | A property read the monomorphic check misses costs less on its way through the caches | Instructions −0.34% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

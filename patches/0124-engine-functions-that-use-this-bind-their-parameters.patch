@@ -1,0 +1,248 @@
+From b45591bd5195e59a3659db297ef8ad00da5c94ca Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Wed, 16 Dec 2026 22:21:30 +0000
+Subject: [PATCH] engine: functions that use this bind their parameters for a
+ direct call
+
+A function that mentions `this` starts with its this binding (and a
+new.target binding) before its argument loads, so the loads were not the
+leading run a direct call skips, and every call ran them. The translator
+now moves the loads ahead of the binding when nothing jumps into either:
+the binding only reads the frame's this and new.target into registers no
+load writes, and neither can throw or run user code. Each op keeps its
+budget units and source position.
+
+The compiler also leaves out the new.target binding of a plain function
+whose text never spells `target`, `super` or `eval`; its only other
+readers are class forms, which keep it.
+
+Console benchmark: register ops 110.09M -> 108.79M; I refs 12,480.2M ->
+12,412.8M (-0.54%); D1 misses 115.34M -> 112.67M; LLd misses 15.09M ->
+15.10M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/compiler.rs | 29 ++++++++++++--
+ crates/chidori-js/src/reg.rs      | 55 +++++++++++++++++++++++++-
+ crates/chidori-js/tests/smoke.rs  | 64 +++++++++++++++++++++++++++++++
+ 3 files changed, 142 insertions(+), 6 deletions(-)
+
+diff --git a/crates/chidori-js/src/compiler.rs b/crates/chidori-js/src/compiler.rs
+index ef2ecff..3db1ea0 100644
+--- a/crates/chidori-js/src/compiler.rs
++++ b/crates/chidori-js/src/compiler.rs
+@@ -2065,6 +2065,7 @@ impl Compiler {
+         &mut self,
+         kind: FuncKind,
+         ctor_fields: Option<&[&PropertyDefinition]>,
++        new_target: bool,
+     ) -> R {
+         let tc = self.declare("%this", false);
+         if kind == FuncKind::DerivedCtor {
+@@ -2085,9 +2086,11 @@ impl Compiler {
+             }
+             self.emit(Op::InitCell(tc));
+         }
+-        let nt = self.declare("%newtarget", false);
+-        self.emit(Op::LoadNewTarget);
+-        self.emit(Op::InitCell(nt));
++        if new_target {
++            let nt = self.declare("%newtarget", false);
++            self.emit(Op::LoadNewTarget);
++            self.emit(Op::InitCell(nt));
++        }
+         if kind == FuncKind::DerivedCtor {
+             // Instance fields/private brands install when `super()` returns,
+             // not at constructor entry. The work lives in a closure so a
+@@ -7543,9 +7546,27 @@ impl Compiler {
+                 params.span.start,
+                 body.map(|b| b.span.end).unwrap_or(params.span.end),
+             );
++        // The same scan for `new.target` alone: a plain function that uses
++        // `this` but never spells `target` or `super` (or `eval`, which
++        // could read the binding from a nested arrow) binds no
++        // `%newtarget`. Its other readers are class forms, which keep it.
++        let elide_new_target = elide_this_bindings
++            || matches!(
++                kind,
++                FuncKind::Normal | FuncKind::Async | FuncKind::Generator | FuncKind::AsyncGenerator
++            ) && !self.cur_ref().contains_eval
++                && self
++                    .source
++                    .get(
++                        params.span.start as usize
++                            ..body.map(|b| b.span.end).unwrap_or(params.span.end) as usize,
++                    )
++                    .is_some_and(|s| {
++                        !s.contains("target") && !s.contains("super") && !s.contains("eval")
++                    });
+         if !arrow {
+             if !elide_this_bindings {
+-                self.emit_this_and_new_target_bindings(kind, ctor_fields)?;
++                self.emit_this_and_new_target_bindings(kind, ctor_fields, !elide_new_target)?;
+             }
+             // The `arguments` object is materialized (an allocation per call) only
+             // when the body actually mentions `arguments` — the common case skips
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index f2329cd..4000e28 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -1651,7 +1651,7 @@ pub fn regify(
+     // multi-op window map to the window head, whose range then covers the
+     // whole emission). `rpc_at` is monotone by construction, so this fills
+     // the table left to right.
+-    let rpos: Vec<u32> = if pos.len() == code.len() {
++    let mut rpos: Vec<u32> = if pos.len() == code.len() {
+         let mut rpos = vec![0u32; e.code.len()];
+         for (ip, &p) in pos.iter().enumerate() {
+             let (start, end) = (rpc_at[ip] as usize, rpc_at[ip + 1] as usize);
+@@ -1695,6 +1695,7 @@ pub fn regify(
+         .collect();
+     debug_assert_eq!(e.code.len(), e.costs.len());
+     debug_assert!(rpos.is_empty() || rpos.len() == e.code.len());
++    args_first(&mut e.code, &mut e.costs, &mut rpos, &kernel_resume);
+     let direct_args = direct_args(&mut e.code, &kernel_resume);
+     let direct_units = direct_args
+         .as_deref()
+@@ -1706,7 +1707,6 @@ pub fn regify(
+     let mut switches = build_switches(&mut e.code, &e.costs, consts);
+     // After everything that reads the op sequence: it only adds ops after
+     // the argument loads, of kinds already present.
+-    let mut rpos = rpos;
+     copy_jump_targets(
+         &mut e.code,
+         &mut e.costs,
+@@ -2001,6 +2001,57 @@ fn copy_jump_targets(
+     }
+ }
+ 
++/// Move the argument loads of a function that binds `this` (and
++/// `new.target`) ahead of that binding, so they form the leading run a
++/// direct call skips ([`RegProto::direct_args`]). The binding reads only
++/// the frame's `this` and `new.target` into registers no argument load
++/// writes, and neither it nor a load can throw or run user code, so the
++/// order between them cannot be observed; each op keeps its budget units
++/// and position. Nothing may jump into the reordered ops.
++fn args_first(code: &mut [ROp], costs: &mut [u32], rpos: &mut [u32], kernel_resume: &[(u32, u32)]) {
++    let m = code
++        .iter()
++        .take(3)
++        .take_while(|op| {
++            matches!(
++                op,
++                ROp::This { .. } | ROp::NewTarget { .. } | ROp::BindThisSloppy { .. }
++            )
++        })
++        .count();
++    if m == 0 {
++        return;
++    }
++    let mut k = 0;
++    while let Some(ROp::Arg { dst, idx }) = code.get(m + k) {
++        let clash = code[..m].iter().any(|op| match op {
++            ROp::This { dst: r } | ROp::NewTarget { dst: r } | ROp::BindThisSloppy { reg: r } => {
++                r == dst
++            }
++            _ => true,
++        });
++        if *idx as usize != k || clash {
++            break;
++        }
++        k += 1;
++    }
++    let end = (m + k) as u32;
++    if k == 0
++        || code.iter().any(|op| match op {
++            ROp::PushTryHandler { catch, finally, .. } => *catch < end || *finally < end,
++            _ => rop_target_mut(&mut op.clone()).is_some_and(|t| *t < end),
++        })
++        || kernel_resume.iter().any(|&(_, rpc)| rpc < end)
++    {
++        return;
++    }
++    code[..m + k].rotate_left(m);
++    costs[..m + k].rotate_left(m);
++    if rpos.len() == code.len() {
++        rpos[..m + k].rotate_left(m);
++    }
++}
++
+ /// See [`RegProto::direct_args`].
+ fn direct_args(code: &mut [ROp], kernel_resume: &[(u32, u32)]) -> Option<Box<[u16]>> {
+     let mut dsts = Vec::new();
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 1f5ecd5..65aa4a7 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -1402,3 +1402,67 @@ fn jumps_to_short_blocks_are_copied() {
+         );
+     }
+ }
++
++/// A function that uses `this` binds its parameters before `this`, so a
++/// direct call skips their loads, and binds `new.target` only when its
++/// text can read it. Constructors, methods, nested arrows, `eval` and
++/// sloppy `this` boxing keep their behaviour on both tiers, under every op
++/// budget too.
++#[test]
++fn this_functions_take_direct_arguments() {
++    let src = r#"
++        function P(a, b, c) { this.a = a; this.b = b; this.c = c; }
++        function Q(a) { "use strict"; return [typeof this, a]; }
++        function S(a) { return typeof this + a; }
++        function T(a) { return [new.target === T, a, this instanceof T]; }
++        function U(a) { var f = () => new.target; return [f() === U, a]; }
++        function V(a) { return eval("typeof new.target") + a; }
++        function W(a) { return (() => this.k + a)(); }
++        var p = new P(1, 2);
++        console.log(p.a, p.b, p.c, Q(5), Q.call(7, 6), S.call(1, "x"), S.call(undefined, "y"));
++        console.log(T(1), new T(2), U(3), new U(4), V("v"), new V("w"), W.call({ k: 1 }, 2));
++        var o = { m: function (x, y) { return this.n + x + y; }, n: 10 };
++        var s = 0;
++        for (var i = 0; i < 5; i++) s += o.m(i, 1);
++        console.log(s);
++    "#;
++    let [stack, reg] = both_tiers(src);
++    let out = run_budgeted(&stack, None);
++    assert_eq!(out, run_budgeted(&reg, None));
++    assert_eq!(
++        out.0,
++        [
++            "1 2 undefined [ 'undefined', 5 ] [ 'number', 6 ] objectx objecty",
++            "[ false, 1, false ] [ true, 2, true ] [ false, 3 ] [ true, 4 ] undefinedv {} 3",
++            "65",
++        ]
++    );
++    // The constructor and the method bind their parameters directly.
++    use chidori_js::bytecode::{Const, FuncProto};
++    fn direct(p: &FuncProto, out: &mut Vec<(String, bool)>) {
++        if let Some(reg) = &p.reg {
++            out.push((p.name.to_string(), reg.direct_args.is_some()));
++        }
++        for c in &p.consts {
++            if let Const::Func(nested) = c {
++                direct(nested, out);
++            }
++        }
++    }
++    let mut d = Vec::new();
++    direct(&reg, &mut d);
++    for name in ["P", "S", "m"] {
++        assert!(d.iter().any(|(n, ok)| n == name && *ok), "{name}: {d:?}");
++    }
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in 0..=total + 2 {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+
