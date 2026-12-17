@@ -2270,3 +2270,60 @@ fn lean_entry_resets_what_is_read_first() {
     );
     assert!(b.entry_init > 64, "{b:?}");
 }
+
+/// The guard of an expanded call remembers the last callee and caller it
+/// let through: a binding that comes to hold another closure of the same
+/// declaration, over other variables, still takes the call, and going back
+/// to the first closure runs the copy again. Both tiers agree, under every
+/// op budget too.
+#[test]
+fn inlined_call_guard_sees_a_new_closure() {
+    let src = r#"
+        var out = [];
+        (function () {
+            function mk(v) {
+                function get() { return v; }
+                function use() { return get() + get(); }
+                function swap(g) { var old = get; get = g; return old; }
+                return [use, swap, get];
+            }
+            var a = mk(1), b = mk(2), s = "";
+            for (var round = 0; round < 3; round++) {
+                for (var i = 0; i < 4; i++) s += a[0]() + "," + b[0]() + ";";
+                var old = a[1](round % 2 ? a[2] : b[2]);
+                s += "|";
+            }
+            for (var i = 0; i < 6; i++) {
+                a[1](i % 2 ? a[2] : b[2]);
+                s += a[0]();
+            }
+            out.push(s);
+        })();
+        console.log(out.join(" "));
+    "#;
+    assert!(
+        reg_ops(src)
+            .iter()
+            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
+        "nothing was inlined"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["2,4;2,4;2,4;2,4;|4,4;4,4;4,4;4,4;|2,4;2,4;2,4;2,4;|424242"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(7) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}

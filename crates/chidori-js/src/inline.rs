@@ -990,11 +990,15 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
         ic_len += cp.ic_len;
         num_regs = num_regs.max(top as u16);
         unit.edges.entry(me).or_default().push(cp.addr);
+        // The caller's own cells first (see `InlineSite::cell_ups`).
+        ups.sort_by_key(|u| u.1 & UP_CELL == 0);
         inlines.push(InlineSite {
             addr: cp.addr,
             proto: std::cell::OnceCell::new(),
+            cell_ups: ups.iter().filter(|u| u.1 & UP_CELL != 0).count(),
             ups: ups.into_boxed_slice(),
             call_pos: reg.pos[pc],
+            seen: Default::default(),
         });
         sites.push(Site {
             pc,

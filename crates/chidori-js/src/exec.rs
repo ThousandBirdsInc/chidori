@@ -83,33 +83,69 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
 fn inline_guard(
     site: Option<&crate::reg::InlineSite>,
     callee: &Value,
-    caller: &BytecodeFunction,
+    caller: &Rc<BytecodeFunction>,
     cells: &[Rc<RefCell<Value>>],
 ) -> bool {
     let (Some(site), Value::Object(o)) = (site, callee) else {
-        return false;
-    };
-    let Some(proto) = site.proto.get() else {
         return false;
     };
     let b = o.borrow();
     let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
         return false;
     };
-    Rc::ptr_eq(bf.proto.get(), proto)
+    let hit = {
+        let seen = site.seen.borrow();
+        std::ptr::eq(seen.0.as_ptr(), Rc::as_ptr(bf))
+            && std::ptr::eq(seen.1.as_ptr(), Rc::as_ptr(caller))
+    };
+    if hit {
+        inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
+    } else {
+        inline_guard_full(site, bf, caller, cells)
+    }
+}
+
+/// [`inline_guard`] for a callee and caller it has not just seen: check
+/// everything, and remember the pair when it passes.
+#[inline(never)]
+fn inline_guard_full(
+    site: &crate::reg::InlineSite,
+    bf: &Rc<BytecodeFunction>,
+    caller: &Rc<BytecodeFunction>,
+    cells: &[Rc<RefCell<Value>>],
+) -> bool {
+    let Some(proto) = site.proto.get() else {
+        return false;
+    };
+    let ok = Rc::ptr_eq(bf.proto.get(), proto)
         && bf.captured_with.is_empty()
         && bf.captured_priv_env.is_none()
-        && site.ups.iter().all(|&(c, a)| {
-            let mine = if a & crate::inline::UP_CELL != 0 {
-                cells.get((a & !crate::inline::UP_CELL) as usize)
-            } else {
-                caller.upvalues.get(a as usize)
-            };
-            match (bf.upvalues.get(c as usize), mine) {
-                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
-                _ => false,
-            }
-        })
+        && inline_ups_match(&site.ups, bf, caller, cells);
+    if ok {
+        *site.seen.borrow_mut() = (Rc::downgrade(bf), Rc::downgrade(caller));
+    }
+    ok
+}
+
+/// Whether each `(callee upvalue, caller variable)` pair holds one cell.
+#[inline]
+fn inline_ups_match(
+    ups: &[(u32, u32)],
+    bf: &BytecodeFunction,
+    caller: &BytecodeFunction,
+    cells: &[Rc<RefCell<Value>>],
+) -> bool {
+    ups.iter().all(|&(c, a)| {
+        let mine = if a & crate::inline::UP_CELL != 0 {
+            cells.get((a & !crate::inline::UP_CELL) as usize)
+        } else {
+            caller.upvalues.get(a as usize)
+        };
+        match (bf.upvalues.get(c as usize), mine) {
+            (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+            _ => false,
+        }
+    })
 }
 
 /// Peek a call op's callee: the Rust closure when it is a native function.

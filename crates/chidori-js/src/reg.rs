@@ -234,10 +234,22 @@ pub struct InlineSite {
     pub proto: std::cell::OnceCell<std::rc::Rc<crate::bytecode::FuncProto>>,
     /// `(callee upvalue, caller upvalue)`: the captured variables the copy
     /// reads through the caller's upvalue of the same variable. The guard
-    /// checks each pair holds the same cell.
+    /// checks each pair holds the same cell. The first `cell_ups` pairs
+    /// name cells of the caller's own frame (`inline::UP_CELL`).
     pub ups: Box<[(u32, u32)]>,
+    /// How many of `ups` lead it, naming the caller's own cells.
+    pub cell_ups: usize,
     /// The position of the original call.
     pub call_pos: u32,
+    /// The last callee and caller closures the guard let through. Both
+    /// hold their captured variables for good, so the pair decides every
+    /// check but the caller's own cells (`ups[..cell_ups]`), which a frame
+    /// can replace. Weak: a closure freed and another made in its place
+    /// never matches a stale entry.
+    pub seen: std::cell::RefCell<(
+        std::rc::Weak<crate::value::BytecodeFunction>,
+        std::rc::Weak<crate::value::BytecodeFunction>,
+    )>,
 }
 
 /// Marks a [`RegProto::pos`] entry of an expanded body's op.
