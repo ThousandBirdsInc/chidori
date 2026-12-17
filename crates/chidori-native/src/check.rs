@@ -827,11 +827,13 @@ pub(crate) mod sparse {
 ///    function from offsets to (decoded unit, return prefix, mark) — an
 ///    [`sparse::Oracle`], so in particular the real one — and ANY budget
 ///    and zero flag: if the invariant holds and `certified_unit` holds at
-///    the marked offsets the step depends on (`pc`, the unit after it and
-///    the one after that, the jump target and the unit after it), then one
-///    unit step is not `Bad`, and it either returns or reaches a state
-///    that satisfies the invariant again with a lower rank: the pair
-///    (`any_rank`, `len - pc`) decreases lexicographically. Discharged by
+///    the marked offsets the step depends on (`pc`, the offset after its
+///    unit, and its jump target),
+///    then one unit step is not `Bad`, and it either returns or reaches a
+///    state that satisfies the invariant again with a lower rank: the pair
+///    (`any_rank`, `len - pc`) decreases lexicographically, where
+///    `any_rank` is the budget plus one at a [`Mark::Guarded`] offset (the
+///    `jz` and the backward jump of a polled back-edge). Discharged by
 ///    `any_length_flow_x86_{plain,spend,jcc,jmp}` and
 ///    `any_length_flow_a64_{plain,spend,jcc,jmp}`, one harness per kind of
 ///    unit at `pc` so that each is small enough to solve; the four kinds
@@ -1133,16 +1135,11 @@ mod proofs {
                     && matches!(unit_of(o, pc), Some((_, Kind::Jcc(t, true))) if t < o.size() && o.get(t).mark == Mark::Return)))
     }
 
-    /// First part of the rank: the budget, plus one on a backward jump or
-    /// on a conditional jump directly before one. The second part is the
+    /// First part of the rank: the budget, plus one at a guarded offset
+    /// (between a spend and its backward jump). The second part is the
     /// offsets left, `len - pc`.
     fn any_rank<const W: usize>(o: &Oracle<W>, m: &Flow) -> u128 {
-        let n = o.size();
-        let back = |q: usize| matches!(unit_of(o, q), Some((_, Kind::Jmp(t))) if t <= q);
-        let pc = m.n;
-        let pending = back(pc)
-            || matches!(unit_of(o, pc), Some((len, Kind::Jcc(..))) if len <= n - pc && back(pc + len));
-        m.budget as u128 + pending as u128
+        m.budget as u128 + (o.get(m.n).mark == Mark::Guarded) as u128
     }
 
     /// The offset after the unit at `q`, if it is inside the buffer.
@@ -1202,14 +1199,12 @@ mod proofs {
                     longest,
                 )
         };
-        // A marked offset, and the unit after the one there.
-        let ok2 = |q: usize| ok(q) && after(&o, q).is_none_or(&ok);
         kani::assume(ok(pc));
         if let Some(q) = next {
-            kani::assume(ok2(q));
+            kani::assume(ok(q));
         }
         if let Some(t) = far {
-            kani::assume(ok2(t));
+            kani::assume(ok(t));
         }
         o.strict(true);
         kani::assume(any_invariant(&o, &m));
