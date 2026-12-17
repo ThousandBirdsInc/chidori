@@ -2578,3 +2578,90 @@ fn inlined_calls_bind_read_only_parameters_in_place() {
         );
     }
 }
+
+/// A `new` of a plain function declaration is expanded in place: the copy
+/// makes `this` from the constructor's `prototype` (a replaced one after
+/// many calls, or one that is not an object, which falls back to
+/// `Object.prototype`), sees `new.target`, gives back an object it returns
+/// and `this` for anything else, leaves the call level and the trace on a
+/// throw, and serves a subclass that calls it. A block that calls on the
+/// hot path is copied with its call. Both tiers agree, under every op
+/// budget too.
+#[test]
+fn inlined_constructors_behave_as_new() {
+    let src = r#"
+        var out = [];
+        (function () {
+            function P(a, b) { this.a = a; this.b = b; }
+            P.prototype.sum = function () { return this.a + this.b; };
+            function Q(x) { this.x = x; return { y: x }; }
+            function R(x) { this.x = x; return 5; }
+            function T() { this.t = new.target === T; }
+            function E(x) { if (x > 3) throw new Error("bad" + x); this.x = x; }
+            function U(x) { this.u = x; if (x > 2) return; this.v = x; }
+            function twice(x) { return x * 2; }
+            function V(x) { this.w = x > 1 ? twice(x) : -x; }
+            function B(x) { P.call(this, x, 1); this.c = 3; }
+            B.prototype = Object.create(P.prototype);
+            class C extends P { constructor(x) { super(x, 2); this.d = 4; } }
+            function run(n) {
+                var s = 0;
+                for (var i = 0; i < n; i++) {
+                    var p = new P(i, 1); s += p.sum();
+                    var q = new Q(i); s += q.y + (q.x === undefined ? 1 : 0) + (q instanceof Q ? 100 : 0);
+                    var r = new R(i); s += r.x + (r instanceof R ? 1 : 0);
+                    s += new T().t ? 1 : 0;
+                    var u = new U(i); s += u.u + (u.v === undefined ? 10 : u.v);
+                    s += new V(i).w;
+                    var b = new B(i); s += b.sum() + b.c + (b instanceof P ? 1 : 0);
+                    var c = new C(i); s += c.sum() + c.d;
+                }
+                return s;
+            }
+            out.push(run(20));
+            var msg = "";
+            for (var j = 0; j < 6; j++) {
+                try { new E(j); msg += j; } catch (e) {
+                    msg += "|" + e.message + "|" + /at E \(/.test(e.stack);
+                }
+            }
+            out.push(msg);
+            P.prototype = { sum: function () { return -1; } };
+            out.push(run(3));
+            P.prototype = 7;
+            var o = new P(1, 2);
+            out.push(Object.getPrototypeOf(o) === Object.prototype, o.a + o.b);
+            function Count(x) { this.k = x; }
+            var made = 0;
+            Object.defineProperty(Count, "prototype", { value: { m: 1 }, writable: false });
+            for (var k = 0; k < 5; k++) made += new Count(k).m + new Count(k).k;
+            out.push(made);
+        })();
+        console.log(out.join(" "));
+    "#;
+    assert!(
+        reg_ops(src)
+            .iter()
+            .any(|op| matches!(op, chidori_js::reg::ROp::InlineNew { .. })),
+        "no `new` was expanded"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["1990 0123|bad4|true|bad5|true 57 true 3 15"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(13) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}

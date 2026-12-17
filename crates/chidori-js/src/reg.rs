@@ -880,6 +880,26 @@ pub enum ROp {
         site: u32,
         fail: u32,
     },
+    /// The head of a `new` expanded in place (inline.rs): as
+    /// [`ROp::InlineCall`], and when the guard passes and `regs[func]`'s
+    /// own `prototype` is an object, a fresh object inheriting from it goes
+    /// in `regs[this]` (what [[Construct]] would make). A `prototype` that
+    /// is anything else goes to `fail` too, before anything is made.
+    InlineNew {
+        func: u16,
+        this: u16,
+        site: u32,
+        fail: u32,
+    },
+    /// A `return` in a body expanded by [`ROp::InlineNew`]: as
+    /// [`ROp::InlineRet`], with the constructor's result — `regs[src]` when
+    /// it is an object, `regs[this]` otherwise.
+    InlineRetNew {
+        dst: u16,
+        src: u16,
+        this: u16,
+        target: u32,
+    },
     /// The return of a body expanded by [`ROp::InlineCall`]: leave the call
     /// level it entered, put `regs[src]` in the call's destination `dst`,
     /// and go on at `target`, the op after the original call.
@@ -2200,7 +2220,9 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
         | ROp::CmpBrCellK { target, .. }
         | ROp::TypeofBr { target, .. }
         | ROp::InlineCall { fail: target, .. }
+        | ROp::InlineNew { fail: target, .. }
         | ROp::InlineRet { target, .. }
+        | ROp::InlineRetNew { target, .. }
         | ROp::CompletionJump { target, .. } => Some(target),
         _ => None,
     }

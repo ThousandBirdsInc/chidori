@@ -45,6 +45,13 @@
 //!   `undefined`); a sloppy callee still binds `this` with its own
 //!   `BindThisSloppy`. Callees that use `arguments`, rest parameters,
 //!   cells, closures, `finally`, loop kernels or suspension are not copied.
+//! * `new`: a `new c(…)` of a plain function `c` is expanded the same way
+//!   behind [`ROp::InlineNew`], which also makes the fresh `this` (from
+//!   `c`'s own `prototype` data property, which must be an object, or the
+//!   original `new` runs) in a register above the copy's. `This` reads it,
+//!   `NewTarget` the callee register, a `return x` gives `x` when it is an
+//!   object and `this` otherwise ([`ROp::InlineRetNew`]), and a `return;`
+//!   gives `this`.
 //! * Captured variables: the copy reads them through the caller's
 //!   upvalues (or its own cells); a caller that does not capture one comes
 //!   to, as does each function between it and the variable's scope.
@@ -114,6 +121,7 @@ struct Callee {
     obj_tpls: Vec<Rc<crate::bytecode::ObjTemplate>>,
     upvalues: Vec<UpvalueSource>,
     is_strict: bool,
+    kind: FuncKind,
     plan: Copyable,
 }
 
@@ -673,6 +681,7 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
             .collect(),
         upvalues: p.upvalues.clone(),
         is_strict: p.is_strict,
+        kind: p.kind,
         plan,
     })
 }
@@ -812,6 +821,8 @@ struct Site {
     site: u32,
     /// The call's callee register.
     func: u16,
+    /// For a `new`, where its `this` goes.
+    new_this: Option<u16>,
     /// The copied body, its targets local (see `splice`).
     body: Vec<ROp>,
     pos: Vec<u32>,
@@ -852,7 +863,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     // An expanded call's own op (the guard's fallback) stays a call.
     let mut fallback = std::collections::HashSet::new();
     for op in reg.code.iter() {
-        if let ROp::InlineCall { fail, .. } = op {
+        if let ROp::InlineCall { fail, .. } | ROp::InlineNew { fail, .. } = op {
             fallback.insert(*fail as usize);
         }
     }
@@ -861,8 +872,24 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
     for pc in 0..reg.code.len() {
         // The argument registers; a dying temp is tagged `TAKE`.
+        let mut is_new = false;
         let (dst, func, this, has_this, args): (u16, u16, u16, bool, Vec<u16>) = match &reg.code[pc]
         {
+            ROp::New {
+                dst,
+                ctor,
+                at,
+                argc,
+            } => {
+                is_new = true;
+                (
+                    *dst,
+                    *ctor,
+                    0,
+                    false,
+                    (*at..*at + *argc).map(|r| r | TAKE).collect(),
+                )
+            }
             ROp::Call {
                 dst,
                 func,
@@ -973,7 +1000,14 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         } else {
             base
         };
-        let top = cbase as usize + cp.num_regs as usize;
+        // Only a plain function constructs (an arrow does not).
+        if is_new && cp.kind != FuncKind::Normal {
+            continue;
+        }
+        // An expanded `new` keeps its `this` just above the callee's
+        // registers.
+        let new_this = cbase + cp.num_regs;
+        let top = cbase as usize + cp.num_regs as usize + usize::from(is_new);
         if top > REG_WINDOW || top >= TAKE as usize {
             continue;
         }
@@ -1100,6 +1134,20 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                     Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
                     None => emit(&mut body, ROp::Undef { dst: m(dst) }),
                 },
+                ROp::This { dst } if is_new => emit(
+                    &mut body,
+                    ROp::Mov {
+                        dst: m(dst),
+                        src: new_this,
+                    },
+                ),
+                ROp::NewTarget { dst } if is_new => emit(
+                    &mut body,
+                    ROp::Mov {
+                        dst: m(dst),
+                        src: func & !TAKE,
+                    },
+                ),
                 ROp::This { dst } => match this_reg {
                     Some(src) => emit(&mut body, ROp::Mov { dst: m(dst), src }),
                     None => emit(&mut body, ROp::Undef { dst: m(dst) }),
@@ -1109,14 +1157,21 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                     for _ in 0..plan.handlers[cpc] {
                         emit(&mut body, ROp::PopTryHandler);
                     }
-                    emit(
-                        &mut body,
+                    let ret = if is_new {
+                        ROp::InlineRetNew {
+                            dst,
+                            src: m(src),
+                            this: new_this,
+                            target: CONT,
+                        }
+                    } else {
                         ROp::InlineRet {
                             dst,
                             src: m(src),
                             target: CONT,
-                        },
-                    );
+                        }
+                    };
+                    emit(&mut body, ret);
                 }
                 // The canonical slots start at the callee's own locals.
                 ROp::PushTryHandler {
@@ -1135,12 +1190,18 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                     for _ in 0..plan.handlers[cpc] {
                         emit(&mut body, ROp::PopTryHandler);
                     }
-                    emit(&mut body, ROp::Undef { dst });
+                    // A constructor's `return;` gives its `this`.
+                    let src = if is_new {
+                        new_this
+                    } else {
+                        emit(&mut body, ROp::Undef { dst });
+                        dst
+                    };
                     emit(
                         &mut body,
                         ROp::InlineRet {
                             dst,
-                            src: dst,
+                            src,
                             target: CONT,
                         },
                     );
@@ -1240,6 +1301,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             pc,
             site,
             func,
+            new_this: is_new.then_some(new_this),
             body,
             pos: bpos,
             tables: first_table..switches.len(),
@@ -1295,10 +1357,18 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable]) {
             let s = sites.next().expect("peeked");
             let start = out.len() as u32 + 1;
             let call = start + s.body.len() as u32;
-            out.push(ROp::InlineCall {
-                func: s.func,
-                site: s.site,
-                fail: call,
+            out.push(match s.new_this {
+                Some(this) => ROp::InlineNew {
+                    func: s.func,
+                    this,
+                    site: s.site,
+                    fail: call,
+                },
+                None => ROp::InlineCall {
+                    func: s.func,
+                    site: s.site,
+                    fail: call,
+                },
             });
             costs.push(0);
             pos.push(old_pos[pc]);

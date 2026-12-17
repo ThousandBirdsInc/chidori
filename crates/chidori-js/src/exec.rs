@@ -79,7 +79,7 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
 /// The guard of an expanded call ([`crate::reg::ROp::InlineCall`]):
 /// whether `callee` runs the body that was copied, over the same captured
 /// variables the copy reads through `caller`'s.
-#[inline]
+#[inline(always)]
 fn inline_guard(
     site: Option<&crate::reg::InlineSite>,
     callee: &Value,
@@ -7389,6 +7389,47 @@ impl Vm {
                         wr!(*dst, rd!(*src));
                         ops = code[*target as usize..].iter();
                     }
+                    ROp::InlineNew {
+                        func,
+                        this,
+                        site,
+                        fail,
+                    } => {
+                        let made = if COUNTING {
+                            None
+                        } else {
+                            self.inline_new_this(
+                                reg.inlines.get(*site as usize),
+                                &regs[*func as usize & RM],
+                                &frame.func,
+                                &frame.cells,
+                                frame.with_scope.is_empty(),
+                            )
+                        };
+                        match made {
+                            Some(t) => {
+                                self.call_depth += 1;
+                                wr!(*this, t);
+                            }
+                            None => ops = code[*fail as usize..].iter(),
+                        }
+                    }
+                    ROp::InlineRetNew {
+                        dst,
+                        src,
+                        this,
+                        target,
+                    } => {
+                        self.call_depth -= 1;
+                        let v = rd!(*src);
+                        let v = if matches!(v, Value::Object(_)) {
+                            v
+                        } else {
+                            rd!(*this)
+                        };
+                        wr!(*dst, v);
+                        ops = code[*target as usize..].iter();
+                    }
                     ROp::Ret { src } => {
                         // `rd!` honors the translator's consume marker: `return x`
                         // of a LOCAL clones (an enclosing `finally` can still read
@@ -7650,6 +7691,41 @@ impl Vm {
             p = s.call_pos;
         }
         Some(p)
+    }
+
+    /// The guard of an expanded `new` ([`crate::reg::ROp::InlineNew`]) of
+    /// constructor `ctor` (that of [`crate::reg::ROp::InlineCall`]), and
+    /// its `this`: a fresh object inheriting from `ctor`'s own `prototype`
+    /// data property, as [[Construct]] makes it. `None` (the original `new`
+    /// runs) when the guard fails or that is not an object.
+    #[inline(never)]
+    fn inline_new_this(
+        &mut self,
+        site: Option<&crate::reg::InlineSite>,
+        ctor: &Value,
+        caller: &Rc<BytecodeFunction>,
+        cells: &[Rc<RefCell<Value>>],
+        no_with: bool,
+    ) -> Option<Value> {
+        if self.call_depth >= self.max_call_depth
+            || self.trace_sink.is_some()
+            || !no_with
+            || !inline_guard(site, ctor, caller, cells)
+        {
+            return None;
+        }
+        let Value::Object(o) = ctor else {
+            return None;
+        };
+        let proto = match o
+            .borrow()
+            .own_get(&crate::value::StrKeyRef("prototype"))
+            .and_then(|p| p.value().cloned())
+        {
+            Some(Value::Object(p)) => p,
+            _ => return None,
+        };
+        Some(Value::Object(self.alloc_ordinary(Some(proto))))
     }
 
     /// `ROp::NewObjectTpl` body: build the literal from template `tpl`,
