@@ -60,9 +60,9 @@
 //!   and names the callee position; a throw there adds the callee's frame
 //!   to the stack trace at that position, then the caller's at the call.
 //! * Calls inside the callee: copied as they are (they run one level
-//!   deeper, as they would have). A block that calls (or throws) and is
-//!   reached only through ops without effects (a guard clause's error path,
-//!   a rare slow path) is not copied: its first op becomes a jump to the
+//!   deeper, as they would have). A block that throws (calls on its way
+//!   or not) and is reached only through ops without effects (a guard
+//!   clause's error path) is not copied: its first op becomes a jump to the
 //!   original call, which then runs the whole call from the start — nothing
 //!   done so far was observable.
 //! * A call inside a copy is expanded in turn by the next round (two in
@@ -381,19 +381,12 @@ fn pure(op: &ROp) -> bool {
     }
 }
 
-/// Calls and throws: a block holding one is better not copied when it
-/// need not be (see [`Copyable`]).
+/// Throws: a block ending in one is better not copied when it need not be
+/// (see [`Copyable`]). A block that only calls is copied: the path through
+/// it is often the hot one, and a copy that jumps back to the call there
+/// runs the guard and its work for nothing.
 fn leaves_copy(op: &ROp) -> bool {
-    matches!(
-        op,
-        ROp::Call { .. }
-            | ROp::CallRegs { .. }
-            | ROp::New { .. }
-            | ROp::CallSpread { .. }
-            | ROp::NewSpread { .. }
-            | ROp::Throw { .. }
-            | ROp::ThrowConstAssign
-    )
+    matches!(op, ROp::Throw { .. } | ROp::ThrowConstAssign)
 }
 
 /// Ops that end a block without falling through.
@@ -777,8 +770,8 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
             work.push((t, d));
         }
     }
-    // A block that calls or throws, reached only through ops without an
-    // effect, need not be copied: it becomes a jump to the original call.
+    // A block that throws, reached only through ops without an effect,
+    // need not be copied: it becomes a jump to the original call.
     let mut cut = vec![false; n];
     for x in 0..n {
         if !leaves_copy(&code[x]) || !(seen[x][0] || seen[x][1]) {
