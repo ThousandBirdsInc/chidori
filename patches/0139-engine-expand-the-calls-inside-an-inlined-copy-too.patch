@@ -1,0 +1,273 @@
+From 9bacd7650347086d5b5d4c0f1702895ea84df8ef Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:46:46 +0000
+Subject: [PATCH] engine: expand the calls inside an inlined copy too
+
+A copy is of the callee's own code, so the calls it makes stayed calls
+(Nd -> Ri, the ub/oe/aa calls in Qk's copies, r -> e on the console
+bench). A second round of the pass now expands calls that sit in a copy:
+the inner copy goes just above the enclosing copy's registers (copies
+that never run at once share), and its site's call position is the
+enclosing copy's mark, so a throw leaves each copy in turn, each adding
+its callee frame to the trace. Only calls in copies are looked at again.
+CHIDORI_INLINE_ROUNDS=n sets the number of rounds (default 2).
+
+console bench (callgrind, same binary, 1 -> 2 rounds): Ir 11,471.7M ->
+11,436.8M (-0.30%), D1mr 88.96M -> 86.12M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 20 +++++----
+ crates/chidori-js/src/inline.rs  | 70 ++++++++++++++++++++++++++++----
+ crates/chidori-js/tests/smoke.rs | 63 ++++++++++++++++++++++++++++
+ 3 files changed, 139 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 0ef9896..dd0a632 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7615,14 +7615,20 @@ impl Vm {
+     fn leave_inline(&mut self, frame: &Frame, comp: &Completion, p: u32) -> Option<u32> {
+         let proto = frame.func.proto.get();
+         let reg = proto.reg.as_ref()?;
+-        let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
+-        let s = reg.inlines.get(site as usize)?;
+-        self.call_depth -= 1;
+-        if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
+-            let at = (cpos != crate::reg::NO_POS).then_some(cpos);
+-            self.record_unwind_frame(e, callee, at);
++        let mut p = p;
++        // A call expanded inside a copy has its position in that copy: each
++        // enclosing copy is left in turn, innermost first.
++        while p != crate::reg::NO_POS && p & crate::reg::INLINE_POS != 0 {
++            let &(site, cpos) = reg.inline_pos.get((p & !crate::reg::INLINE_POS) as usize)?;
++            let s = reg.inlines.get(site as usize)?;
++            self.call_depth -= 1;
++            if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
++                let at = (cpos != crate::reg::NO_POS).then_some(cpos);
++                self.record_unwind_frame(e, callee, at);
++            }
++            p = s.call_pos;
+         }
+-        Some(s.call_pos)
++        Some(p)
+     }
+ 
+     /// `ROp::NewObjectTpl` body: build the literal from template `tpl`,
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index b73502b..aaaf083 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -56,8 +56,12 @@
+ //!   a rare slow path) is not copied: its first op becomes a jump to the
+ //!   original call, which then runs the whole call from the start — nothing
+ //!   done so far was observable.
+-//! * A copy is never itself expanded again, and no function comes to hold a
+-//!   copy of itself through others (recursion stays a call).
++//! * A call inside a copy is expanded in turn by the next round (two in
++//!   all): its copy goes above the enclosing copy's registers, and its
++//!   site's call position is the enclosing copy's mark, so a throw there
++//!   leaves both copies (each adds its frame to the trace). No function
++//!   comes to hold a copy of itself through others (recursion stays a
++//!   call).
+ //! * Op budgets: a budgeted run never enters a copy (the guard fails under
+ //!   `COUNTING`), so the call charges exactly what it always did; the copy's
+ //!   ops carry no units.
+@@ -116,6 +120,11 @@ struct Unit {
+     /// keeps its function alive, so no function may come to hold a copy of
+     /// itself through others.
+     edges: HashMap<usize, Vec<usize>>,
++    /// The register just above each expanded call's copy, by (function,
++    /// site): a call expanded inside that copy puts its own copy there.
++    tops: HashMap<(usize, u32), u16>,
++    /// Which round of expansion is running (the first is 0).
++    round: usize,
+ }
+ 
+ impl Unit {
+@@ -142,13 +151,20 @@ pub fn inline_tree(root: &mut FuncProto) {
+     let mut unit = Unit {
+         callees: HashMap::new(),
+         edges: HashMap::new(),
++        tops: HashMap::new(),
++        round: 0,
+     };
+     snapshot(root, &mut unit);
+     if unit.callees.is_empty() {
+         return;
+     }
+-    let mut chain = Vec::new();
+-    visit(root, &mut chain, &mut unit);
++    // Each round expands the calls the copies of the last one brought in
++    // (a copy is of the callee's own code, so its calls are still calls).
++    for round in 0..rounds() {
++        unit.round = round;
++        let mut chain = Vec::new();
++        visit(root, &mut chain, &mut unit);
++    }
+     // Each expanded call's guard compares against its function, which the
+     // site now keeps alive.
+     let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::new();
+@@ -156,6 +172,18 @@ pub fn inline_tree(root: &mut FuncProto) {
+     attach(root, &protos);
+ }
+ 
++/// How many rounds of expansion run (calls nested in copies this deep
++/// are expanded too).
++fn rounds() -> usize {
++    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
++    *N.get_or_init(|| {
++        std::env::var("CHIDORI_INLINE_ROUNDS")
++            .ok()
++            .and_then(|v| v.parse().ok())
++            .unwrap_or(2)
++    })
++}
++
+ fn children(f: &FuncProto) -> impl Iterator<Item = &Rc<FuncProto>> {
+     f.consts.iter().filter_map(|k| match k {
+         Const::Func(c) => Some(c.get()),
+@@ -682,8 +710,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+     let mut num_regs = base;
+     let mut ic_len = reg.ic.len();
+     let mut switches: Vec<SwitchTable> = std::mem::take(&mut reg.switches).into_vec();
+-    let mut inlines: Vec<InlineSite> = Vec::new();
+-    let mut inline_pos: Vec<(u32, u32)> = Vec::new();
++    // A later round adds to what earlier ones expanded.
++    let mut inlines: Vec<InlineSite> = std::mem::take(&mut reg.inlines).into_vec();
++    let mut inline_pos: Vec<(u32, u32)> = std::mem::take(&mut reg.inline_pos).into_vec();
++    // An expanded call's own op (the guard's fallback) stays a call.
++    let mut fallback = std::collections::HashSet::new();
++    for op in reg.code.iter() {
++        if let ROp::InlineCall { fail, .. } = op {
++            fallback.insert(*fail as usize);
++        }
++    }
+     let mut sites: Vec<Site> = Vec::new();
+     let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
+     for pc in 0..reg.code.len() {
+@@ -720,6 +756,11 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+             ),
+             _ => continue,
+         };
++        // After the first round, only a call in a copy can be new.
++        let within = reg.pos[pc] & INLINE_POS != 0;
++        if fallback.contains(&pc) || (unit.round > 0 && !within) {
++            continue;
++        }
+         let fr = func & !TAKE;
+         // The op that loaded the callee: the nearest write of its register
+         // in the straight run before the call (a guess the guard checks).
+@@ -774,7 +815,19 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+         if cp.addr == me || unit.reaches(cp.addr, me) {
+             continue;
+         }
+-        let cbase = base;
++        // A copy goes above its caller's registers, and above the copy it
++        // sits in, if any (copies that never run at once may share).
++        let cbase = if within {
++            let outer = inline_pos
++                .get((reg.pos[pc] & !INLINE_POS) as usize)
++                .and_then(|&(s, _)| unit.tops.get(&(me, s)));
++            match outer {
++                Some(&t) => t,
++                None => continue,
++            }
++        } else {
++            base
++        };
+         let top = cbase as usize + cp.num_regs as usize;
+         if top > REG_WINDOW || top >= TAKE as usize {
+             continue;
+@@ -990,6 +1043,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+         ic_len += cp.ic_len;
+         num_regs = num_regs.max(top as u16);
+         unit.edges.entry(me).or_default().push(cp.addr);
++        unit.tops.insert((me, site), top as u16);
+         // The caller's own cells first (see `InlineSite::cell_ups`).
+         ups.sort_by_key(|u| u.1 & UP_CELL == 0);
+         inlines.push(InlineSite {
+@@ -1011,6 +1065,8 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+     }
+     if sites.is_empty() {
+         reg.switches = switches.into_boxed_slice();
++        reg.inlines = inlines.into_boxed_slice();
++        reg.inline_pos = inline_pos.into_boxed_slice();
+         return;
+     }
+     splice(reg, sites, &mut switches);
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 4ecfc7c..ea272d3 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2327,3 +2327,66 @@ fn inlined_call_guard_sees_a_new_closure() {
+         );
+     }
+ }
++
++/// A call inside an expanded call's copy is expanded too: the inner copy
++/// keeps the call's semantics — a binding that later holds another
++/// function, `this`, a getter on the receiver, throws from either level
++/// (message and every frame of the stack, innermost first) and the call
++/// depth. Both tiers agree, under every op budget too.
++#[test]
++fn nested_inlined_calls_keep_call_semantics() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var hits = 0;
++            function leaf(o) { hits++; return o.x; }
++            function mid(o) { return leaf(o) + 1; }
++            function top(o) { return mid(o) * 2; }
++            function self() { return typeof this; }
++            function who() { return self(); }
++            function outer() { return who(); }
++            var s = 0;
++            for (var i = 0; i < 20; i++) s += top({ x: i });
++            out.push(s, hits, outer());
++            var msg = "";
++            for (var i = 0; i < 3; i++) {
++                try { top(null); } catch (e) { msg += (e instanceof TypeError) + "|" + /at leaf[\s\S]*at mid[\s\S]*at top/.test(e.stack) + "|"; }
++                var g = { get x() { throw new Error("getter " + i); } };
++                try { top(g); } catch (e) { msg += e.message + "|" + /at get x[\s\S]*at leaf[\s\S]*at mid[\s\S]*at top/.test(e.stack) + "|"; }
++            }
++            out.push(msg);
++            leaf = function (o) { return -o.x; };
++            s = 0;
++            for (var i = 0; i < 5; i++) s += top({ x: i });
++            out.push(s, hits);
++        })();
++        console.log(out.join(" "));
++    "#;
++    let ops = reg_ops(src);
++    assert!(
++        ops.iter()
++            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. }))
++            .count()
++            >= 12,
++        "the nested call was not expanded"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["420 20 object true|true|getter 0|true|true|true|getter 1|true|true|true|getter 2|true| -10 26"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(13) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+

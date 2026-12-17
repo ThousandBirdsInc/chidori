@@ -1,0 +1,70 @@
+From 30b5ca14530ee968daa80a8bd09e3a653a57ca82 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 14:38:32 +0000
+Subject: [PATCH] engine: an inline guard compares its last pair by address,
+ without a borrow
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs   | 8 +++-----
+ crates/chidori-js/src/inline.rs | 1 +
+ crates/chidori-js/src/reg.rs    | 4 ++++
+ 3 files changed, 8 insertions(+), 5 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 8c15935..8d64ded 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -93,11 +93,7 @@ fn inline_guard(
+     let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
+         return false;
+     };
+-    let hit = {
+-        let seen = site.seen.borrow();
+-        std::ptr::eq(seen.0.as_ptr(), Rc::as_ptr(bf))
+-            && std::ptr::eq(seen.1.as_ptr(), Rc::as_ptr(caller))
+-    };
++    let hit = site.seen_at.get() == (Rc::as_ptr(bf) as usize, Rc::as_ptr(caller) as usize);
+     if hit {
+         site.cell_ups == 0 || inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
+     } else {
+@@ -123,6 +119,8 @@ fn inline_guard_full(
+         && inline_ups_match(&site.ups, bf, caller, cells);
+     if ok {
+         *site.seen.borrow_mut() = (Rc::downgrade(bf), Rc::downgrade(caller));
++        site.seen_at
++            .set((Rc::as_ptr(bf) as usize, Rc::as_ptr(caller) as usize));
+     }
+     ok
+ }
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 583de44..088861a 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -1156,6 +1156,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             ups: ups.into_boxed_slice(),
+             call_pos: reg.pos[pc],
+             seen: Default::default(),
++            seen_at: Default::default(),
+         });
+         sites.push(Site {
+             pc,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index df5590d..f4cf5a7 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -250,6 +250,10 @@ pub struct InlineSite {
+         std::rc::Weak<crate::value::BytecodeFunction>,
+         std::rc::Weak<crate::value::BytecodeFunction>,
+     )>,
++    /// The addresses of `seen`'s pair, for the guard to compare without a
++    /// borrow (`seen` keeps both allocations, so no other closure can come
++    /// to have either address while they are here).
++    pub seen_at: std::cell::Cell<(usize, usize)>,
+ }
+ 
+ /// Marks a [`RegProto::pos`] entry of an expanded body's op.
+-- 
+2.43.0
+

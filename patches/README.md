@@ -144,6 +144,11 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0135 | Small hot callees declared in an enclosing scope are inlined in the register tier behind an identity guard | Instructions −2.4% (on top of 0133–0134), D1 read misses −3.5% |
 | 0136 | A function with captured bindings takes the lean call path too | Instructions −0.29% to −0.41% (two builds) |
 | 0137 | The lean entry resets only the registers read first (bit mask); its exit asks before clearing | Instructions −0.31% |
+| 0138 | An inline guard remembers the closures it last let through | Instructions −1.26%, D1 read misses −6.6% |
+| 0139 | Calls inside an inlined copy are inlined too (two rounds) | Instructions −0.30%, D1 read misses −3.2% |
+| 0140 | Callees with try/catch, object literals and far captures are inlined | Instructions −0.37% |
+| 0141 | An inline guard's hit skips the cell check when there are no cells | Instructions −0.45%, D1 read misses −2.1% |
+| 0142 | An inline guard compares its last pair by address, without a borrow | Instructions −0.6%, D1 read misses +1.6% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

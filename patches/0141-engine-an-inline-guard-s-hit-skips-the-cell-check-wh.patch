@@ -1,0 +1,36 @@
+From 7a61ff04652c0b8783367b2ed66181c3797efa30 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 14:26:37 +0000
+Subject: [PATCH] engine: an inline guard's hit skips the cell check when there
+ are no cells
+
+On a hit the guard still called inline_ups_match for the caller's own
+cells, which most sites have none of (a callee declared further out):
+an out-of-line call per expanded call for nothing. The empty case is now
+a field test.
+
+console bench (callgrind, ASLR off, two runs each): Ir 11,392.7M ->
+11,341.2M (-0.45%), D1mr 85.68M -> 83.85M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index a35adb3..8c15935 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -99,7 +99,7 @@ fn inline_guard(
+             && std::ptr::eq(seen.1.as_ptr(), Rc::as_ptr(caller))
+     };
+     if hit {
+-        inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
++        site.cell_ups == 0 || inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
+     } else {
+         inline_guard_full(site, bf, caller, cells)
+     }
+-- 
+2.43.0
+

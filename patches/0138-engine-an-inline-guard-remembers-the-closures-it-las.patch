@@ -1,0 +1,231 @@
+From 760f7cf276e04dfc1e86ecba99fdad8f18c8c91e Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Thu, 17 Dec 2026 11:13:45 +0000
+Subject: [PATCH] engine: an inline guard remembers the closures it last let
+ through
+
+The guard of an expanded call checked every captured variable the copy
+reads against the caller's, on every call: about 67 instructions a
+guard on the console bench. Both closures keep their captured variables
+for good, so the site now remembers (weakly) the last callee and caller
+pair that passed and, for that pair, checks only the caller's own
+frame cells, which a frame can replace.
+
+console bench (callgrind): Ir 11,607.5M -> 11,461.3M (-1.26%),
+D1mr 94.56M -> 88.31M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 68 ++++++++++++++++++++++++--------
+ crates/chidori-js/src/inline.rs  |  4 ++
+ crates/chidori-js/src/reg.rs     | 14 ++++++-
+ crates/chidori-js/tests/smoke.rs | 57 ++++++++++++++++++++++++++
+ 4 files changed, 126 insertions(+), 17 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index e1f7f4c..0ef9896 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -83,33 +83,69 @@ fn peek_plain_bytecode(v: &Value) -> Option<Rc<BytecodeFunction>> {
+ fn inline_guard(
+     site: Option<&crate::reg::InlineSite>,
+     callee: &Value,
+-    caller: &BytecodeFunction,
++    caller: &Rc<BytecodeFunction>,
+     cells: &[Rc<RefCell<Value>>],
+ ) -> bool {
+     let (Some(site), Value::Object(o)) = (site, callee) else {
+         return false;
+     };
+-    let Some(proto) = site.proto.get() else {
+-        return false;
+-    };
+     let b = o.borrow();
+     let Internal::Function(FunctionInner::Bytecode(bf)) = &b.internal else {
+         return false;
+     };
+-    Rc::ptr_eq(bf.proto.get(), proto)
++    let hit = {
++        let seen = site.seen.borrow();
++        std::ptr::eq(seen.0.as_ptr(), Rc::as_ptr(bf))
++            && std::ptr::eq(seen.1.as_ptr(), Rc::as_ptr(caller))
++    };
++    if hit {
++        inline_ups_match(&site.ups[..site.cell_ups], bf, caller, cells)
++    } else {
++        inline_guard_full(site, bf, caller, cells)
++    }
++}
++
++/// [`inline_guard`] for a callee and caller it has not just seen: check
++/// everything, and remember the pair when it passes.
++#[inline(never)]
++fn inline_guard_full(
++    site: &crate::reg::InlineSite,
++    bf: &Rc<BytecodeFunction>,
++    caller: &Rc<BytecodeFunction>,
++    cells: &[Rc<RefCell<Value>>],
++) -> bool {
++    let Some(proto) = site.proto.get() else {
++        return false;
++    };
++    let ok = Rc::ptr_eq(bf.proto.get(), proto)
+         && bf.captured_with.is_empty()
+         && bf.captured_priv_env.is_none()
+-        && site.ups.iter().all(|&(c, a)| {
+-            let mine = if a & crate::inline::UP_CELL != 0 {
+-                cells.get((a & !crate::inline::UP_CELL) as usize)
+-            } else {
+-                caller.upvalues.get(a as usize)
+-            };
+-            match (bf.upvalues.get(c as usize), mine) {
+-                (Some(x), Some(y)) => Rc::ptr_eq(x, y),
+-                _ => false,
+-            }
+-        })
++        && inline_ups_match(&site.ups, bf, caller, cells);
++    if ok {
++        *site.seen.borrow_mut() = (Rc::downgrade(bf), Rc::downgrade(caller));
++    }
++    ok
++}
++
++/// Whether each `(callee upvalue, caller variable)` pair holds one cell.
++#[inline]
++fn inline_ups_match(
++    ups: &[(u32, u32)],
++    bf: &BytecodeFunction,
++    caller: &BytecodeFunction,
++    cells: &[Rc<RefCell<Value>>],
++) -> bool {
++    ups.iter().all(|&(c, a)| {
++        let mine = if a & crate::inline::UP_CELL != 0 {
++            cells.get((a & !crate::inline::UP_CELL) as usize)
++        } else {
++            caller.upvalues.get(a as usize)
++        };
++        match (bf.upvalues.get(c as usize), mine) {
++            (Some(x), Some(y)) => Rc::ptr_eq(x, y),
++            _ => false,
++        }
++    })
+ }
+ 
+ /// Peek a call op's callee: the Rust closure when it is a native function.
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 2dabf4b..b73502b 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -990,11 +990,15 @@ fn rewrite_calls(f: &mut FuncProto, chain: &[Level], unit: &mut Unit) {
+         ic_len += cp.ic_len;
+         num_regs = num_regs.max(top as u16);
+         unit.edges.entry(me).or_default().push(cp.addr);
++        // The caller's own cells first (see `InlineSite::cell_ups`).
++        ups.sort_by_key(|u| u.1 & UP_CELL == 0);
+         inlines.push(InlineSite {
+             addr: cp.addr,
+             proto: std::cell::OnceCell::new(),
++            cell_ups: ups.iter().filter(|u| u.1 & UP_CELL != 0).count(),
+             ups: ups.into_boxed_slice(),
+             call_pos: reg.pos[pc],
++            seen: Default::default(),
+         });
+         sites.push(Site {
+             pc,
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 33dfc8d..df5590d 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -234,10 +234,22 @@ pub struct InlineSite {
+     pub proto: std::cell::OnceCell<std::rc::Rc<crate::bytecode::FuncProto>>,
+     /// `(callee upvalue, caller upvalue)`: the captured variables the copy
+     /// reads through the caller's upvalue of the same variable. The guard
+-    /// checks each pair holds the same cell.
++    /// checks each pair holds the same cell. The first `cell_ups` pairs
++    /// name cells of the caller's own frame (`inline::UP_CELL`).
+     pub ups: Box<[(u32, u32)]>,
++    /// How many of `ups` lead it, naming the caller's own cells.
++    pub cell_ups: usize,
+     /// The position of the original call.
+     pub call_pos: u32,
++    /// The last callee and caller closures the guard let through. Both
++    /// hold their captured variables for good, so the pair decides every
++    /// check but the caller's own cells (`ups[..cell_ups]`), which a frame
++    /// can replace. Weak: a closure freed and another made in its place
++    /// never matches a stale entry.
++    pub seen: std::cell::RefCell<(
++        std::rc::Weak<crate::value::BytecodeFunction>,
++        std::rc::Weak<crate::value::BytecodeFunction>,
++    )>,
+ }
+ 
+ /// Marks a [`RegProto::pos`] entry of an expanded body's op.
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index fb48183..4ecfc7c 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2270,3 +2270,60 @@ fn lean_entry_resets_what_is_read_first() {
+     );
+     assert!(b.entry_init > 64, "{b:?}");
+ }
++
++/// The guard of an expanded call remembers the last callee and caller it
++/// let through: a binding that comes to hold another closure of the same
++/// declaration, over other variables, still takes the call, and going back
++/// to the first closure runs the copy again. Both tiers agree, under every
++/// op budget too.
++#[test]
++fn inlined_call_guard_sees_a_new_closure() {
++    let src = r#"
++        var out = [];
++        (function () {
++            function mk(v) {
++                function get() { return v; }
++                function use() { return get() + get(); }
++                function swap(g) { var old = get; get = g; return old; }
++                return [use, swap, get];
++            }
++            var a = mk(1), b = mk(2), s = "";
++            for (var round = 0; round < 3; round++) {
++                for (var i = 0; i < 4; i++) s += a[0]() + "," + b[0]() + ";";
++                var old = a[1](round % 2 ? a[2] : b[2]);
++                s += "|";
++            }
++            for (var i = 0; i < 6; i++) {
++                a[1](i % 2 ? a[2] : b[2]);
++                s += a[0]();
++            }
++            out.push(s);
++        })();
++        console.log(out.join(" "));
++    "#;
++    assert!(
++        reg_ops(src)
++            .iter()
++            .any(|op| matches!(op, chidori_js::reg::ROp::InlineCall { .. })),
++        "nothing was inlined"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["2,4;2,4;2,4;2,4;|4,4;4,4;4,4;4,4;|2,4;2,4;2,4;2,4;|424242"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(7) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+
