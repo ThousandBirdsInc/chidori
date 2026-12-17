@@ -164,6 +164,16 @@ pub struct Frame {
     /// the return writes it without looking the op up again. Meaningless
     /// at any other time.
     pub ret_dst: u16,
+    /// How many leading registers may still hold values of an earlier
+    /// activation: `locals[stale..]` hold `undefined`. A lean call
+    /// (`Frame::lean`) clears nothing when it leaves; the next lean callee
+    /// clears what it reads before writing (`RegProto::entry_init`) and
+    /// writes everything else before reading it. A frame taken from the
+    /// pool for anything else is cleared (`Vm::take_frame`), and so is every
+    /// pooled frame at the start of a collection: the pool is not traced,
+    /// so a stale object handle the collector did not see is never traced
+    /// (or read) after its object may have been reclaimed.
+    pub stale: u16,
     /// The caller this frame's call parked, while the register loop runs
     /// the frame as that call's callee: the loop keeps the callers of the
     /// frame it is running as a chain through this field, where the
@@ -512,7 +522,8 @@ pub struct Vm {
     pub(crate) dummy_cell: Rc<RefCell<Value>>,
     /// Free-list of whole call frames. A synchronously-finished frame is
     /// scrubbed (every value-bearing field cleared, so the pool never extends
-    /// a value's lifetime) and parked here BOXED; the next call pops it and
+    /// a value's lifetime; the one exception is the registers a lean call
+    /// leaves, see `Frame::stale`) and parked here BOXED; the next call pops it and
     /// re-initializes the fields in place. This keeps the operand-stack /
     /// locals / cells / args buffer *capacities* attached to the frame across
     /// calls (no per-call pool round-trips for four buffers) and makes every

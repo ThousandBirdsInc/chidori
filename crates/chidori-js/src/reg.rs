@@ -154,8 +154,9 @@ pub struct RegProto {
     pub direct_units: u32,
     /// Whether, and how, the register loop may enter a call of this
     /// function on its lean path, which sets up only what the function can
-    /// use of a frame and scrubs only what it can have touched (a pooled
-    /// frame is blank otherwise):
+    /// use of a frame and scrubs only what it can have touched, registers
+    /// aside (a pooled frame is blank otherwise; see [`RegProto::entry_init`]
+    /// for the registers):
     /// * [`LEAN_NONE`]: it may not. The function has cells, an `arguments`
     ///   object or a function kernel (the compiler clears the class for
     ///   those), or its code suspends or declares globals.
@@ -165,6 +166,14 @@ pub struct RegProto {
     ///   with their parked completions, or for-in enumerators, which are
     ///   cleared when it leaves.
     pub lean: u8,
+    /// How many leading registers the lean entry resets to `undefined`:
+    /// one past the highest localized binding the code may read before
+    /// writing it ([`crate::localize::Localized::entry_init`]). A lean call
+    /// enters a pooled frame whose registers may still hold an earlier
+    /// call's values (`Frame::stale`); every register at or above this is
+    /// written before it is read: a later binding by its first store, an
+    /// operand slot by the op that pushes it.
+    pub entry_init: u16,
     /// Inline-cache entries for `GetProp`/`SetProp`/`LoadGlobal` sites,
     /// indexed by the op's `ic` payload. Same key-verified discipline as
     /// [`crate::bytecode::FuncProto::ic`].
@@ -1720,6 +1729,7 @@ pub fn regify(
         switches,
         direct_units,
         lean,
+        entry_init: num_locals as u16,
         code: e.code,
         costs: e.costs.into_boxed_slice(),
         num_regs: num_regs as u16,

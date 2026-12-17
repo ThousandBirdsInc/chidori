@@ -62,11 +62,17 @@ pub struct Localized {
     /// Per original cell index: `true` when the index was rewritten to a
     /// local (its cell-vec slot is a never-read placeholder).
     pub localized: Box<[bool]>,
+    /// One past the highest local slot the code may read before writing it
+    /// (from the function's entry, on some path): the slots a frame must
+    /// hold `undefined` in when the body starts. Every slot at or above it
+    /// is written before it is read. `num_locals` when not worked out.
+    pub entry_init: u32,
 }
 
 fn bail(code: Vec<Op>, num_cells: u32) -> Localized {
     Localized {
         code,
+        entry_init: 0,
         num_locals: 0,
         localized: vec![false; num_cells as usize].into_boxed_slice(),
     }
@@ -169,10 +175,11 @@ pub fn localize(
         *op = rewrite;
     }
 
-    let num_locals = share_slots(&mut out, num_locals);
+    let (num_locals, entry_init) = share_slots(&mut out, num_locals);
     let localized: Box<[bool]> = protected.iter().map(|p| !p).collect();
     Localized {
         code: out,
+        entry_init,
         num_locals,
         localized,
     }
@@ -255,13 +262,18 @@ fn ones(words: &[u64]) -> impl Iterator<Item = u32> + '_ {
 /// continue at any parked completion's target. Functions that suspend
 /// (generators, async) and parameters bound by the prologue keep the old
 /// layout among themselves.
-fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
+///
+/// Also returns the slot bound [`Localized::entry_init`], from the same
+/// liveness: a local live into the entry block is one the code may read
+/// before writing it.
+fn share_slots(code: &mut [Op], num_locals: u32) -> (u32, u32) {
     let n = num_locals as usize;
     let len = code.len();
+    let unchanged = (num_locals, num_locals);
     // Bound the analysis cost (blocks × locals bits, locals² interference)
     // for pathological bodies; they keep one slot per local.
-    if !(2..=4096).contains(&n) || len.saturating_mul(n) > 64 << 20 {
-        return num_locals;
+    if !(1..=4096).contains(&n) || len == 0 || len.saturating_mul(n) > 64 << 20 {
+        return unchanged;
     }
     // Block leaders, handler entries and parked-completion targets.
     let mut leader = vec![false; len + 1];
@@ -279,14 +291,14 @@ fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
                 | Op::AsyncReturn
                 | Op::DisposeAsyncNext
         ) {
-            return num_locals;
+            return unchanged;
         }
         targets.clear();
         crate::kernel::op_targets_into(op, &mut targets);
         for &t in &targets {
             match leader.get_mut(t as usize) {
                 Some(l) => *l = true,
-                None => return num_locals,
+                None => return unchanged,
             }
         }
         match op {
@@ -480,13 +492,19 @@ fn share_slots(code: &mut [Op], num_locals: u32) -> u32 {
         color[l] = c as u32;
     }
     let slots = exclusive.len() as u32;
+    // The entry block is block 0 (op 0 is a leader).
+    let entry_init = ones(&live_in[..w])
+        .map(|l| color[l as usize] + 1)
+        .max()
+        .unwrap_or(0);
     if slots == num_locals {
-        return num_locals;
+        debug_assert!(color.iter().enumerate().all(|(l, &c)| c == l as u32));
+        return (num_locals, entry_init);
     }
     for op in code.iter_mut() {
         if let Some(l) = local_mut(op) {
             *l = color[*l as usize];
         }
     }
-    slots
+    (slots, entry_init)
 }

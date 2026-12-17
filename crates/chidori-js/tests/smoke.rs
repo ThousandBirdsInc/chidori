@@ -1823,3 +1823,108 @@ fn tiny_recursion_reaches_the_depth_limit() {
         .unwrap();
     assert_eq!(got, "true,true,true,true,true,3");
 }
+
+/// A lean call leaves its registers as they are for the next call to
+/// overwrite (`Frame::stale`): whatever an earlier call left behind is
+/// never what a later one reads, whether that reads a binding before any
+/// store (`var`, a skipped `case`, a `catch`), a parameter it was given
+/// no argument for, or a binding in its dead zone, and whether the call
+/// comes from script or from a built-in's callback.
+#[test]
+fn stale_registers_of_earlier_calls_are_never_read() {
+    let src = r#"
+        function fill(a, b) { var s = "s" + a; var o = { a: a, b: b }; var t = [s, o, a]; return t.length; }
+        function late(p) { var u; if (p) u = 5; return typeof u; }
+        function params(a, b, c) { return typeof b + "/" + typeof c; }
+        function tdz(f) { try { return f ? z : "no"; } catch (e) { return e.constructor.name; } let z = 1; }
+        function caught(n) { var r; try { if (n) throw n; r = "ok"; } catch (e) { return typeof r + e; } return r; }
+        function sw(k) { switch (k) { case 0: var a = "zero"; return a; default: var b; return String(b) + String(a); } }
+        var seen = {};
+        for (var i = 0; i < 40; i++) {
+            fill(i, "x" + i);
+            [late(i % 2 === 0), params(i), tdz(i % 3 === 0), caught(i % 4 ? 0 : "E"), sw(i % 2)]
+                .forEach(function (r) { seen[r] = 1; });
+            fill({ i: i }, [i]);
+            ["a", "b"].forEach(fill);
+            Array.from({ length: 2 }, params).forEach(function (r) { seen["from:" + r] = 1; });
+            [i].map(late).forEach(function (r) { seen["map:" + r] = 1; });
+        }
+        console.log(Object.keys(seen).sort().join(" "));
+    "#;
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["ReferenceError from:number/undefined map:number map:undefined no number ok undefined undefined/undefined undefinedE undefinedundefined zero"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+}
+
+/// A register a finished call left behind keeps nothing alive: the object
+/// it held is reclaimed by the next collection, and the calls that reuse
+/// the frame afterwards (and a second collection) see only their own
+/// values.
+#[test]
+fn stale_registers_keep_nothing_alive() {
+    let mut e = Engine::new();
+    e.vm.gc_auto = false;
+    let v = e
+        .eval(
+            r#"
+            var box = [{ tag: "held" }];
+            function touch(o) { var a = [o, o]; var s = "n" + a.length; return s.length + (o.tag ? 1 : 0); }
+            touch(box[0]); touch(box[0]);
+            box[0]
+            "#,
+        )
+        .unwrap();
+    let chidori_js::Value::Object(held) = v else {
+        panic!("{v:?}")
+    };
+    // Only the registers of finished calls still name the object.
+    e.eval("touch(box[0]); box.length = 0; 0").unwrap();
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    assert!(held.is_collected());
+    let v = e
+        .eval(
+            "var kept = { tag: 'k' }; var n = 0; for (var i = 0; i < 50; i++) n += touch(kept); n",
+        )
+        .unwrap();
+    assert!(
+        matches!(v, chidori_js::Value::Number(n) if n == 150.0),
+        "{v:?}"
+    );
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    let v = e.eval("touch(kept) + ':' + kept.tag").unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "3:k");
+}
+
+/// An async function that calls small functions on either side of its
+/// awaits (and is resumed from the job queue) sees its own bindings and
+/// none of what those calls left in the frames they ran in.
+#[test]
+fn stale_registers_and_suspension() {
+    let src = r#"
+        function helper(i) { var s = "v" + i; var o = { s: s }; return o.s.length; }
+        function reader(x) { var u; if (x > 100) u = x; return u === undefined ? 1 : 100; }
+        async function job(n) {
+            var acc = 0, mark;
+            for (var i = 0; i < n; i++) {
+                acc += helper(i);
+                await null;
+                acc += reader(i);
+                if (i === 2) mark = typeof acc;
+                await Promise.resolve(helper(i * 10));
+            }
+            return acc + ":" + mark;
+        }
+        Promise.all([job(5), job(3)]).then(function (r) { console.log(r.join(" ")); });
+    "#;
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(base.0, ["15:number 9:number"], "{base:?}");
+    assert_eq!(run_budgeted(&reg, None), base);
+}

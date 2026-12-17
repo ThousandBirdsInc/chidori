@@ -684,6 +684,7 @@ impl Vm {
     /// sweep. The caller has established that every live handle is visible.
     fn collect(&mut self, current: Option<&Frame>) -> usize {
         self.gc_due.set(false);
+        self.clear_pooled_stale();
         // The for-in cursor hint is a cache; dropping it is cheaper than
         // keeping its object alive.
         self.forin_hint.set(None);
@@ -966,7 +967,8 @@ impl Vm {
             effect_suspend: _,
             suspended_effects: _,
             template_cache,
-            // Pooled buffers and frames are empty between uses.
+            // Pooled buffers and frames are empty between uses (a pooled
+            // frame's stale registers are cleared before tracing starts).
             value_vec_pool: _,
             cell_pool,
             dummy_cell,
@@ -1494,6 +1496,8 @@ impl Frame {
             skip_delegation_throw: _,
             lean: _,
             ret_dst: _,
+            // A count: `locals` is traced whole.
+            stale: _,
             // Traced by `Frame::trace`, which walks the chain.
             caller: _,
             eval_vars,

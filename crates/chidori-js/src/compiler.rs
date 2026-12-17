@@ -2610,6 +2610,7 @@ impl Compiler {
             crate::localize::Localized {
                 code: fc.code,
                 num_locals: 0,
+                entry_init: 0,
                 localized: vec![false; fc.num_cells as usize].into_boxed_slice(),
             }
         };
@@ -2677,6 +2678,7 @@ impl Compiler {
         // The function-level half of the lean call path's conditions (see
         // `RegProto::lean`); the translator judged the code.
         let reg = reg.map(|mut r| {
+            r.entry_init = r.entry_init.min(loc.entry_init as u16);
             if cells_live != 0
                 || fc.uses_arguments
                 || fn_kernel.is_some()

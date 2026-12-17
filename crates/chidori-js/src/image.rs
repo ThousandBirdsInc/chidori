@@ -2361,6 +2361,7 @@ impl<'a> Decoder<'a> {
             skip_delegation_throw: img.skip_delegation_throw,
             lean: 0,
             ret_dst: 0,
+            stale: 0,
             caller: None,
             eval_vars: match &img.eval_vars {
                 Some(o) => Some(self.obj(o)?),

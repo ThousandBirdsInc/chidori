@@ -573,10 +573,7 @@ impl Vm {
     /// each way), so `caller` stays a valid frame throughout.
     #[inline]
     fn run_callee_parked(&mut self, caller: &mut Box<Frame>, callee: Box<Frame>) -> Flow {
-        let placeholder = match self.frame_pool.pop() {
-            Some(f) => f,
-            None => self.take_frame(true),
-        };
+        let placeholder = self.take_frame(true);
         let mine = std::mem::replace(caller, placeholder);
         self.gc_parked.push(mine);
         let flow = self.run_frame_gc(callee);
@@ -3727,13 +3724,8 @@ impl Vm {
         debug_assert!(frame.enumerators.is_empty() && frame.with_scope.is_empty());
         debug_assert!(!frame.skip_delegation_throw && frame.eval_vars.is_none());
         debug_assert!(frame.priv_env.is_none());
-        debug_assert!(frame
-            .locals
-            .iter()
-            .skip(used)
-            .all(|v| matches!(v, Value::Undefined)));
-        let live = used.min(frame.locals.len());
-        scrub_registers(&mut frame.locals[..live]);
+        // The registers are left as they are (see `Frame::stale`).
+        frame.stale = frame.stale.max(used as u16);
         frame.func = self.dummy_bf.clone();
         clear_value_slot(&mut frame.this);
         frame.unwind_pos = None;
@@ -3742,6 +3734,16 @@ impl Vm {
         // A lean frame came out of this pool, and the pool's cap exceeds
         // any call depth, so there is room.
         self.frame_pool.push(frame);
+    }
+
+    /// Clear what lean calls left in the pooled frames (`Frame::stale`).
+    /// The pool is not traced, so an object only a stale register refers
+    /// to is reclaimed; the collector calls this first, so no frame taken
+    /// from the pool afterwards can hand such a handle to the tracer.
+    pub(crate) fn clear_pooled_stale(&mut self) {
+        for f in &mut self.frame_pool {
+            clear_stale(f);
+        }
     }
 
     /// Pull a binding cell holding `v` from the pool, or allocate a fresh one.
@@ -3797,10 +3799,16 @@ impl Vm {
         if f.locals.len() < REG_WINDOW {
             f.locals.resize(REG_WINDOW, Value::Undefined);
         }
+        if creg.entry_init != 0 {
+            clear_entry(&mut f.locals, creg.entry_init);
+        }
         match direct {
             Some(dsts) => {
                 for (dst, v) in dsts.iter().zip(args) {
                     Value::put(&mut f.locals[*dst as usize & (REG_WINDOW - 1)], v.clone());
+                }
+                if args.len() < dsts.len() {
+                    clear_missing_args(&mut f.locals, &dsts[args.len()..]);
                 }
                 f.ip = dsts.len();
             }
@@ -3857,7 +3865,10 @@ impl Vm {
             self.stack_frame_pool.pop()
         };
         match pooled {
-            Some(f) => f,
+            Some(mut f) => {
+                clear_stale(&mut f);
+                f
+            }
             None => Box::new(Frame {
                 func: self.dummy_bf.clone(),
                 ip: 0,
@@ -3882,6 +3893,7 @@ impl Vm {
                 skip_delegation_throw: false,
                 lean: 0,
                 ret_dst: 0,
+                stale: 0,
                 caller: None,
                 eval_vars: None,
                 priv_env: None,
@@ -6398,7 +6410,10 @@ impl Vm {
                             // The lean entry (`RegProto::lean`): only what
                             // the callee can use of its frame is set (a pooled
                             // frame is blank otherwise) and only what it can
-                            // have touched is scrubbed when it leaves. A
+                            // have touched is scrubbed when it leaves, but
+                            // for the registers, which are reset on the way
+                            // in to the extent the callee reads them before
+                            // writing (`RegProto::entry_init`). A
                             // closure that inherits a `with` or private-name
                             // scope takes the ordinary entry, which seeds them.
                             'lean: {
@@ -6433,6 +6448,9 @@ impl Vm {
                                 if callee.locals.len() < REG_WINDOW {
                                     callee.locals.resize(REG_WINDOW, Value::Undefined);
                                 }
+                                if creg.entry_init != 0 {
+                                    clear_entry(&mut callee.locals, creg.entry_init);
+                                }
                                 let (at, argc) = ($at as usize, $argc as usize);
                                 match direct {
                                     Some(dsts) => {
@@ -6443,6 +6461,9 @@ impl Vm {
                                         // A surplus argument is released.
                                         for i in dsts.len()..argc {
                                             drop($arg!(at, i));
+                                        }
+                                        if argc < dsts.len() {
+                                            clear_missing_args(&mut callee.locals, &dsts[argc..]);
                                         }
                                         callee.ip = dsts.len();
                                     }
@@ -11489,6 +11510,50 @@ fn scrub_registers(regs: &mut [Value]) {
     }
     for slot in quads.into_remainder() {
         scrub(slot);
+    }
+}
+
+/// Clear every register a lean call left stale (`Frame::stale`).
+#[inline]
+fn clear_stale(f: &mut Frame) {
+    if f.stale != 0 {
+        clear_stale_cold(f);
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn clear_stale_cold(f: &mut Frame) {
+    let n = (f.stale as usize).min(f.locals.len());
+    scrub_registers(&mut f.locals[..n]);
+    f.stale = 0;
+}
+
+/// The lean entry's half of `Frame::stale`: reset the registers a function
+/// may read before it writes them (`RegProto::entry_init`) to the
+/// `undefined` a fresh frame holds.
+#[inline(never)]
+fn clear_entry(regs: &mut [Value], n: u16) {
+    for slot in &mut regs[..n as usize] {
+        if slot.may_be_counted() {
+            Value::clear(slot);
+        } else {
+            std::mem::forget(std::mem::replace(slot, Value::Undefined));
+        }
+    }
+}
+
+/// The parameters a direct call has no argument for: `undefined`, as the
+/// argument loads it skipped would have stored (the registers may be
+/// stale, see `Frame::stale`).
+#[cold]
+#[inline(never)]
+fn clear_missing_args(regs: &mut [Value], dsts: &[u16]) {
+    for dst in dsts {
+        Value::put(
+            &mut regs[*dst as usize & (REG_WINDOW - 1)],
+            Value::Undefined,
+        );
     }
 }
 
