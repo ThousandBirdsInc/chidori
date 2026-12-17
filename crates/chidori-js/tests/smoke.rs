@@ -1928,3 +1928,37 @@ fn stale_registers_and_suspension() {
     assert_eq!(base.0, ["15:number 9:number"], "{base:?}");
     assert_eq!(run_budgeted(&reg, None), base);
 }
+
+/// A finished lean call's frame keeps the function it ran until the frame
+/// is used again: that keeps none of the closure's captures alive, and a
+/// later call of another function in the same frame runs that function.
+#[test]
+fn finished_calls_keep_no_closure_alive() {
+    let mut e = Engine::new();
+    e.vm.gc_auto = false;
+    let v = e
+        .eval(
+            r#"
+            var holder = {};
+            function mk() { var cap = { tag: "cap" }; holder.cap = cap; return function () { return cap.tag.length; }; }
+            var f = mk();
+            f() + f();
+            holder.cap
+            "#,
+        )
+        .unwrap();
+    let chidori_js::Value::Object(cap) = v else {
+        panic!("{v:?}")
+    };
+    e.eval("holder.cap = null; f(); f = null; 0").unwrap();
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    assert!(cap.is_collected());
+    let v = e
+        .eval("function other(x) { return x * 2; } var g = mk(); other(1) + g() + other(2)")
+        .unwrap();
+    assert!(
+        matches!(v, chidori_js::Value::Number(n) if n == 9.0),
+        "{v:?}"
+    );
+}

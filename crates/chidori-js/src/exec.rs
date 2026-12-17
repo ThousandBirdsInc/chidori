@@ -3698,21 +3698,7 @@ impl Vm {
     #[inline]
     fn recycle_lean_frame(&mut self, mut frame: Box<Frame>, used: usize) {
         if frame.lean == crate::reg::LEAN_FRAME {
-            if !frame.args.is_empty() {
-                frame.args.clear();
-            }
-            if !frame.handlers.is_empty() {
-                frame.handlers.clear();
-            }
-            if frame.pending_completion.is_some() {
-                frame.pending_completion = None;
-            }
-            if !frame.finally_parks.is_empty() {
-                frame.finally_parks.clear();
-            }
-            if !frame.enumerators.is_empty() {
-                frame.enumerators.clear();
-            }
+            clear_lean_frame_parts(&mut frame);
         }
         debug_assert!(frame.lean != 0 && frame.stack.is_empty() && frame.cells.is_empty());
         debug_assert!(matches!(frame.new_target, Value::Undefined));
@@ -3726,8 +3712,15 @@ impl Vm {
         debug_assert!(frame.priv_env.is_none());
         // The registers are left as they are (see `Frame::stale`).
         frame.stale = frame.stale.max(used as u16);
-        frame.func = self.dummy_bf.clone();
-        clear_value_slot(&mut frame.this);
+        // So is the function: whatever takes the frame next sets its own
+        // (and `Vm::clear_pooled_stale` lets go of it at a collection).
+        // `this` is an object or `undefined` nearly always: neither owns a
+        // count, so it is overwritten without the drop glue.
+        if frame.this.may_be_counted() {
+            Value::clear(&mut frame.this);
+        } else {
+            std::mem::forget(std::mem::replace(&mut frame.this, Value::Undefined));
+        }
         frame.unwind_pos = None;
         frame.trace_token = None;
         frame.lean = 0;
@@ -3736,13 +3729,17 @@ impl Vm {
         self.frame_pool.push(frame);
     }
 
-    /// Clear what lean calls left in the pooled frames (`Frame::stale`).
-    /// The pool is not traced, so an object only a stale register refers
-    /// to is reclaimed; the collector calls this first, so no frame taken
-    /// from the pool afterwards can hand such a handle to the tracer.
+    /// Clear what lean calls left in the pooled frames (`Frame::stale`,
+    /// and the function they ran). The pool is not traced, so an object
+    /// only a stale register refers to is reclaimed; the collector calls
+    /// this first, so no frame taken from the pool afterwards can hand such
+    /// a handle to the tracer.
     pub(crate) fn clear_pooled_stale(&mut self) {
         for f in &mut self.frame_pool {
             clear_stale(f);
+            if !Rc::ptr_eq(&f.func, &self.dummy_bf) {
+                f.func = self.dummy_bf.clone();
+            }
         }
     }
 
@@ -11510,6 +11507,28 @@ fn scrub_registers(regs: &mut [Value]) {
     }
     for slot in quads.into_remainder() {
         scrub(slot);
+    }
+}
+
+/// The parts of a frame a [`crate::reg::LEAN_FRAME`] function can have
+/// used besides its registers. Out of line, so that the usual lean exit
+/// (`Vm::recycle_lean_frame`) has only a few fields to reset.
+#[inline(never)]
+fn clear_lean_frame_parts(frame: &mut Frame) {
+    if !frame.args.is_empty() {
+        frame.args.clear();
+    }
+    if !frame.handlers.is_empty() {
+        frame.handlers.clear();
+    }
+    if frame.pending_completion.is_some() {
+        frame.pending_completion = None;
+    }
+    if !frame.finally_parks.is_empty() {
+        frame.finally_parks.clear();
+    }
+    if !frame.enumerators.is_empty() {
+        frame.enumerators.clear();
     }
 }
 
