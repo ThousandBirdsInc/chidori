@@ -1299,6 +1299,54 @@ impl Value {
         }
     }
 
+    /// A clone that never calls out of line: objects, numbers, booleans,
+    /// `null`, `undefined` and the two common string forms (inline, and a
+    /// plain heap string's count bump); `None` for the rest, whose callers
+    /// take their general path.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(crate) fn clone_inline(&self) -> Option<Value> {
+        // As in [`Value::clone`], the hint only chooses which `match` runs.
+        #[cfg(not(feature = "jit"))]
+        {
+            let hint = self.kind_hint();
+            if hint < 3 {
+                match self {
+                    Value::Object(o) => return Some(Value::Object(*o)),
+                    Value::Number(n) => return Some(Value::Number(*n)),
+                    Value::Bool(b) => return Some(Value::Bool(*b)),
+                    _ => {}
+                }
+            } else if hint < 7 {
+                match self {
+                    Value::Null => return Some(Value::Null),
+                    Value::Undefined => return Some(Value::Undefined),
+                    Value::Hole => return Some(Value::Hole),
+                    Value::Uninitialized => return Some(Value::Uninitialized),
+                    _ => {}
+                }
+            }
+        }
+        match self {
+            Value::String(JsString(Repr::Inline { meta, buf })) => {
+                Some(Value::String(JsString(Repr::Inline {
+                    meta: *meta,
+                    buf: *buf,
+                })))
+            }
+            Value::String(JsString(Repr::Utf8(h))) => {
+                Some(Value::String(JsString(Repr::Utf8(Rc::clone(h)))))
+            }
+            Value::Object(o) => Some(Value::Object(*o)),
+            Value::Number(n) => Some(Value::Number(*n)),
+            Value::Bool(b) => Some(Value::Bool(*b)),
+            Value::Null => Some(Value::Null),
+            Value::Undefined => Some(Value::Undefined),
+            Value::Hole => Some(Value::Hole),
+            Value::Uninitialized => Some(Value::Uninitialized),
+            Value::Symbol(_) | Value::BigInt(_) | Value::String(_) => None,
+        }
+    }
+
     /// Whether this is one of the kinds that can own a reference count: a
     /// string, a symbol or a bigint. One compare of the tag against a
     /// constant, in place, which is what a register write can afford;
@@ -2893,6 +2941,90 @@ impl ObjectData {
             }
             PropStorage::Shaped { .. } => false,
         }
+    }
+
+    /// [`Self::own_append_cached`] for the case that makes no call: the
+    /// object is extensible, not watched by a chain cache, already has its
+    /// properties in the slot buffer and room there for one more, and
+    /// `value` clones inline ([`Value::clone_inline`]). The CALLER must
+    /// have checked that the object's shape is the transition's `from`.
+    /// Returns the old shape, for the caller to let go of once nothing
+    /// else is left to do; `None` (and nothing done) otherwise.
+    #[inline]
+    pub(crate) fn own_append_quick(
+        &mut self,
+        to: &Rc<crate::shape::Shape>,
+        value: &Value,
+    ) -> Option<Rc<crate::shape::Shape>> {
+        if !self.extensible || self.ic_watched || self.one_inline {
+            return None;
+        }
+        let PropStorage::Shaped { shape, slots } = &mut self.props else {
+            return None;
+        };
+        if slots.len() >= slots.capacity() {
+            return None;
+        }
+        let v = value.clone_inline()?;
+        let reach = shape.note_step(to);
+        let old = std::mem::replace(shape, to.clone());
+        // The checks above are `push_slot`'s own: it stores in place.
+        self.push_slot(PropertyKind::Data { value: v }, reach, true);
+        Some(old)
+    }
+
+    /// [`Self::own_append_cached`] when the CALLER has checked that the
+    /// object's shape is the transition's `from`, taking `to` by value:
+    /// `false` (nothing done) for a non-extensible object.
+    #[inline(never)]
+    pub(crate) fn own_append_at_from(
+        &mut self,
+        to: Rc<crate::shape::Shape>,
+        value: &Value,
+    ) -> bool {
+        if !self.extensible {
+            return false;
+        }
+        let PropStorage::Shaped { shape, .. } = &mut self.props else {
+            return false;
+        };
+        let reach = shape.note_step(&to);
+        *shape = to;
+        if self.ic_watched {
+            bump_dict_epoch();
+        }
+        self.push_slot(
+            PropertyKind::Data {
+                value: value.clone(),
+            },
+            reach,
+            true,
+        );
+        true
+    }
+
+    /// Overwrite the data value at slot `i` of a shaped object; `false`
+    /// (and nothing done) when the slot is not a data property. The caller
+    /// has checked the shape, as for [`Self::own_shaped_kind_at_mut`]. A
+    /// value that clones inline is stored with no call (one that releases
+    /// the old value comes last); any other is [`Self::own_put_slow`]'s.
+    #[inline(always)]
+    pub(crate) fn own_put_cached(&mut self, i: usize, value: &Value) -> bool {
+        let Some(PropertyKind::Data { value: cell }) = self.own_shaped_kind_at_mut(i) else {
+            return false;
+        };
+        let Some(v) = value.clone_inline() else {
+            return Self::own_put_slow(cell, value);
+        };
+        Value::put(cell, v);
+        true
+    }
+
+    /// [`Self::own_put_cached`] for a value whose clone is out of line.
+    #[inline(never)]
+    fn own_put_slow(cell: &mut Value, value: &Value) -> bool {
+        *cell = value.clone();
+        true
     }
 
     /// Append a default data property by a CACHED shape transition: valid

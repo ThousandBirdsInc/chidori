@@ -4171,3 +4171,135 @@ fn hinted_read_sites_revalidate_copied_entries() {
         [first, changed, moved, objp, moved, "4100", moved].join("\n")
     );
 }
+
+#[test]
+fn reordered_write_entries_keep_their_checks() {
+    // One property-adding site sees several receiver kinds, in runs and
+    // interleaved, so its write entries trade places; each entry must still
+    // only apply to its own shape and prototype, and changes to a chain or
+    // to the receiver after caching must still be honoured.
+    let src = r#"
+        "use strict";
+        function put(o, v) { o.x = v; return o; }
+        var A = { a: 1 }, B = { b: 1 }, C = { c: 1 };
+        function make(p, k) { var o = Object.create(p); o["k" + k] = k; return o; }
+        var out = [], n = 0;
+        for (var r = 0; r < 30; r++) {
+            var p = r < 10 ? A : r < 20 ? B : [A, B, C][r % 3];
+            var o = put(make(p, r % 4), r);
+            if (o.x === r && Object.keys(o).length === 2) n++;
+        }
+        out.push(n);
+        // A setter appears on one prototype: writes through it call it.
+        var seen = [];
+        Object.defineProperty(B, "x", {
+            set: function (v) { seen.push(v); }, configurable: true
+        });
+        var ob = put(make(B, 1), 7), oa = put(make(A, 1), 8);
+        out.push(seen.join(","), Object.keys(ob).length, oa.x);
+        // A read-only data property on another prototype: strict TypeError.
+        Object.defineProperty(C, "x", { value: "ro", writable: false });
+        try { put(make(C, 2), 9); out.push("no error"); }
+        catch (e) { out.push(e instanceof TypeError); }
+        // Non-extensible and frozen receivers of a cached shape.
+        var ne = Object.preventExtensions(make(A, 3));
+        try { put(ne, 1); out.push("added"); } catch (e) { out.push("ne " + (e instanceof TypeError)); }
+        var fr = make(A, 0); fr.x = 5; Object.freeze(fr);
+        try { put(fr, 6); out.push("wrote"); } catch (e) { out.push("fr " + fr.x); }
+        // A proxy prototype sees the write as a [[Set]] trap.
+        var trapped = [];
+        var px = new Proxy({}, { set: function (t, k, v, r) { trapped.push(k + "=" + v); return true; } });
+        put(make(px, 1), 3);
+        out.push(trapped.join(","));
+        // And the plain receivers still take the cached add.
+        var ok = 0;
+        for (var r = 0; r < 12; r++) {
+            var o2 = put(make(A, r % 4), r);
+            if (o2.x === r && o2.hasOwnProperty("x")) ok++;
+        }
+        out.push(ok);
+        console.log(out.join(" "));
+    "#;
+    assert_eq!(console(src), "30 7 1 8 true ne true fr 5 k1=1,x=3 12");
+}
+
+#[test]
+fn cached_writes_of_every_value_kind() {
+    // A site's cached overwrite and cached add store each kind of value
+    // (some clone in place, some out of line) and release what they replace;
+    // the objects then read back exactly what was written.
+    let src = r#"
+        "use strict";
+        function Box(v) { this.a = 0; this.b = 0; this.c = v; }
+        function set(o, v) { o.a = v; return o; }
+        function show(v) {
+            if (typeof v === "symbol") return "sym:" + v.description;
+            if (typeof v === "bigint") return v + "n";
+            if (typeof v === "object" && v !== null) return "obj:" + v.z;
+            if (typeof v === "string" && v.length > 20) return "long:" + v.length;
+            return String(v);
+        }
+        var heap = "h".repeat(40);
+        var vals = [1, 2.5, true, null, undefined, "s", heap, Symbol.for("k"), 10n, {z: 1}, heap + "!"];
+        var out;
+        for (var r = 0; r < 3; r++) {
+            out = [];
+            for (var i = 0; i < vals.length; i++) {
+                var o = new Box(vals[i]);
+                set(o, vals[(i + 1) % vals.length]);
+                set(o, vals[(i + 2) % vals.length]);
+                out.push(show(o.a) + "|" + show(o.c));
+            }
+        }
+        heap = null; vals = null;
+        console.log(out.join(","));
+    "#;
+    assert_eq!(
+        console(src),
+        "true|1,null|2.5,undefined|true,s|null,long:40|undefined,sym:k|s,\
+         10n|long:40,obj:1|sym:k,long:41|10n,1|obj:1,2.5|long:41"
+    );
+}
+
+#[test]
+fn cached_adds_respect_receiver_state() {
+    // A constructor's cached adds, then receivers of the same shape that can
+    // no longer take the add, and a prototype that later gains a setter or a
+    // read-only property.
+    let src = r#"
+        function P() { this.a = 1; this.b = 2; this.c = 3; }
+        var out = [];
+        for (var i = 0; i < 5; i++) new P();
+        // Sloppy writes to non-extensible / sealed / frozen receivers of the
+        // cached shape fail silently.
+        function addD(o) { o.d = "x" + "y".repeat(3); return o; }
+        for (var i = 0; i < 4; i++) addD(new P());
+        var ne = Object.preventExtensions(new P());
+        addD(ne);
+        out.push("d" in ne);
+        var fr = Object.freeze(new P());
+        addD(fr);
+        out.push("d" in fr);
+        // In strict code they throw.
+        function addS(o) { "use strict"; o.d = 1; }
+        for (var i = 0; i < 4; i++) addS(new P());
+        try { addS(Object.seal(new P())); out.push("no"); } catch (e) { out.push(e.constructor.name); }
+        // A setter appearing on the prototype is called by the cached add.
+        var calls = 0;
+        Object.defineProperty(P.prototype, "d", { set: function (v) { calls++; }, configurable: true });
+        var q = addD(new P());
+        out.push(calls, q.hasOwnProperty("d"));
+        delete P.prototype.d;
+        var r = addD(new P());
+        out.push(r.d, r.hasOwnProperty("d"));
+        // A read-only inherited property blocks the add.
+        Object.defineProperty(P.prototype, "d", { value: 7, writable: false, configurable: true });
+        var s = addD(new P());
+        out.push(s.d, s.hasOwnProperty("d"));
+        console.log(out.join(" "));
+    "#;
+    assert_eq!(
+        console(src),
+        "false false TypeError 1 false xyyy true 7 false"
+    );
+}

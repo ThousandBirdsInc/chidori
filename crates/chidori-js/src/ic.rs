@@ -467,10 +467,18 @@ fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<JsObje
 
 /// Consult the write entries of a site for a plain-object receiver (already
 /// mutably borrowed as `b`). `true` means the write was performed.
-#[inline]
+///
+/// The usual write, which the site's first entry answers with a value that
+/// needs no out-of-line clone, is done here with no call that anything
+/// stays live across (the only ones left release what the write replaced,
+/// as the last step), so the function saves few registers. The rest of
+/// the first entry's writes are finished out of line, and a receiver the
+/// first entry does not apply to goes to [`set_lookup_later`], each called
+/// in tail position.
+#[inline(never)]
 pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bool {
     let sets = cold.sets.borrow();
-    let Some(first) = &sets.set0 else {
+    let Some(e) = &sets.set0 else {
         return false;
     };
     let Some(shape) = b.own_shape() else {
@@ -478,29 +486,59 @@ pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bo
     };
     // Entries that share `from` differ in the prototype they were recorded
     // against (one constructor body run for several classes).
-    let proto = b.proto;
-    let e = if set_entry_ok(first, shape, proto) {
-        first
-    } else {
-        match later_set_entry(&sets.more, shape, proto) {
-            Some(e) => e,
-            None => return false,
-        }
-    };
+    if !set_entry_ok(e, shape, b.proto) {
+        drop(sets);
+        return set_lookup_later(b, cold, value);
+    }
     match &e.kind {
         SetIcKind::Own(slot) => {
             // The entry was recorded for a writable data property, and
             // `from` (the object's shape) fixes the attributes.
-            if let Some(PropertyKind::Data { value: cell }) =
-                b.own_shaped_kind_at_mut(*slot as usize)
-            {
-                *cell = value.clone();
-                return true;
-            }
-            false
+            let slot = *slot as usize;
+            drop(sets);
+            b.own_put_cached(slot, value)
         }
         SetIcKind::Add { to, .. } => {
-            b.extensible && b.own_append_cached(&e.from, to, value.clone()).is_ok()
+            // `e.from` is the receiver's shape (checked above), which is
+            // what both appends require of their caller.
+            if let Some(old) = b.own_append_quick(to, value) {
+                drop(sets);
+                // `e.from` still holds a count of the old shape, so this
+                // only lowers it.
+                drop(old);
+                return true;
+            }
+            let to = to.clone();
+            drop(sets);
+            b.own_append_at_from(to, value)
+        }
+    }
+}
+
+/// [`set_lookup`] for a receiver its first write entry does not apply to:
+/// the later entries, the one that applies moved to the front.
+#[inline(never)]
+fn set_lookup_later(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bool {
+    let mut sets = cold.sets.borrow_mut();
+    let Some(shape) = b.own_shape() else {
+        return false;
+    };
+    if !later_set_entry(&mut sets, shape, b.proto) {
+        return false;
+    }
+    let Some(e) = &sets.set0 else {
+        return false;
+    };
+    match &e.kind {
+        SetIcKind::Own(slot) => {
+            let slot = *slot as usize;
+            drop(sets);
+            b.own_put_cached(slot, value)
+        }
+        SetIcKind::Add { to, .. } => {
+            let to = to.clone();
+            drop(sets);
+            b.own_append_at_from(to, value)
         }
     }
 }
@@ -521,14 +559,23 @@ pub(crate) fn mono_add(b: &mut ObjectData, ic: &IcEntry, value: &Value) -> bool 
     }
 }
 
-/// The write entry after the first that applies, for [`set_lookup`].
+/// For [`set_lookup`]: find the write entry after the first that applies,
+/// and swap it with the first, so that a site that writes to one kind of
+/// receiver for a while answers from its first entry, without reading the
+/// list. `false` when none applies.
 #[inline(never)]
-fn later_set_entry<'a>(
-    more: &'a [SetIc],
+fn later_set_entry(
+    sets: &mut crate::bytecode::SetExt,
     shape: &Rc<crate::shape::Shape>,
     proto: Option<JsObject>,
-) -> Option<&'a SetIc> {
-    more.iter().find(|e| set_entry_ok(e, shape, proto))
+) -> bool {
+    let Some(i) = sets.more.iter().position(|e| set_entry_ok(e, shape, proto)) else {
+        return false;
+    };
+    if let Some(first) = &mut sets.set0 {
+        std::mem::swap(first, &mut sets.more[i]);
+    }
+    true
 }
 
 /// A cached property-ADDING write through a computed string key
@@ -963,7 +1010,14 @@ impl Vm {
             && e.key == *name
             && e.epoch == dict_epoch()
             && same_proto(e.proto, b.proto)
-            && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
+            && match b.own_append_quick(&e.to, value) {
+                // The entry still holds a count of the old shape (`e.from`).
+                Some(old) => {
+                    drop(old);
+                    true
+                }
+                None => b.own_append_cached(&e.from, &e.to, value.clone()).is_ok(),
+            }
     }
 
     /// The miss path of [`Vm::keyed_add`]: perform the ordinary `[[Set]]`,
