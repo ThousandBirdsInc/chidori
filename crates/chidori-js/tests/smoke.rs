@@ -3773,3 +3773,270 @@ fn polymorphic_reads_store_into_destination() {
         "1440 132 29,-29 re5 -5 ,proto,mid, 92 4 7 190 frozen,dict,0,1,2,3"
     );
 }
+
+/// Objects of every property count from 0 to 10 (across any boundary where
+/// the storage moves properties between the object's heap slot and a
+/// separate buffer), built by literal, by assignment, by constructor and by
+/// `defineProperty`, read back the same, enumerate in insertion order, and
+/// survive deletes from the end followed by appends.
+#[test]
+fn property_storage_spill_and_unspill() {
+    let src = r#"
+        var out = [];
+        function build(n, how) {
+            var o;
+            if (how === 0) { o = {}; for (var i = 0; i < n; i++) o["k" + i] = i * 10; }
+            else if (how === 1) { o = {}; for (var i = 0; i < n; i++) Object.defineProperty(o, "k" + i, { value: i * 10, writable: true, enumerable: true, configurable: true }); }
+            else { o = new (function () { for (var i = 0; i < n; i++) this["k" + i] = i * 10; })(); }
+            return o;
+        }
+        function sum(o) { var s = 0; for (var k in o) s += o[k]; return s; }
+        for (var how = 0; how < 3; how++) {
+            for (var n = 0; n <= 10; n++) {
+                var o = build(n, how);
+                var keys = Object.keys(o).join("");
+                out.push(n + ":" + sum(o) + ":" + keys.length);
+                // Delete back across the boundary from the end, then grow.
+                for (var d = n - 1; d >= 0 && d >= n - 4; d--) delete o["k" + d];
+                o.z1 = 1; o.z2 = 2; o.z3 = 3; o.z4 = 4; o.z5 = 5;
+                out.push(Object.keys(o).join(","), sum(o));
+            }
+        }
+        var lit = [
+            {}, { a: 1 }, { a: 1, b: 2 }, { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6 },
+            { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 },
+            { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8, i: 9, j: 10, k: 11 }
+        ];
+        out.push(lit.map(function (o) { return JSON.stringify(o); }).join("|"));
+        var big = lit[4];
+        delete big.g; out.push(JSON.stringify(big)); big.g = 70; big.h = 80;
+        out.push(JSON.stringify(big), big.a + big.f + big.g + big.h);
+        console.log(out.join(" "));
+    "#;
+    let want = {
+        let mut out: Vec<String> = Vec::new();
+        for _how in 0..3 {
+            for n in 0..=10usize {
+                let s: usize = (0..n).map(|i| i * 10).sum();
+                let keylen: usize = (0..n).map(|i| format!("k{i}").len()).sum();
+                out.push(format!("{n}:{s}:{keylen}"));
+                let kept = n.saturating_sub(4);
+                let mut keys: Vec<String> = (0..kept).map(|i| format!("k{i}")).collect();
+                keys.extend((1..=5).map(|i| format!("z{i}")));
+                let s2: usize = (0..kept).map(|i| i * 10).sum::<usize>() + 15;
+                out.push(keys.join(","));
+                out.push(s2.to_string());
+            }
+        }
+        out.push(
+            concat!(
+                r#"{}|{"a":1}|{"a":1,"b":2}|{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6}"#,
+                r#"|{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7}"#,
+                r#"|{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":8,"i":9,"j":10,"k":11}"#
+            )
+            .to_string(),
+        );
+        out.push(r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6}"#.to_string());
+        out.push(r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":70,"h":80}"#.to_string());
+        out.push("157".to_string());
+        out.join(" ")
+    };
+    assert_eq!(console(src), want);
+}
+
+/// Small and large objects under the operations that rewrite storage:
+/// deletes from the middle (to a dictionary), integer-key spam, accessors,
+/// attribute changes, freeze/seal, and inline caches that saw the object at
+/// every size.
+#[test]
+fn property_storage_through_mode_changes() {
+    let src = r#"
+        var out = [];
+        function get3(o) { return o.k3; }
+        function set3(o, v) { o.k3 = v; }
+        for (var n = 4; n <= 9; n++) {
+            var o = {};
+            for (var i = 0; i < n; i++) o["k" + i] = "v" + i;
+            set3(o, "w" + n); out.push(get3(o));
+            delete o.k1;                       // from the middle
+            out.push(Object.keys(o).join(""), get3(o));
+            o.k1 = "again"; out.push(Object.keys(o).join(""), o.k1);
+            var q = {};
+            for (var i = 0; i < n; i++) q["k" + i] = i;
+            Object.defineProperty(q, "acc", { get: function () { return this.k0 + 100; }, configurable: true, enumerable: true });
+            q[0] = "zero"; q[1] = "one";
+            out.push(q.acc, q[0], Object.keys(q).join(""));
+            Object.defineProperty(q, "k2", { enumerable: false });
+            out.push(Object.keys(q).length, q.k2);
+            Object.freeze(q);
+            q.k0 = 99; q.extra = 1;
+            out.push(q.k0, "extra" in q, Object.isFrozen(q));
+            var s = Object.seal({ a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 });
+            s.a = 10; delete s.b; s.h = 8;
+            out.push(JSON.stringify(s));
+        }
+        var many = {};
+        for (var i = 0; i < 40; i++) many["p" + i] = i;
+        for (var i = 0; i < 38; i++) delete many["p" + i];
+        out.push(JSON.stringify(many));
+        for (var i = 0; i < 12; i++) many["r" + i] = i;
+        out.push(Object.keys(many).length, many.r11, many.p39);
+        console.log(out.join(" "));
+    "#;
+    let mut want: Vec<String> = Vec::new();
+    for n in 4..=9 {
+        want.push(format!("w{n}"));
+        let ks: String = (0..n)
+            .filter(|&i| i != 1)
+            .map(|i| format!("k{i}"))
+            .collect();
+        want.push(ks.clone());
+        want.push(format!("w{n}"));
+        want.push(format!("{ks}k1"));
+        want.push("again".into());
+        let qk: String = std::iter::once("01".to_string())
+            .chain((0..n).map(|i| format!("k{i}")))
+            .chain(std::iter::once("acc".to_string()))
+            .collect();
+        want.push("100".into());
+        want.push("zero".into());
+        want.push(qk);
+        want.push((n + 2).to_string());
+        want.push("2".into());
+        want.push("0".into());
+        want.push("false".into());
+        want.push("true".into());
+        want.push(r#"{"a":10,"b":2,"c":3,"d":4,"e":5,"f":6,"g":7}"#.into());
+    }
+    want.push(r#"{"p38":38,"p39":39}"#.into());
+    want.push("14".into());
+    want.push("11".into());
+    want.push("39".into());
+    assert_eq!(console(src), want.join(" "));
+}
+
+/// The collector traces property values of objects of every size and of
+/// dictionary-mode objects: objects reachable only through them survive
+/// many collections, while the garbage around them (objects of every size,
+/// torn down and their slots and buffers reused) is reclaimed.
+#[test]
+fn property_storage_survive_collections() {
+    let src = r#"
+        var keep = [];
+        for (var n = 0; n <= 9; n++) {
+            var o = {};
+            for (var i = 0; i < n; i++) o["k" + i] = { id: n * 100 + i, tag: "t" + i };
+            if (n === 8) delete o.k2;           // to a dictionary
+            keep.push(o);
+        }
+        var junk = 0;
+        for (var round = 0; round < 30; round++) {
+            for (var j = 0; j < 4000; j++) {
+                var g = { a: j, b: { c: j } };
+                if (j % 3 === 0) { g.c = 1; g.d = 2; g.e = 3; g.f = 4; g.g = { h: j }; }
+                if (j % 7 === 0) { delete g.a; }
+                junk += g.b.c;
+            }
+            keep[round % 10]["late" + round] = { id: round };
+        }
+        var ids = [];
+        for (var n = 0; n <= 9; n++) {
+            var o = keep[n], s = 0;
+            for (var k in o) s += o[k].id;
+            ids.push(s);
+        }
+        console.log(junk, ids.join(","));
+    "#;
+    let mut ids = Vec::new();
+    for n in 0..=9u64 {
+        let mut s: u64 = (0..n)
+            .filter(|&i| !(n == 8 && i == 2))
+            .map(|i| n * 100 + i)
+            .sum();
+        s += (0..30u64).filter(|r| r % 10 == n).sum::<u64>();
+        ids.push(s.to_string());
+    }
+    let junk: u64 = 30 * (0..4000u64).sum::<u64>();
+    assert_eq!(console(src), format!("{junk} {}", ids.join(",")));
+}
+
+/// An image holds objects of every storage form — 0 to 9 properties, one
+/// grown and shrunk back, a dictionary, accessors, frozen — and the
+/// restored program sees them as the uninterrupted one does.
+#[test]
+fn property_storage_round_trip_through_images() {
+    use chidori_js::replay::{DriveOutcome, ReplayRuntime};
+    use serde_json::{json, Value as Json};
+    const BUNDLE: &str = r#"
+        var objs = [];
+        for (var n = 0; n <= 9; n++) {
+            var o = {};
+            for (var i = 0; i < n; i++) o["k" + i] = n * 10 + i;
+            objs.push(o);
+        }
+        var back = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7, h: 8 };
+        delete back.h; delete back.g;
+        var dict = { a: 1, b: 2, c: 3, d: 4, e: 5, f: 6, g: 7 };
+        delete dict.a;
+        var acc = { x: 1, y: 2, z: 3, w: 4, v: 5, u: 6 };
+        Object.defineProperty(acc, "sum", { get: function () { return this.x + this.u; }, enumerable: true });
+        var frozen = Object.freeze({ p: 1, q: { r: 2 }, s: 3, t: 4, u: 5, v: 6, w: 7 });
+        async function main() {
+            var v = await fetchValue("k");
+            back.g = v; dict.h = v; acc.u = v; objs[6].k6 = v; objs[7].k0 = v;
+            frozen.p = v;
+            report(JSON.stringify([objs, back, dict, acc, frozen]) + " " + acc.sum + " " + frozen.q.r);
+        }
+        main();
+    "#;
+    let effects = ["fetchValue", "report"];
+    let finish = |mut rt: ReplayRuntime, op: u64| -> Vec<Json> {
+        let mut reported = Vec::new();
+        let mut handler = |name: &str, args: &Json| -> Option<Result<Json, String>> {
+            match name {
+                "report" => {
+                    reported.push(args[0].clone());
+                    Some(Ok(json!(null)))
+                }
+                _ => None,
+            }
+        };
+        match rt
+            .provide_and_drive(op, Ok(json!(50)), &mut handler)
+            .unwrap()
+        {
+            DriveOutcome::Completed => {}
+            DriveOutcome::Suspended { .. } => panic!("suspended again"),
+        }
+        reported
+    };
+    let start = || {
+        let mut rt = ReplayRuntime::record(BUNDLE, &effects);
+        rt.enable_imaging();
+        let mut handler = |name: &str, _: &Json| -> Option<Result<Json, String>> {
+            (name != "fetchValue").then_some(Ok(json!(null)))
+        };
+        match rt.drive(&mut handler).unwrap() {
+            DriveOutcome::Suspended { op_id, .. } => (rt, op_id),
+            DriveOutcome::Completed => panic!("completed without suspending"),
+        }
+    };
+    let (rt, op) = start();
+    let straight = finish(rt, op);
+    let text = straight[0].as_str().expect("a string").to_string();
+    assert!(
+        text.contains(r#"{"a":1,"b":2,"c":3,"d":4,"e":5,"f":6,"g":50}"#),
+        "{text}"
+    );
+    assert!(
+        text.contains(r#"{"b":2,"c":3,"d":4,"e":5,"f":6,"g":7,"h":50}"#),
+        "{text}"
+    );
+    assert!(text.ends_with(" 51 2"), "{text}");
+    let (rt, op) = start();
+    let journal = rt.journal_bytes();
+    let image = rt.to_image().expect("imageable at a host suspension");
+    drop(rt);
+    let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
+    assert_eq!(finish(rt, op), straight);
+}
