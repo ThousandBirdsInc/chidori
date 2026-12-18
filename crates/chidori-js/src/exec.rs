@@ -197,6 +197,17 @@ fn peek_native(v: &Value) -> Option<(NativeFn, NativeKind)> {
     None
 }
 
+/// The builtin `v` is, when it is a native function.
+#[inline]
+fn native_kind(v: &Value) -> NativeKind {
+    if let Value::Object(o) = v {
+        if let Internal::Function(FunctionInner::Native(nf)) = &o.borrow().internal {
+            return nf.kind;
+        }
+    }
+    NativeKind::Other
+}
+
 /// Outcome of one array-HOF batch run ([`Vm::hof_batch`], `jit` feature):
 /// the whole loop completed natively, or it bailed at `index` and the
 /// caller's generic loop resumes there, or the cooperative interrupt
@@ -8239,27 +8250,39 @@ impl Vm {
         if self.call_depth >= self.max_call_depth {
             return self.native_call_too_deep(args);
         }
+        // The probe calls nothing and allocates nothing the collector
+        // owns: it needs neither the depth nor the collection block.
+        let probe = match kind {
+            NativeKind::HasOwnProperty => {
+                crate::builtins::fundamental::has_own_plain(self, &this, args)
+            }
+            // `hasOwnProperty.call(o, k)`: the call of the target takes one
+            // level more, under [`Vm::call`]'s guard.
+            NativeKind::FunctionCall
+                if self.call_depth + 1 < self.max_call_depth
+                    && native_kind(&this) == NativeKind::HasOwnProperty =>
+            {
+                match args.split_first() {
+                    Some((o, rest)) => crate::builtins::fundamental::has_own_plain(self, o, rest),
+                    None => None,
+                }
+            }
+            _ => None,
+        };
+        if let Some(b) = probe {
+            scrub_args(args);
+            drop(crate::value::Taken::new(this));
+            return Ok(Value::Bool(b));
+        }
         self.call_depth += 1;
         self.gc_block += 1;
         let r = match kind {
-            NativeKind::HasOwnProperty => {
-                match crate::builtins::fundamental::has_own_plain(self, &this, args) {
-                    Some(b) => Ok(Value::Bool(b)),
-                    None => native(self, this, args),
-                }
-            }
             NativeKind::FunctionCall => self.function_call_at(native, this, args),
-            NativeKind::Other => native(self, this, args),
+            _ => native(self, this, args),
         };
         self.gc_block -= 1;
         self.call_depth -= 1;
-        for slot in args.iter_mut() {
-            if slot.may_be_counted() {
-                Value::clear(slot);
-            } else {
-                std::mem::forget(std::mem::replace(slot, Value::Undefined));
-            }
-        }
+        scrub_args(args);
         r
     }
 
@@ -11939,6 +11962,20 @@ fn set_value_slot(slot: &mut Value, v: Value) {
         drop(old);
     } else {
         std::mem::forget(old);
+    }
+}
+
+/// Release a native call's argument registers (see
+/// [`Vm::call_native_at`]): a call has a few arguments at most, so one at a
+/// time, without the four-at-a-time walk of [`scrub_registers`].
+#[inline(always)]
+fn scrub_args(args: &mut [Value]) {
+    for slot in args.iter_mut() {
+        if slot.may_be_counted() {
+            Value::clear(slot);
+        } else {
+            std::mem::forget(std::mem::replace(slot, Value::Undefined));
+        }
     }
 }
 

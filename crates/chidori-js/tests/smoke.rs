@@ -3114,3 +3114,77 @@ fn builtin_calls_check(src: &str) {
         );
     }
 }
+
+/// `hasOwnProperty`, called directly or through `Function.prototype.call`,
+/// answers a plain object's string key without entering the builtin: the
+/// answer, the errors and the depth at which the call stops fitting stay
+/// those of the builtin itself. Accessors are reported, never run; a key
+/// that must be converted, a receiver that is not plain and a missing key
+/// take the builtin. Both tiers agree, under every op budget too.
+#[test]
+fn has_own_property_probe_needs_no_activation() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var hop = Object.prototype.hasOwnProperty;
+            var runs = 0;
+            var o = { get g() { runs++; return 1; }, set s(v) { runs++; } };
+            o.plain = 0;
+            var keys = ["g", "s", "plain", "nope", "0"];
+            var seen = [];
+            for (var i = 0; i < 20; i++) {
+                var k = keys[i % keys.length];
+                seen.push(+o.hasOwnProperty(k) + +hop.call(o, k) + +hop.call([1], k)
+                    + +hop.call("abc", k) + +hop.call(Object.create(o), k));
+            }
+            out.push(seen.join(""), runs, hop.call(o), o.hasOwnProperty(undefined));
+            var e1 = "none";
+            try { hop.call(null, "x"); } catch (e) { e1 = e.constructor.name + ":" + (e.stack.split("\n")[0]); }
+            out.push(e1);
+            // At each of the last levels before the limit: the direct call,
+            // the call through `call`, and through `call` of `call`.
+            var at = [], top = 0;
+            function probe() {
+                var r = [];
+                try { r.push(o.hasOwnProperty("plain")); } catch (e) { r.push(e.name); }
+                try { r.push(hop.call(o, "plain")); } catch (e) { r.push(e.name); }
+                try { r.push(hop.call.call(hop, o, "plain")); } catch (e) { r.push(e.name); }
+                return r.join("/");
+            }
+            function down(d) {
+                top = d;
+                try { down(d + 1); } catch (e) { if (top - d < 3) at.push(probe()); throw e; }
+            }
+            try { down(0); } catch (e) { out.push(e.name, at.join(";")); }
+        })();
+        console.log(out.join(" | "));
+    "#;
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let [stack, reg] = both_tiers(src);
+            let base = run_budgeted(&stack, None);
+            assert_eq!(
+                base.0,
+                ["22202222022220222202 | 0 | false | false \
+                  | TypeError:TypeError: Cannot convert undefined or null to object \
+                  | RangeError | true/RangeError/RangeError"],
+                "{base:?}"
+            );
+            assert_eq!(run_budgeted(&reg, None), base);
+            let total = 1_000_000
+                - run_budgeted(&stack, Some(1_000_000))
+                    .2
+                    .expect("budget installed");
+            for k in (0..=total + 2).step_by(101) {
+                assert_eq!(
+                    run_budgeted(&stack, Some(k)),
+                    run_budgeted(&reg, Some(k)),
+                    "budget {k} diverged"
+                );
+            }
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+}
