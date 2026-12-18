@@ -162,6 +162,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0153 | Inline a third round of calls, and look only at what the last round copied | Instructions −0.6%, D1 read misses −4.5% |
 | 0154 | An expanded call goes on as a real call where its copy stops | Instructions −1.0%, D1 read misses −1.5% |
 | 0155 | Enter a plain function called back from a native on a pooled frame directly | Instructions −0.7%, D1 read misses −0.6% |
+| 0156 | Decide a typeof branch by the value's kind, not by comparing names | Instructions −0.3%, D1 read misses −0.2% |
+| 0157 | Cheaper common builtin calls (Object.keys, push, ASCII case mapping) | Instructions −0.4%, D1 read misses −0.2% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

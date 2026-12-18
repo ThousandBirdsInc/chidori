@@ -1,0 +1,341 @@
+From a0cf16d6cfe71ff7cca62b79df776e16e59240b6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 06:59:43 +0000
+Subject: [PATCH] engine: cheaper common builtin calls
+
+Object.keys of an ordinary object with a key plan builds its array's
+values straight from the plan, with no list of names to convert and
+free. Object.is and Array.isArray read their arguments in place. push
+with one argument appends without the general slice extend, and the
+prototype-chain check behind it answers the usual chain (no index keys,
+no exotic level) in line, leaving the probing walk out of line. An ASCII
+toUpperCase or toLowerCase returns the string itself when nothing maps,
+and otherwise maps bytes on the stack with no intermediate String.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/array.rs       |  12 +-
+ crates/chidori-js/src/builtins/fundamental.rs |  12 +-
+ crates/chidori-js/src/builtins/string.rs      |  43 +++++++
+ crates/chidori-js/src/value.rs                |  20 +++
+ crates/chidori-js/src/vm.rs                   |  19 +++
+ crates/chidori-js/tests/smoke.rs              | 119 ++++++++++++++++++
+ 6 files changed, 221 insertions(+), 4 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/array.rs b/crates/chidori-js/src/builtins/array.rs
+index bf0672f..dcad9e9 100644
+--- a/crates/chidori-js/src/builtins/array.rs
++++ b/crates/chidori-js/src/builtins/array.rs
+@@ -28,8 +28,9 @@ pub fn install(vm: &mut Vm) {
+     vm.install_ctor("Array", &ctor, &proto);
+     vm.install_species(&ctor);
+ 
+-    vm.define_method(&ctor, "isArray", 1, |vm, _t, args| {
+-        Ok(Value::Bool(spec_is_array(vm, &arg(args, 0))?))
++    vm.define_method(&ctor, "isArray", 1, |vm, _t, args| match args.first() {
++        Some(v) => Ok(Value::Bool(spec_is_array(vm, v)?)),
++        None => Ok(Value::Bool(false)),
+     });
+     vm.define_method(&ctor, "of", 0, |vm, t, args| {
+         // C = this; A = IsConstructor(C) ? Construct(C, «len») : ArrayCreate(len).
+@@ -379,7 +380,12 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+                     // No user code ran since the guard borrow; the conditions
+                     // still hold.
+                     if let Internal::Array(arr) = &mut o.borrow_mut().internal {
+-                        arr.extend_from_slice(args);
++                        // One argument, the usual call: a plain push, without
++                        // the general slice extend.
++                        match args {
++                            [v] => arr.push(v.clone()),
++                            _ => arr.extend_from_slice(args),
++                        }
+                         return Ok(Value::Number(arr.len() as f64));
+                     }
+                 }
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 0e176f4..3808b26 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -1044,6 +1044,13 @@ fn install_object(vm: &mut Vm) {
+     vm.install_ctor("Object", &ctor, &proto);
+ 
+     vm.define_method(&ctor, "keys", 1, |vm, _t, args| {
++        // An ordinary object whose shape lists its keys in order: the
++        // keys go straight into the new array's elements.
++        if let Some(Value::Object(o)) = args.first() {
++            if let Some(keys) = vm.plain_enumerable_key_values(o) {
++                return Ok(Value::Object(vm.new_array(keys)));
++            }
++        }
+         let o = vm.to_object(&arg(args, 0))?;
+         let keys: Vec<Value> = enumerable_own_strings_dyn(vm, &o)?
+             .into_iter()
+@@ -1317,7 +1324,10 @@ fn install_object(vm: &mut Vm) {
+         Ok(Value::Object(obj))
+     });
+     vm.define_method(&ctor, "is", 2, |_vm, _t, args| {
+-        Ok(Value::Bool(same_value(&arg(args, 0), &arg(args, 1))))
++        let undef = Value::Undefined;
++        let a = args.first().unwrap_or(&undef);
++        let b = args.get(1).unwrap_or(&undef);
++        Ok(Value::Bool(same_value(a, b)))
+     });
+ }
+ 
+diff --git a/crates/chidori-js/src/builtins/string.rs b/crates/chidori-js/src/builtins/string.rs
+index 75ad61d..8e88b8c 100644
+--- a/crates/chidori-js/src/builtins/string.rs
++++ b/crates/chidori-js/src/builtins/string.rs
+@@ -235,6 +235,43 @@ fn units_of(vm: &mut Vm, v: &Value) -> Result<Vec<u16>, Value> {
+     Ok(vm.to_js_string(v)?.to_utf16_vec())
+ }
+ 
++/// `toUpperCase` (`upper`) or `toLowerCase` of a primitive ASCII string,
++/// where case mapping is byte for byte: the string itself when it has no
++/// letter to map, else the mapped copy. `None` for any other receiver.
++fn ascii_case(this: &Value, upper: bool) -> Option<Value> {
++    let Value::String(s) = this else {
++        return None;
++    };
++    let b = s.ascii_bytes()?;
++    let maps = |c: &u8| {
++        if upper {
++            c.is_ascii_lowercase()
++        } else {
++            c.is_ascii_uppercase()
++        }
++    };
++    let Some(first) = b.iter().position(maps) else {
++        return Some(this.clone());
++    };
++    // A short string is mapped on the stack, with no buffer to free.
++    let mut stack = [0u8; 64];
++    let mut heap = Vec::new();
++    let out: &mut [u8] = if b.len() <= stack.len() {
++        let out = &mut stack[..b.len()];
++        out.copy_from_slice(b);
++        out
++    } else {
++        heap.extend_from_slice(b);
++        &mut heap
++    };
++    if upper {
++        out[first..].make_ascii_uppercase()
++    } else {
++        out[first..].make_ascii_lowercase()
++    }
++    Some(Value::str(std::str::from_utf8(out).ok()?))
++}
++
+ /// The receiver and the search string of a search method as bytes, when both
+ /// are primitive strings made of ASCII only: a byte offset is then a code
+ /// unit offset, so the search runs on the strings where they are, with no
+@@ -591,9 +628,15 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
+         })
+     });
+     vm.define_method(proto, "toUpperCase", 0, |vm, this, _a| {
++        if let Some(v) = ascii_case(&this, true) {
++            return Ok(v);
++        }
+         Ok(Value::str(str_this(vm, &this)?.to_uppercase()))
+     });
+     vm.define_method(proto, "toLowerCase", 0, |vm, this, _a| {
++        if let Some(v) = ascii_case(&this, false) {
++            return Ok(v);
++        }
+         Ok(Value::str(str_this(vm, &this)?.to_lowercase()))
+     });
+     vm.define_method(proto, "toLocaleUpperCase", 0, |vm, this, _a| {
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 954a60f..2171e37 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1739,7 +1739,27 @@ fn fmt_index(idx: u32, buf: &mut [u8; 10]) -> &str {
+ /// (which may be an accessor or non-writable) can intercept or veto the
+ /// write. The hot dense-array write fast paths call this before creating;
+ /// anything else declines to the generic path.
++#[inline]
+ pub fn protos_allow_index_create(proto: Option<JsObject>, idx: u32, count: u32) -> bool {
++    // The usual chain has no index-keyed own property on any level: that
++    // is answered by the flags alone, in line. A level with index keys (or
++    // an exotic one) takes the probing walk.
++    let mut cur = proto;
++    while let Some(p) = cur {
++        let b = p.borrow();
++        if !matches!(b.internal, Internal::Ordinary | Internal::Array(_)) || b.has_idx_keys() {
++            drop(b);
++            return protos_allow_index_create_probing(proto, idx, count);
++        }
++        cur = b.proto;
++    }
++    true
++}
++
++/// [`protos_allow_index_create`] for a chain with an exotic level or one
++/// that carries index keys.
++#[inline(never)]
++fn protos_allow_index_create_probing(proto: Option<JsObject>, idx: u32, count: u32) -> bool {
+     // The index is stack-formatted LAZILY, on the first level that actually
+     // carries index keys: the overwhelmingly common chain (`Array.prototype`
+     // → `Object.prototype`, neither with a reified index) answers from the
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index cbf49b1..9309a41 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -2514,6 +2514,25 @@ impl Vm {
+         })
+     }
+ 
++    /// `Object.keys` of an ordinary object whose shape has a key plan
++    /// (see [`Vm::enumerable_own_string_keys`]) and whose properties are
++    /// all enumerable, as the values of the array it returns. `None` for
++    /// every other object.
++    pub(crate) fn plain_enumerable_key_values(&self, obj: &JsObject) -> Option<Vec<Value>> {
++        let b = obj.borrow();
++        if !matches!(b.internal, Internal::Ordinary) || !b.all_own_enumerable() {
++            return None;
++        }
++        let plan = b.own_shape()?.forin_plan()?;
++        let mut out = Vec::with_capacity(plan.len());
++        for k in plan.iter() {
++            if let PropertyKey::Str(s) = k {
++                out.push(Value::String(s.clone()));
++            }
++        }
++        Some(out)
++    }
++
+     /// Enumerable own string keys (for `Object.keys`, `for-in` own portion).
+     pub fn enumerable_own_string_keys(&self, obj: &JsObject) -> Vec<JsString> {
+         {
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index c57152e..fe61d8e 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -3578,3 +3578,122 @@ fn typeof_branch_by_value_kind() {
+         &["u0 o1 b2 n3 n3 n3 n3 s4 s4 s4 y5 g7 o1 o1 u0 f6 f6 f6 f6 o1 f6 f6 o1 o1 o1 o1 o1 o1 true true true"],
+     );
+ }
++
++/// `Object.keys` of an ordinary object reads its shape's key list: objects
++/// whose keys change (added, deleted, re-added, integer-like, symbols,
++/// non-enumerable), getters, proxies, arrays, primitives and dictionary
++/// objects list the same keys; `Object.is`, `Array.isArray` and `String`
++/// answer as before.
++#[test]
++fn object_keys_and_small_natives() {
++    let src = r#"
++        var out = [];
++        function k(o) { return Object.keys(o).join(","); }
++        function Pt(x, y) { this.x = x; this.y = y; }
++        var a = new Pt(1, 2), b = new Pt(3, 4);
++        out.push(k(a), k(b));
++        b.z = 5; out.push(k(a), k(b));
++        delete a.x; out.push(k(a), k(new Pt(0, 0)));
++        var r = { b: 1, a: 2 }; out.push(k(r));
++        delete r.b; r.b = 3; out.push(k(r));
++        var n = { x: 1, 2: "two", 1: "one" }; out.push(k(n));
++        var n2 = { x: 1 }; n2[0] = 0; out.push(k(n2));
++        var s = { p: 1 }; s[Symbol("q")] = 2; s.t = 3; out.push(k(s));
++        var ne = { u: 1, v: 2 }; Object.defineProperty(ne, "h", { value: 3, enumerable: false }); out.push(k(ne));
++        Object.defineProperty(ne, "u", { enumerable: false }); out.push(k(ne));
++        var g = { get gg() { return 1; }, w: 2 }; out.push(k(g));
++        var px = new Proxy({ m: 1, n: 2 }, { ownKeys: function () { return ["n", "m", "zz"]; } }); out.push(k(px));
++        var px2 = new Proxy({ m: 1 }, {}); out.push(k(px2));
++        out.push(k([1, , 3]), k("ab"), k(5), k(function () {}));
++        try { Object.keys(null); } catch (e) { out.push(e instanceof TypeError); }
++        try { Object.keys(); } catch (e) { out.push(e instanceof TypeError); }
++        var frozen = Object.freeze({ f1: 1, f2: 2 }); out.push(k(frozen));
++        var proto = Object.create({ inh: 1 }); proto.own = 2; out.push(k(proto));
++        var arr1 = Object.keys({ q: 1 }); arr1.push("x"); out.push(arr1.join(","), k({ q: 1 }));
++        var many = {}; for (var i = 0; i < 40; i++) many["k" + i] = i; out.push(Object.keys(many).length);
++        for (var i = 0; i < 30; i++) delete many["k" + i]; out.push(k(many));
++        var cls = new (class { constructor() { this.c1 = 1; } m() {} })(); out.push(k(cls));
++        out.push(k(Object.create(null)));
++        var e = new Error("m"); out.push(k(e));
++        out.push(Object.is(NaN, NaN), Object.is(0, -0), Object.is(-0, -0), Object.is("a", "a"), Object.is(a, a), Object.is(a, b), Object.is(), Object.is(undefined), Object.is(null, undefined), Object.is(1n, 1n));
++        out.push(Array.isArray([]), Array.isArray(), Array.isArray({}), Array.isArray(new Proxy([], {})), Array.isArray("x"));
++        var rv = Proxy.revocable([], {}); rv.revoke();
++        try { Array.isArray(rv.proxy); } catch (e) { out.push(e instanceof TypeError); }
++        out.push(String(), String(1), String(Symbol("d")), String({ toString: function () { return "ts"; } }), String(null));
++        var seen = [];
++        for (var i = 0; i < 6; i++) { var o = { a: 1, b: 2 }; if (i === 2) o.c = 3; if (i === 3) delete o.a; if (i === 4) o[5] = 1; if (i === 5) Object.defineProperty(o, "b", { enumerable: false }); seen.push(k(o)); }
++        out.push(seen.join(";"));
++        console.log(out.join(" | "));
++    "#;
++    tiers_match_under_every_budget(
++        src,
++        &[concat!(
++            "x,y | x,y | x,y | x,y,z | y | x,y | b,a | a,b | 1,2,x | 0,x | p,t",
++            " | u,v | v | gg,w | n,m | m | 0,2 | 0,1 |  |  | true | true | f1,f2",
++            " | own | q,x | q | 40 | k30,k31,k32,k33,k34,k35,k36,k37,k38,k39 | c1",
++            " |  |  | true | false | true | true | true | false | true | true",
++            " | false | true | true | false | false | true | false | true |  | 1",
++            " | Symbol(d) | ts | null | a,b;a,b;a,b,c;b;5,a,b;a",
++        )],
++    );
++}
++
++/// `push` appends in place only where nothing on the prototype chain can
++/// see the new index: setters and index keys on `Array.prototype` or
++/// `Object.prototype`, an exotic prototype, frozen or non-extensible
++/// arrays, holes, several arguments and proxies behave as the generic
++/// path does. `toUpperCase`/`toLowerCase` of ASCII strings (already in
++/// case, mixed, long, empty, built by concatenation) match the general
++/// mapping, as do non-ASCII strings and non-string receivers.
++#[test]
++fn array_push_and_ascii_case() {
++    let src = r#"
++        var out = [];
++        var a = [];
++        for (var i = 0; i < 20; i++) a.push(i);
++        out.push(a.length, a.push(), a.push(1, 2, 3), a.slice(-4).join(","));
++        var h = [1, , 3]; h.push(4); out.push(h.length, 1 in h, h.join("/"));
++        var seen = [];
++        Object.defineProperty(Array.prototype, "3", { set: function (v) { seen.push("set " + v); }, configurable: true });
++        var b = [0, 1, 2]; b.push(9); out.push(b.length, b.hasOwnProperty(3), seen.join(";"));
++        delete Array.prototype[3];
++        var c = [0, 1, 2]; c.push(9); out.push(c.length, c[3]);
++        Object.prototype[1] = "proto";
++        var d = [7]; d.push(8); out.push(d.join(","), d.hasOwnProperty(1));
++        Object.defineProperty(Object.prototype, "2", { get: function () { return "g"; }, set: function (v) { seen.push("oset " + v); }, configurable: true });
++        var e = [7, 8]; e.push(5); out.push(e.length, e.hasOwnProperty(2), seen.join(";"));
++        delete Object.prototype[1]; delete Object.prototype[2];
++        var f = Object.freeze([1]);
++        try { f.push(2); } catch (err) { out.push(err instanceof TypeError, f.length); }
++        var g = Object.preventExtensions([1]);
++        try { g.push(2); } catch (err) { out.push(err instanceof TypeError, g.length); }
++        var pr = new Proxy([], { set: function (t, k, v) { seen.push("p" + String(k)); t[k] = v; return true; } });
++        pr.push("x"); out.push(pr.length, seen.slice(-2).join(";"));
++        var sub = Object.create(new Proxy([], {})); out.push(Array.prototype.push.call(sub, 1));
++        var ol = { length: 2 }; Array.prototype.push.call(ol, "q"); out.push(ol.length, ol[2]);
++        var fp = []; Object.setPrototypeOf(fp, new Proxy(Array.prototype, { set: function (t, k, v, r) { seen.push("ps" + String(k)); return Reflect.set(t, k, v, r); } }));
++        fp.push(4); out.push(fp.length, seen[seen.length - 1]);
++        var lenw = [1, 2]; Object.defineProperty(lenw, "length", { writable: false });
++        try { lenw.push(3); } catch (err) { out.push(err instanceof TypeError, lenw.length); }
++        var strs = ["abc", "ABC", "aBc-Z9", "", "already upper TEXT", "x".repeat(70) + "Y", "\u00e9t\u00e9", "stra\u00dfe", "\u0130I", "a" + "B"];
++        var cs = [];
++        for (var j = 0; j < strs.length; j++) cs.push(strs[j].toUpperCase() + "|" + strs[j].toLowerCase());
++        out.push(cs.join(" "));
++        out.push(String.prototype.toUpperCase.call(12), String.prototype.toLowerCase.call(true), new String("Ab").toUpperCase());
++        try { String.prototype.toUpperCase.call(null); } catch (err) { out.push(err instanceof TypeError); }
++        var lo = "keep"; out.push(lo.toLowerCase() === lo, lo.toUpperCase().length);
++        console.log(out.join(" "));
++    "#;
++    tiers_match_under_every_budget(
++        src,
++        &[concat!(
++            "20 20 23 19,1,2,3 4 false 1//3/4 4 false set 9 4 9 7,8 true 3 false set 9;oset 5",
++            " true 1 true 1 1 p0;plength 1 3 q 1 ps0 true 2 ABC|abc ABC|abc ABC-Z9|abc-z9 |",
++            " ALREADY UPPER TEXT|already upper text",
++            " XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXY",
++            "|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy",
++            " \u{c9}T\u{c9}|\u{e9}t\u{e9} STRASSE|stra\u{df}e \u{130}I|i\u{307}i AB|ab",
++            " 12 true AB true true 4",
++        )],
++    );
++}
+-- 
+2.43.0
+
