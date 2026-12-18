@@ -1,0 +1,530 @@
+From 7f457560cef750b9008ace92d3d68ddafd4c3fda Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 03:36:50 +0000
+Subject: [PATCH] engine: enter a plain function called back from a native on a
+ pooled frame directly
+
+A JS function that a native calls (an array callback, a sort comparator,
+call/apply, an accessor) went through call_bytecode and then run_frame
+and its tier choice before its own activation of the register loop
+started. With collection already blocked, a plain function that the
+register loop can enter lean now takes its pooled frame and starts the
+loop at once, doing what those layers did for it: the frame counts as
+running, and a throw records its unwind frame on the error.
+
+The array methods that call back once per element, and sort with a
+comparator, look at the callback once for the whole loop: a plain
+bytecode function is then called without being looked up again, under
+the same depth guard and collection block as Vm::call. Sort's
+comparator passes its two arguments by slice instead of through a
+pooled vector.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/array.rs |  80 ++++++++++-----
+ crates/chidori-js/src/exec.rs           | 129 +++++++++++++++++++++++-
+ crates/chidori-js/tests/smoke.rs        | 125 +++++++++++++++++++++++
+ 3 files changed, 308 insertions(+), 26 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/array.rs b/crates/chidori-js/src/builtins/array.rs
+index 2ab37ab..bf0672f 100644
+--- a/crates/chidori-js/src/builtins/array.rs
++++ b/crates/chidori-js/src/builtins/array.rs
+@@ -886,7 +886,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             if let Some(v) = has_get_elem(vm, &ov, k)? {
+@@ -931,7 +931,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             if let Some(v) = has_get_elem(vm, &ov, k)? {
+@@ -983,7 +983,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             if let Some(v) = has_get_elem(vm, &ov, k)? {
+@@ -1022,7 +1022,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             let v = vm.get_prop(&ov, &elem_key(k))?;
+@@ -1054,7 +1054,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             let v = vm.get_prop(&ov, &elem_key(k))?;
+@@ -1074,7 +1074,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+     });
+     vm.define_method(proto, "findLast", 1, |vm, this, args| {
+         let (ov, len, cb, this_arg) = iter_setup(vm, &this, args)?;
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         let mut k = len - 1.0;
+         while k >= 0.0 {
+             vm.native_tick()?;
+@@ -1095,7 +1095,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+     });
+     vm.define_method(proto, "findLastIndex", 1, |vm, this, args| {
+         let (ov, len, cb, this_arg) = iter_setup(vm, &this, args)?;
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         let mut k = len - 1.0;
+         while k >= 0.0 {
+             vm.native_tick()?;
+@@ -1129,7 +1129,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             if let Some(v) = has_get_elem(vm, &ov, k)? {
+@@ -1163,7 +1163,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+             }
+             None => {}
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             if let Some(v) = has_get_elem(vm, &ov, k)? {
+@@ -1224,7 +1224,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+                 None => {}
+             }
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         while k < len {
+             vm.native_tick()?;
+             if let Some(v) = has_get_elem(vm, &ov, k)? {
+@@ -1260,7 +1260,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
+                 }
+             }
+         }
+-        let mut prep = vm.prepare_kernel_callback(&cb);
++        let mut prep = prepare_cb(vm, &cb);
+         let mut acc = acc;
+         while k >= 0.0 {
+             vm.native_tick()?;
+@@ -1785,7 +1785,16 @@ fn merge_sort(vm: &mut Vm, items: &mut [Value], cmp: &Value, has_cmp: bool) -> R
+     // malloc/free + refcount churn was a measurable slice of sort-heavy runs.
+     let mut aux: Vec<Value> = Vec::with_capacity(items.len() / 2 + 1);
+     let n = items.len();
+-    merge_sort_range(vm, items, &mut aux, 0, n, cmp, has_cmp, &mut prep)
++    let lean = if has_cmp {
++        vm.prepare_lean_callee(cmp)
++    } else {
++        None
++    };
++    let cmp = SortCmp {
++        cmp,
++        lean: lean.as_ref(),
++    };
++    merge_sort_range(vm, items, &mut aux, 0, n, &cmp, has_cmp, &mut prep)
+ }
+ 
+ /// Default-comparator sort of an all-primitive snapshot by precomputed
+@@ -1919,7 +1928,7 @@ fn merge_sort_range(
+     aux: &mut Vec<Value>,
+     lo: usize,
+     hi: usize,
+-    cmp: &Value,
++    cmp: &SortCmp,
+     has_cmp: bool,
+     prep: &mut Option<crate::exec::PreparedKernel>,
+ ) -> Result<(), Value> {
+@@ -1962,11 +1971,18 @@ fn merge_sort_range(
+     Ok(())
+ }
+ 
++/// A sort's comparator, and the same looked at once when it is a plain
++/// bytecode function (see [`Vm::prepare_lean_callee`]).
++struct SortCmp<'a> {
++    cmp: &'a Value,
++    lean: Option<&'a crate::exec::LeanCallee>,
++}
++
+ fn compare_values(
+     vm: &mut Vm,
+     a: &Value,
+     b: &Value,
+-    cmp: &Value,
++    cmp: &SortCmp,
+     has_cmp: bool,
+     prep: &mut Option<crate::exec::PreparedKernel>,
+ ) -> Result<i32, Value> {
+@@ -2005,13 +2021,14 @@ fn compare_values(
+             }
+         }
+         // SortCompare with a user comparator: call it, coerce the result via
+-        // ToNumber, and treat NaN as 0 (spec). Errors propagate. Owned-args
+-        // path: the pooled buffer moves straight into the callee frame instead
+-        // of being copied a second time by the slice path's make_frame.
+-        let mut argv = vm.take_value_vec();
+-        argv.push(a.clone());
+-        argv.push(b.clone());
+-        let r = vm.call_valuevec(cmp.clone(), Value::Undefined, argv)?;
++        // ToNumber, and treat NaN as 0 (spec). Errors propagate. A plain
++        // comparator binds the two arguments straight into a pooled frame's
++        // registers (`Vm::call`'s lean entry), so they go by slice.
++        let args = [a.clone(), b.clone()];
++        let r = match cmp.lean {
++            Some(c) => vm.call_lean_callee(c, Value::Undefined, &args)?,
++            None => vm.call(cmp.cmp.clone(), Value::Undefined, &args)?,
++        };
+         let n = vm.to_number(&r)?;
+         Ok(if n < 0.0 {
+             -1
+@@ -2063,19 +2080,36 @@ fn utf16_cmp(a: &str, b: &str) -> i32 {
+ /// on the fast path is unobservable.
+ fn call_cb(
+     vm: &mut Vm,
+-    prep: &mut Option<crate::exec::PreparedKernel>,
++    prep: &mut PreparedCb,
+     cb: &Value,
+     this_arg: &Value,
+     args: &[Value],
+ ) -> Result<Value, Value> {
+-    if let Some(p) = prep {
++    if let Some(p) = &mut prep.kernel {
+         if let Some(r) = vm.exec_prepared_kernel(p, args) {
+             return r;
+         }
+     }
++    if let Some(c) = &prep.lean {
++        return vm.call_lean_callee(c, this_arg.clone(), args);
++    }
+     vm.call(cb.clone(), this_arg.clone(), args)
+ }
+ 
++/// An iteration callback looked at once for the whole loop: its function
++/// kernel when it has one, and whether it is a plain bytecode function
++/// (see [`Vm::prepare_lean_callee`]).
++struct PreparedCb {
++    kernel: Option<crate::exec::PreparedKernel>,
++    lean: Option<crate::exec::LeanCallee>,
++}
++
++fn prepare_cb(vm: &mut Vm, cb: &Value) -> PreparedCb {
++    let kernel = vm.prepare_kernel_callback(cb);
++    let lean = vm.prepare_lean_callee(cb);
++    PreparedCb { kernel, lean }
++}
++
+ /// Shared prologue for the callback-taking iteration methods (forEach/map/
+ /// filter/some/every/reduce/find…): `ToObject(this)`, then `LengthOfArrayLike`
+ /// (so a `length` getter's side effects fire), then the `IsCallable(callbackfn)`
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 5ecddd5..f18f7d6 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -246,6 +246,22 @@ pub(crate) struct PreparedKernel {
+     native: Option<crate::jit::NativeKernel>,
+ }
+ 
++/// A plain bytecode function a native calls back once per element,
++/// looked at once ([`Vm::prepare_lean_callee`]).
++pub(crate) struct LeanCallee {
++    obj: JsObject,
++    bf: Rc<BytecodeFunction>,
++}
++
++/// Whether a call of `bf` may enter a pooled frame without the general
++/// entry: not a class constructor (whose call throws), a generator or an
++/// async function, and with no function kernel.
++#[inline(always)]
++fn lean_callable(bf: &BytecodeFunction) -> bool {
++    let kind = bf.proto.kind;
++    !(bf.is_class_ctor || kind.is_generator() || kind.is_async() || bf.proto.fn_kernel.is_some())
++}
++
+ /// Control-flow outcome of a register-mode completion dispatch (the
+ /// register tier neither suspends nor delegates, so this is `Ctl` minus
+ /// those arms).
+@@ -400,9 +416,7 @@ impl Vm {
+                     self.gc_block += 1;
+                     let r = match disp {
+                         Disp::Native(f) => f(self, this, args),
+-                        Disp::Bytecode(bf) => {
+-                            self.call_bytecode(&o, bf, this, args, Value::Undefined, false)
+-                        }
++                        Disp::Bytecode(bf) => self.call_bytecode_blocked(&o, bf, this, args),
+                         _ => unreachable!(),
+                     };
+                     self.gc_block -= 1;
+@@ -3463,6 +3477,115 @@ impl Vm {
+         }
+     }
+ 
++    /// [`Vm::call_bytecode`] for a call made with collection blocked (a
++    /// callback from a native function, `Function.prototype.call`, an
++    /// accessor): a plain function the register loop can enter lean takes
++    /// a pooled frame and starts its own activation of the loop here,
++    /// without the layers of the general entry (`run_frame` and the tier
++    /// choice it makes). What those layers do for such a frame is done
++    /// here too: the frame counts as running, a throw records its unwind
++    /// frame on the error. Everything else takes the general entry.
++    #[inline(always)]
++    fn call_bytecode_blocked(
++        &mut self,
++        func_obj: &JsObject,
++        bf: Rc<BytecodeFunction>,
++        this: Value,
++        args: &[Value],
++    ) -> Result<Value, Value> {
++        debug_assert!(self.gc_block != 0);
++        if !lean_callable(&bf) || self.trace_sink.is_some() {
++            return self.call_bytecode(func_obj, bf, this, args, Value::Undefined, false);
++        }
++        self.call_lean_blocked(func_obj, bf, this, args)
++    }
++
++    /// The body of [`Vm::call_bytecode_blocked`] for a function that
++    /// passed its checks.
++    #[inline(always)]
++    fn call_lean_blocked(
++        &mut self,
++        func_obj: &JsObject,
++        bf: Rc<BytecodeFunction>,
++        this: Value,
++        args: &[Value],
++    ) -> Result<Value, Value> {
++        let Some(mut frame) = self.lean_frame(&bf, args) else {
++            return self.call_bytecode(func_obj, bf, this, args, Value::Undefined, false);
++        };
++        set_value_slot(&mut frame.this, this);
++        if bf.proto.uses_arguments {
++            frame.func_obj = Some(*func_obj);
++        }
++        frame.func = bf;
++        self.gc_running_frames += 1;
++        let flow = self.run_reg_frame(frame);
++        self.gc_running_frames -= 1;
++        match flow {
++            Flow::Return(v) => Ok(v),
++            Flow::Throw(e) => {
++                self.record_callee_unwind(func_obj, &e);
++                Err(e)
++            }
++            Flow::Suspend(_) => Err(self.throw_type("internal: sync function suspended")),
++        }
++    }
++
++    /// Look once at a function a native is about to call back many times
++    /// (an array method's callback, a sort comparator): `Some` when it is
++    /// a plain bytecode function, whose calls then go straight to
++    /// [`Vm::call_lean_callee`].
++    pub(crate) fn prepare_lean_callee(&self, f: &Value) -> Option<LeanCallee> {
++        let Value::Object(o) = f else { return None };
++        match &o.borrow().internal {
++            Internal::Function(FunctionInner::Bytecode(bf)) if lean_callable(bf) => {
++                Some(LeanCallee {
++                    obj: *o,
++                    bf: bf.clone(),
++                })
++            }
++            _ => None,
++        }
++    }
++
++    /// [`Vm::call`] of a prepared callee (see [`Vm::prepare_lean_callee`]):
++    /// the same depth guard and collection block, without looking at the
++    /// function again.
++    #[inline]
++    pub(crate) fn call_lean_callee(
++        &mut self,
++        c: &LeanCallee,
++        this: Value,
++        args: &[Value],
++    ) -> Result<Value, Value> {
++        if self.at_host_level() || self.trace_sink.is_some() {
++            return self.call(Value::Object(c.obj), this, args);
++        }
++        self.call_depth += 1;
++        if self.call_depth > self.max_call_depth {
++            self.call_depth -= 1;
++            return Err(self.throw_range("Maximum call stack size exceeded"));
++        }
++        self.gc_block += 1;
++        let r = self.call_lean_blocked(&c.obj, c.bf.clone(), this, args);
++        self.gc_block -= 1;
++        self.call_depth -= 1;
++        r
++    }
++
++    /// The unwind record `run_frame` makes for a frame that a throw leaves
++    /// (see `run_frame_tiered`), for the function object that ran it.
++    #[cold]
++    #[inline(never)]
++    fn record_callee_unwind(&mut self, func_obj: &JsObject, e: &Value) {
++        let proto = match &func_obj.borrow().internal {
++            Internal::Function(FunctionInner::Bytecode(bf)) => Rc::clone(bf.proto.get()),
++            _ => unreachable!("a bytecode function stays one"),
++        };
++        let pos = self.throw_pos.take();
++        self.record_unwind_frame(e, &proto, pos);
++    }
++
+     fn call_bytecode(
+         &mut self,
+         func_obj: &JsObject,
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index fe117cf..b6d86f4 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -3411,3 +3411,128 @@ fn inlined_call_exits_across_suspension_and_images() {
+     let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
+     assert_eq!(finish(rt, op, 10), straight);
+ }
++
++/// Runs `src` on both tiers, checks the console lines against `want`, and
++/// checks that every op budget up to the program's total leaves both tiers
++/// with the same output, error and remaining budget.
++fn tiers_match_under_every_budget(src: &str, want: &[&str]) {
++    let [stack, reg] = both_tiers(src);
++    let out = run_budgeted(&stack, None);
++    assert_eq!(out, run_budgeted(&reg, None));
++    assert_eq!(out.0, want, "{out:?}");
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in 0..=total + 2 {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
++
++/// Functions called back from natives (array callbacks, sort comparators,
++/// `call`/`apply`, getters) enter a pooled frame directly: throws, stack
++/// text, mutation of the array being walked, recursion, `arguments`,
++/// `this`, generators, async functions, class constructors, bound
++/// functions and proxies behave as through the general entry.
++#[test]
++fn native_callbacks_enter_lean_frames() {
++    let src = r#"
++        var out = [];
++        function boom(x) { if (x === 3) throw new Error("bad " + x); return x * 2; }
++        try { [1, 2, 3, 4].map(boom); } catch (e) { out.push(e.message, String(e.stack).indexOf("boom") >= 0); }
++        try { [5, 3, 1].sort(function cmp(a, b) { if (a === 1 || b === 1) throw new TypeError("cmp"); return a - b; }); }
++        catch (e) { out.push(e.name + ":" + e.message, String(e.stack).indexOf("cmp") >= 0); }
++        var a = [1, 2, 3];
++        a.forEach(function (x, i, arr) { if (i === 0) { arr.push(9); arr[2] = 7; } out.push(x); });
++        out.push(a.join("/"));
++        var b = [1, 2, 3, 4];
++        out.push(b.filter(function (x, i, arr) { arr.pop(); return x % 2; }).join("/"));
++        function fact(n) { return n <= 1 ? 1 : [n].map(function (k) { return k * fact(k - 1); })[0]; }
++        out.push(fact(10));
++        var nested = [[3, 1], [2, 0]].map(function (r) { return r.slice().sort(function (p, q) { return p - q; }).join(""); });
++        out.push(nested.join("|"));
++        out.push([1, 2, 3].reduce(function (acc, x) { return acc + x; }, 10));
++        function withArgs() { return arguments.length + ":" + arguments[0]; }
++        out.push([7].map(withArgs).join(""));
++        out.push([1, 2].map(function (x) { "use strict"; return typeof this; }, undefined).join(","));
++        out.push([1].map(function () { return this.k; }, { k: "kk" })[0]);
++        out.push(Math.max.apply(null, [4, 8, 2]), (function (p, q) { return p + q + this.z; }).call({ z: 1 }, 2, 3));
++        out.push((function (p) { return p + this; }).apply("s", ["t"]));
++        var o = { get g() { return [1, 2].map(function (x) { return x + 1; }).join(""); } };
++        out.push(o.g);
++        var gen = function* () { yield 1; };
++        out.push([gen].map(function (g) { return g().next().value; })[0]);
++        class K { constructor() {} }
++        try { [1].map(K); } catch (e) { out.push(e instanceof TypeError); }
++        var asyncCb = async function (x) { return x; };
++        out.push([1].map(asyncCb)[0] instanceof Promise);
++        var bound = function (x, y) { return this.b + x + y; }.bind({ b: 1 }, 2);
++        out.push([3].map(bound)[0]);
++        var cnt = 0;
++        try { [1, 2, 3].forEach(function (x) { cnt++; if (x === 2) throw x; }); } catch (e) { out.push("thrown " + e + " " + cnt); }
++        out.push([3, 1, 2].sort(function (x, y) { return y - x; }).join(""));
++        out.push(["b", "a", "c"].sort(function (x, y) { return x < y ? -1 : x > y ? 1 : 0; }).join(""));
++        var p = new Proxy(function (x) { return x + 100; }, {});
++        out.push([1].map(p)[0]);
++        var ph = new Proxy(function (x) { return x; }, { apply: function (t, th, args) { return "ap" + args[0]; } });
++        out.push([5].map(ph)[0]);
++        console.log(out.join(" "));
++    "#;
++    tiers_match_under_every_budget(
++        src,
++        &[
++            "bad 3 true TypeError:cmp true 1 2 7 1/2/7/9 1 3628800 13|02 16 3:7 \
++           undefined,undefined kk 8 6 ts 23 1 true true 6 thrown 2 2 321 abc 101 ap5",
++        ],
++    );
++}
++
++/// A throw out of a callback records the same stack text, and recursion
++/// through callbacks reaches the call-depth limit at the same depth.
++#[test]
++fn native_callback_stack_text_and_depth_limit() {
++    let src = r#"
++        function inner(x) { if (x > 1) throw new Error("deep " + x); return x; }
++        function cb(x) { return inner(x); }
++        function outer() { return [1, 2].map(cb); }
++        try { outer(); } catch (e) { console.log(e.stack); }
++        try { [3, 1].sort(function cmpf(a, b) { return inner(a + b); }); } catch (e) { console.log(e.stack); }
++        try { (function viaCall() { return cb.call(null, 5); })(); } catch (e) { console.log(e.stack); }
++    "#;
++    tiers_match_under_every_budget(
++        src,
++        &[
++            "Error: deep 2\n    at inner (2:46)\n    at cb (3:33)\n    at outer (4:35)",
++            "Error: deep 4\n    at inner (2:46)\n    at cmpf (6:56)",
++            "Error: deep 5\n    at inner (2:46)\n    at cb (3:33)\n    at viaCall (7:44)",
++        ],
++    );
++    let src = r#"
++        var d = 0, m = 0;
++        function down(n) { d = n; return [n].map(function (k) { return down(k + 1); }); }
++        try { down(0); } catch (e) { m = d; }
++        var d2 = 0;
++        function cmpdown(n) { d2 = n; return [n, n + 1].sort(function (a, b) { cmpdown(n + 1); return a - b; }); }
++        try { cmpdown(0); } catch (e) {}
++        var d3 = 0;
++        function calldown(n) { d3 = n; return calldown.call(null, n + 1); }
++        try { calldown(0); } catch (e) {}
++        console.log(m, d2, d3);
++    "#
++    .to_string();
++    let got = std::thread::Builder::new()
++        .stack_size(256 << 20)
++        .spawn(move || {
++            let [stack, reg] = both_tiers(&src);
++            (run_budgeted(&stack, None), run_budgeted(&reg, None))
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++    assert_eq!(got.0, got.1);
++    assert_eq!(got.0 .0, ["666 666 999"]);
++}
+-- 
+2.43.0
+

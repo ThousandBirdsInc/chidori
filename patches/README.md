@@ -161,6 +161,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0152 | Answer hasOwnProperty probes without entering the builtin | Instructions −0.5%, D1 read misses unchanged |
 | 0153 | Inline a third round of calls, and look only at what the last round copied | Instructions −0.6%, D1 read misses −4.5% |
 | 0154 | An expanded call goes on as a real call where its copy stops | Instructions −1.0%, D1 read misses −1.5% |
+| 0155 | Enter a plain function called back from a native on a pooled frame directly | Instructions −0.7%, D1 read misses −0.6% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
