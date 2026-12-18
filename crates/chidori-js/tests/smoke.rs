@@ -4103,3 +4103,71 @@ fn primitive_receiver_reads_follow_wrapper_prototype_changes() {
         "40 patched get:string:xy true 40 num:7 obj,obj,obj,str,obj,bool,,, 27,4,4 3"
     );
 }
+
+#[test]
+fn hinted_read_sites_revalidate_copied_entries() {
+    // One read site sees many receiver kinds, so it keeps a hint table of
+    // entry copies; every later change to a receiver or to a prototype on a
+    // cached chain must still be seen through those copies.
+    let src = r#"
+        function get(o) { return o.v; }
+        var protos = [], objs = [];
+        for (var i = 0; i < 12; i++) {
+            var p = { ["pk" + i]: i };
+            if (i % 3 === 0) p.v = "proto" + i;
+            protos.push(p);
+            var o = Object.create(i % 4 === 1 ? Object.create(p) : p);
+            o["own" + i] = i;
+            if (i % 3 === 1) o.v = "own" + i;
+            objs.push(o);
+        }
+        function sweep() {
+            var r = [];
+            for (var k = 0; k < objs.length; k++) r.push(String(get(objs[k])));
+            return r.join(",");
+        }
+        var out = [];
+        for (var r = 0; r < 20; r++) sweep();
+        out.push(sweep());
+        // A prototype gains the key (shadowing absence), and another gets
+        // a getter in place of its data property.
+        protos[2].v = "late2";
+        Object.defineProperty(protos[3], "v", { get: function () { return "getter3"; } });
+        out.push(sweep());
+        // A receiver loses its own key, another changes prototype, and one
+        // more drops to dictionary mode.
+        delete objs[4].v;
+        Object.setPrototypeOf(objs[5], { v: "swapped5" });
+        delete objs[7].own7;
+        objs[7].v = "dict7";
+        out.push(sweep());
+        // A key added to Object.prototype answers every chain that ended
+        // without it, and goes again.
+        Object.prototype.v = "objproto";
+        out.push(sweep());
+        delete Object.prototype.v;
+        out.push(sweep());
+        // Enough distinct shapes to make the site give up caching: answers
+        // stay right after it does.
+        var mega = 0;
+        for (var j = 0; j < 4100; j++) {
+            var m = {};
+            m["k" + j] = j;
+            m.v = j;
+            if (get(m) === j) mega++;
+        }
+        out.push(mega, sweep());
+        console.log(out.join("\n"));
+    "#;
+    let first =
+        "proto0,own1,undefined,proto3,own4,undefined,proto6,own7,undefined,proto9,own10,undefined";
+    let changed =
+        "proto0,own1,late2,getter3,own4,undefined,proto6,own7,undefined,proto9,own10,undefined";
+    let moved = "proto0,own1,late2,getter3,undefined,swapped5,proto6,dict7,undefined,proto9,own10,undefined";
+    let objp =
+        "proto0,own1,late2,getter3,objproto,swapped5,proto6,dict7,objproto,proto9,own10,objproto";
+    assert_eq!(
+        console(src),
+        [first, changed, moved, objp, moved, "4100", moved].join("\n")
+    );
+}

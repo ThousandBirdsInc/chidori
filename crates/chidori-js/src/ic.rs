@@ -33,8 +33,8 @@
 use std::rc::Rc;
 
 use crate::bytecode::{
-    ChainIc, ChainLevel, ChainRest, IcCold, IcEntry, SetIc, SetIcKind, IC_HINTS, IC_MAX_DEPTH,
-    IC_MAX_FILLS, IC_WAYS,
+    ChainIc, ChainLevel, ChainRest, HintSlot, IcCold, IcEntry, SetIc, SetIcKind, IC_HINTS,
+    IC_MAX_DEPTH, IC_MAX_FILLS, IC_WAYS,
 };
 use crate::value::{
     dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
@@ -85,10 +85,31 @@ fn exotic_lookup(b: &ObjectData) -> bool {
 #[inline]
 fn level_ok(level: &ChainLevel, obj: &JsObject, b: &ObjectData) -> bool {
     match level {
-        ChainLevel::Shape(s) => {
-            b.own_shape().is_some_and(|c| Rc::ptr_eq(c, s)) && !exotic_lookup(b)
-        }
-        ChainLevel::Dict(w) => w.ptr_eq(obj) && b.own_shape().is_none(),
+        ChainLevel::Shape(s) => shape_level_ok(s, b),
+        ChainLevel::Dict(w) => dict_level_ok(w, obj, b),
+    }
+}
+
+/// [`level_ok`] for a [`ChainLevel::Shape`] (or [`ChainRest::Shape`]).
+#[inline(always)]
+fn shape_level_ok(s: &Rc<crate::shape::Shape>, b: &ObjectData) -> bool {
+    b.own_shape().is_some_and(|c| Rc::ptr_eq(c, s)) && !exotic_lookup(b)
+}
+
+/// [`level_ok`] for a [`ChainLevel::Dict`] (or [`ChainRest::Dict`]).
+#[inline(always)]
+fn dict_level_ok(w: &JsObject, obj: &JsObject, b: &ObjectData) -> bool {
+    w.ptr_eq(obj) && b.own_shape().is_none()
+}
+
+/// Whether the lone level after the first of an entry with `rest` (a
+/// [`ChainRest::Shape`] or [`ChainRest::Dict`]) holds of `obj`.
+#[inline(always)]
+fn second_level_ok(rest: &ChainRest, obj: &JsObject, b: &ObjectData) -> bool {
+    match rest {
+        ChainRest::Shape(s) => shape_level_ok(s, b),
+        ChainRest::Dict(w) => dict_level_ok(w, obj, b),
+        ChainRest::None | ChainRest::Many(_) => false,
     }
 }
 
@@ -165,7 +186,7 @@ fn hint_slot(start: &JsObject, sb: &ObjectData) -> usize {
     };
     let proto = sb.proto.map_or(0, |p| p.ptr_id());
     let mixed = (pin as u64 >> 4) ^ (proto as u64).rotate_left(21);
-    (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 56) as usize & (IC_HINTS - 1)
+    (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - IC_HINTS.trailing_zeros())) as usize
 }
 
 /// A list position past which an answer is worth a hint table.
@@ -178,26 +199,34 @@ const HINT_FROM: usize = 3;
 /// entries compared in order.
 #[inline]
 fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -> ChainHit {
-    let mut chain = cold.chain.borrow_mut();
     let hints = cold.hints.get();
     let slot = hint_slot(start, sb);
-    if let Some(e) = hints.and_then(|t| chain.get(t[slot].get() as usize)) {
-        match entry_lookup(e, start, sb, epoch) {
-            ChainHit::Miss => {}
-            hit => return hit,
+    if let Some(t) = hints {
+        if let Some(e) = &*t[slot].0.borrow() {
+            match entry_lookup(e, start, sb, epoch) {
+                ChainHit::Miss => {}
+                hit => return hit,
+            }
         }
     }
+    let mut chain = cold.chain.borrow_mut();
     for (i, e) in chain.iter().enumerate() {
         match entry_lookup(e, start, sb, epoch) {
             ChainHit::Miss => {}
             hit => {
                 // With a hint table the entries stay where they are and the
-                // receiver's hint is pointed at this one. Without one, the
+                // receiver's slot takes a copy of this one. Without one, the
                 // entry moves a place toward the front.
                 if let Some(t) = hints {
-                    t[slot].set(i as u8);
+                    keep_hint(t, slot, e);
                 } else if i >= HINT_FROM {
-                    cold.hints.get_or_init()[slot].set(i as u8);
+                    // Every slot starts with the list's first entry, which
+                    // is where an unhinted receiver's search would start.
+                    let t = cold.hints.get_or_init();
+                    for h in t {
+                        *h.0.borrow_mut() = Some(chain[0].clone());
+                    }
+                    keep_hint(t, slot, &chain[i]);
                 } else {
                     match i.checked_sub(1) {
                         Some(prev) => chain.swap(prev, i),
@@ -213,6 +242,12 @@ fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -
         }
     }
     ChainHit::Miss
+}
+
+/// Copy entry `e` into hint slot `slot`.
+#[inline(never)]
+fn keep_hint(t: &[HintSlot; IC_HINTS], slot: usize, e: &ChainIc) {
+    *t[slot].0.borrow_mut() = Some(e.clone());
 }
 
 /// [`chain_lookup`] for a register-tier read of object `o`, when the answer
@@ -284,8 +319,8 @@ fn first_entry_put(o: &JsObject, b: &ObjectData, ic: &IcEntry, out: &mut Value) 
         }
     }
     if let Some(hints) = cold.hints.get() {
-        let chain = cold.chain.borrow();
-        if let Some(e) = chain.get(hints[hint_slot(o, b)].get() as usize) {
+        let slot = hint_slot(o, b);
+        if let Some(e) = &*hints[slot].0.borrow() {
             if entry_put(e, o, b, out) {
                 return true;
             }
@@ -314,10 +349,18 @@ fn entry_put(e: &ChainIc, o: &JsObject, b: &ObjectData, out: &mut Value) -> bool
     if level_ok(&e.first, o, b) && !(e.has_dict && e.epoch != dict_epoch()) {
         match &e.rest {
             ChainRest::None => return slot_put(b, e.slot, out),
-            ChainRest::One(level) => {
+            ChainRest::Shape(s) => {
                 if let Some(p) = b.proto {
                     let pb = p.borrow();
-                    if level_ok(level, &p, &pb) {
+                    if shape_level_ok(s, &pb) {
+                        return slot_put(&pb, e.slot, out);
+                    }
+                }
+            }
+            ChainRest::Dict(w) => {
+                if let Some(p) = b.proto {
+                    let pb = p.borrow();
+                    if dict_level_ok(w, &p, &pb) {
                         return slot_put(&pb, e.slot, out);
                     }
                 }
@@ -362,10 +405,20 @@ fn entry_lookup(e: &ChainIc, start: &JsObject, sb: &ObjectData, epoch: u64) -> C
     if e.has_dict && e.epoch != epoch {
         return ChainHit::Miss;
     }
-    let rest = e.rest.as_slice();
-    if rest.is_empty() {
-        return read_slot(sb, e.slot);
-    }
+    let rest = match &e.rest {
+        ChainRest::None => return read_slot(sb, e.slot),
+        ChainRest::Many(ls) => &***ls,
+        one => {
+            let Some(p) = sb.proto else {
+                return ChainHit::Miss;
+            };
+            let b = p.borrow();
+            if !second_level_ok(one, &p, &b) {
+                return ChainHit::Miss;
+            }
+            return read_slot(&b, e.slot);
+        }
+    };
     let Some(mut cur) = sb.proto else {
         return ChainHit::Miss;
     };
@@ -536,7 +589,7 @@ pub(crate) struct StrFind {
 }
 
 /// Entries in the string-key lookup table (a power of two).
-pub(crate) const STR_FINDS: usize = 512;
+pub(crate) const STR_FINDS: usize = 2048;
 
 /// [`StrFind::found`] for a key the shape does not hold.
 const NOT_FOUND: u32 = u32::MAX;
@@ -611,8 +664,17 @@ impl Vm {
     }
 }
 
-fn same_levels(a: &[ChainLevel], b: &[ChainLevel]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| same_level(x, y))
+/// Whether two entries walk the same levels after the first.
+fn same_rest(a: &ChainRest, b: &ChainRest) -> bool {
+    match (a, b) {
+        (ChainRest::None, ChainRest::None) => true,
+        (ChainRest::Shape(x), ChainRest::Shape(y)) => Rc::ptr_eq(x, y),
+        (ChainRest::Dict(x), ChainRest::Dict(y)) => x.ptr_eq(y),
+        (ChainRest::Many(a), ChainRest::Many(b)) => {
+            a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| same_level(x, y))
+        }
+        _ => false,
+    }
 }
 
 /// Run `f` on the site's polymorphic caches if they may still take new
@@ -628,6 +690,11 @@ fn with_fillable(ic: &IcEntry, f: impl FnOnce(&IcCold)) {
         // Megamorphic: stop paying for entries that keep missing.
         *cold.chain0.borrow_mut() = None;
         *cold.chain.borrow_mut() = Vec::new();
+        if let Some(t) = cold.hints.get() {
+            for h in t {
+                *h.0.borrow_mut() = None;
+            }
+        }
         *cold.sets.borrow_mut() = Default::default();
         return;
     }
@@ -640,10 +707,8 @@ fn fillable(ic: &IcEntry) -> bool {
 
 fn push_chain(ic: &IcEntry, entry: ChainIc) {
     with_fillable(ic, |cold| {
-        let same = |o: &ChainIc| {
-            same_level(&o.first, &entry.first)
-                && same_levels(o.rest.as_slice(), entry.rest.as_slice())
-        };
+        let same =
+            |o: &ChainIc| same_level(&o.first, &entry.first) && same_rest(&o.rest, &entry.rest);
         let mut chain0 = cold.chain0.borrow_mut();
         let mut chain = cold.chain.borrow_mut();
         if let Some(old) = chain0.iter_mut().chain(chain.iter_mut()).find(|o| same(o)) {

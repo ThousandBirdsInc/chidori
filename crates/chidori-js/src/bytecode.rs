@@ -357,7 +357,8 @@ pub struct IcEntry {
 /// first line is the read side — a borrow flag and the first read entry,
 /// stored inline, so a site that settled on one outcome (a method found on
 /// the prototype of same-shaped receivers is the usual one) answers from it
-/// without following a pointer to an entry list. The second line is the
+/// without following a pointer to an entry list, and the pointer to the
+/// site's hint table (see [`IcHints`]). The second line is the
 /// write side: its own borrow flag, the first write entry inline, and the
 /// list of further ones. The sizes are asserted below.
 #[derive(Default)]
@@ -370,12 +371,14 @@ pub struct IcCold {
     /// whole chain, and receivers that are not plain objects (functions,
     /// arrays, primitives).
     pub chain0: std::cell::RefCell<Option<ChainIc>>,
+    /// The entry each receiver was last answered from (see [`IcHints`]),
+    /// in the read side's line, so that a site that keeps hints reaches the
+    /// hinted entry from the line it compared its first entry on.
+    pub hints: IcHints,
     /// Write-side entries. See [`SetExt`].
     pub sets: std::cell::RefCell<SetExt>,
     /// Read-side entries after the first.
     pub chain: std::cell::RefCell<Vec<ChainIc>>,
-    /// Where in `chain` each receiver was last found (see [`IcHints`]).
-    pub hints: IcHints,
     /// How many entries were ever filled here. Past [`IC_MAX_FILLS`] the
     /// site is megamorphic and stops caching.
     pub fills: std::cell::Cell<u16>,
@@ -396,32 +399,48 @@ pub struct IcCold {
 /// Slots in a site's [`IcHints`] (a power of two).
 pub const IC_HINTS: usize = 256;
 
-/// For a site with several read entries after the first: the position in
-/// [`IcCold::chain`] at which a receiver was last answered, indexed by a
-/// hash of what pins the receiver (its shape, or itself in dictionary
-/// mode). A site that reads one field off thirty kinds of object would
-/// otherwise compare its way through half the list on every read.
+/// For a site with several read entries after the first: a copy of the
+/// entry each receiver was last answered from, at a slot chosen by a hash of
+/// what pins the receiver (its shape, or itself in dictionary mode) and of
+/// its prototype. A site that reads one field off thirty kinds of object
+/// would otherwise compare its way through half the list on every read.
 ///
-/// A hint only says where to look first. The entry found there is checked
-/// in full like any other, and a hint that is stale, out of range or shared
-/// by two receivers just sends the lookup through the list in order. The
-/// table is allocated the first time an answer is found past the first few
-/// list entries, so a site with a short list never has one.
+/// A copy is checked in full like any entry of the list: an entry is a
+/// self-validating fact about key layout (it holds its shapes strongly, and
+/// a dictionary level is checked by identity and the dictionary epoch), so a
+/// copy whose original has since been replaced in the list still answers
+/// correctly or misses. Two receivers that share a slot just send each other
+/// through the list in order. Each slot is a cache line of its own, so the
+/// copy is compared without touching a second line, and without reading the
+/// list itself. The table is allocated the first time an answer is found
+/// past the first few list entries, so a site with a short list never has
+/// one.
 #[derive(Default)]
-pub struct IcHints(std::cell::OnceCell<Box<[std::cell::Cell<u8>; IC_HINTS]>>);
+pub struct IcHints(std::cell::OnceCell<Box<[HintSlot; IC_HINTS]>>);
+
+/// One slot of an [`IcHints`] table.
+#[derive(Default)]
+#[repr(align(64))]
+pub struct HintSlot(pub std::cell::RefCell<Option<ChainIc>>);
 
 impl IcHints {
     /// The table, if the site has one.
     #[inline(always)]
-    pub fn get(&self) -> Option<&[std::cell::Cell<u8>; IC_HINTS]> {
+    pub fn get(&self) -> Option<&[HintSlot; IC_HINTS]> {
         self.0.get().map(|t| &**t)
     }
     /// The table, allocated on first use.
     #[cold]
     #[inline(never)]
-    pub fn get_or_init(&self) -> &[std::cell::Cell<u8>; IC_HINTS] {
-        self.0
-            .get_or_init(|| Box::new(std::array::from_fn(|_| std::cell::Cell::new(0))))
+    pub fn get_or_init(&self) -> &[HintSlot; IC_HINTS] {
+        self.0.get_or_init(|| {
+            // Built on the heap: the table is too large to build on the
+            // stack and move.
+            let slots: Box<[HintSlot]> = (0..IC_HINTS).map(|_| HintSlot::default()).collect();
+            slots
+                .try_into()
+                .unwrap_or_else(|_| unreachable!("IC_HINTS slots"))
+        })
     }
 }
 
@@ -534,6 +553,7 @@ pub const IC_MAX_DEPTH: usize = 8;
 
 /// One level of a cached prototype-chain walk: what must still be true of
 /// the object found at that level for the cached outcome to stand.
+#[derive(Clone)]
 pub enum ChainLevel {
     /// A shaped object: shape identity pins its exact key list, whichever
     /// object it is.
@@ -552,6 +572,7 @@ pub enum ChainLevel {
 /// The first level is stored inline, and so is a lone second one: a lookup
 /// that ends on the receiver or on its direct prototype — nearly all of
 /// them — is checked without leaving the entry.
+#[derive(Clone)]
 pub struct ChainIc {
     pub first: ChainLevel,
     pub rest: ChainRest,
@@ -561,22 +582,19 @@ pub struct ChainIc {
     pub has_dict: bool,
 }
 
-/// The levels of a [`ChainIc`] after the first.
+/// The levels of a [`ChainIc`] after the first. A lone second level is
+/// stored as one of its own variants rather than as a [`ChainLevel`], so that
+/// the form of an entry is read off one tag with a compare per form.
+#[derive(Clone)]
 pub enum ChainRest {
     None,
-    One(ChainLevel),
-    Many(Box<[ChainLevel]>),
-}
-
-impl ChainRest {
-    #[inline]
-    pub fn as_slice(&self) -> &[ChainLevel] {
-        match self {
-            ChainRest::None => &[],
-            ChainRest::One(l) => std::slice::from_ref(l),
-            ChainRest::Many(ls) => ls,
-        }
-    }
+    /// One more level, a shaped object (see [`ChainLevel::Shape`]).
+    Shape(Rc<crate::shape::Shape>),
+    /// One more level, a dictionary-mode object (see [`ChainLevel::Dict`]).
+    Dict(crate::value::JsObject),
+    /// Two or more levels. Boxed twice so that the variant is one pointer
+    /// wide: the enum then takes 16 bytes, and an entry 48.
+    Many(Box<Box<[ChainLevel]>>),
 }
 
 impl ChainIc {
@@ -588,8 +606,11 @@ impl ChainIc {
         let first = it.next().expect("a lookup walks at least the start object");
         let rest = match it.len() {
             0 => ChainRest::None,
-            1 => ChainRest::One(it.next().expect("one left")),
-            _ => ChainRest::Many(it.collect()),
+            1 => match it.next().expect("one left") {
+                ChainLevel::Shape(s) => ChainRest::Shape(s),
+                ChainLevel::Dict(d) => ChainRest::Dict(d),
+            },
+            _ => ChainRest::Many(Box::new(it.collect())),
         };
         ChainIc {
             first,
@@ -632,7 +653,8 @@ pub enum SetIcKind {
 
 // The read side of a site is one cache line of its `IcCold` and the write
 // side the next one.
-const _: () = assert!(std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() == 64);
+const _: () = assert!(std::mem::size_of::<std::cell::RefCell<Option<ChainIc>>>() == 56);
+const _: () = assert!(std::mem::offset_of!(IcCold, hints) == 56);
 const _: () = assert!(std::mem::size_of::<std::cell::RefCell<SetExt>>() == 64);
 const _: () = assert!(std::mem::offset_of!(IcCold, sets) == 64);
 // The hint table's pointer fits in what the alignment padded the record to
