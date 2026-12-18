@@ -1,0 +1,419 @@
+From 51ca573147a79c7e343e04e97a8d22022374d04a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 10:15:42 +0000
+Subject: [PATCH] engine: answer polymorphic named reads straight into the
+ destination register
+
+The register loop's GetProp guard now asks the site's polymorphic entries
+itself once the monomorphic shape check misses, through one out-of-line
+call (`ic::first_entry_into`) that checks the first entry and, at a site
+that keeps hints, the hinted entry, and stores a plain-value answer
+directly into the destination register. Before, `first_entry_value`
+returned an `Option<Value>` (whose 15 payload bytes were shuffled through
+the stack on every hit), and a hint-table hit paid a second call
+(`later_entry_value`) with its own prologue and borrows.
+
+Sound because the checks are unchanged: the same `level_ok` shape /
+dictionary-identity tests, the same dictionary-epoch test, the same
+prototype walk and the same "data property only" rule decide a hit;
+getters, proxies, module namespaces, absent keys whose chain changed, and
+anything else still fall to `ic_get_prop`. The receiver object is copied
+out of its register before the borrow, so storing into a destination that
+is the receiver's own register is fine, and a consumed temp is left
+`undefined` exactly as `rref!` leaves it. Nothing allocates or runs JS
+between the check and the store, so GC invariants are untouched.
+
+Console bench (callgrind): Ir 10,144.3M -> 10,079.4M (-64.9M, -0.64%);
+D1mr 70.99M -> 72.13M (+1.6%; a heap-layout-only control build moved
+D1mr by +0.65M, so most of this is layout noise).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/bytecode.rs |   2 +-
+ crates/chidori-js/src/exec.rs     |  42 +++++---
+ crates/chidori-js/src/ic.rs       | 166 +++++++++++++++++++-----------
+ crates/chidori-js/tests/smoke.rs  |  76 ++++++++++++++
+ 4 files changed, 209 insertions(+), 77 deletions(-)
+
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 943b3f5..1323af8 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -457,7 +457,7 @@ impl IcEntry {
+     pub const ADDS: u32 = u32::MAX - 1;
+ 
+     /// [`IcEntry::own_slot`] of a read site, with no monomorphic shape, that
+-    /// reads `length` off arrays (`crate::ic::first_entry_value` answers
++    /// reads `length` off arrays (`crate::ic::first_entry_into` answers
+     /// those from the array itself).
+     pub const ARRAY_LENGTH: u32 = u32::MAX - 2;
+ 
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 42dc1b8..3f932bc 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7302,6 +7302,7 @@ impl Vm {
+                                 (&regs[oi & RM], reg.ic.get(*ic as usize))
+                             {
+                                 let o = *o;
++                                let d = *dst as usize & RM;
+                                 let b = o.borrow();
+                                 if matches!(b.internal, Internal::Ordinary)
+                                     && b.own_shape().is_some_and(|s| site.own_is(s))
+@@ -7309,7 +7310,6 @@ impl Vm {
+                                     if let Some(PropertyKind::Data { value, .. }) =
+                                         b.own_kind_at(site.own_slot.get() as usize)
+                                     {
+-                                        let d = *dst as usize & RM;
+                                         // A consumed temp is left `undefined`,
+                                         // as `rref!` leaves it.
+                                         if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
+@@ -7319,6 +7319,27 @@ impl Vm {
+                                         hit = true;
+                                     }
+                                 }
++                                // The site's own cached shape does not
++                                // answer: its polymorphic entries are asked
++                                // next, before the general path, and store a
++                                // plain-value answer straight into the
++                                // destination.
++                                if !hit {
++                                    drop(b);
++                                    let consumed =
++                                        if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
++                                            oi & RM
++                                        } else {
++                                            usize::MAX
++                                        };
++                                    hit = crate::ic::first_entry_into(
++                                        o,
++                                        site,
++                                        &mut regs[..],
++                                        d,
++                                        consumed,
++                                    );
++                                }
+                             }
+                             hit
+                         } => {}
+@@ -7331,19 +7352,12 @@ impl Vm {
+                         let taken;
+                         let obj_ref: &Value = rref!(*obj, taken);
+                         let site = reg.ic.get(*ic as usize);
+-                        // The guard above already found that the site's own
+-                        // cached shape does not answer; its first polymorphic
+-                        // entry is asked next, before the general path.
+-                        let first = match (obj_ref, site) {
+-                            (Value::Object(o), Some(ic)) => crate::ic::first_entry_value(o, ic),
+-                            _ => None,
+-                        };
+-                        let v = match first {
+-                            Some(v) => v,
+-                            None => match &consts[*name as usize] {
+-                                Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
+-                                _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
+-                            },
++                        // The guard above already found that neither the
++                        // site's own cached shape nor its polymorphic entries
++                        // answer with a plain value.
++                        let v = match &consts[*name as usize] {
++                            Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
++                            _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
+                         };
+                         wr!(*dst, v);
+                     }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 741d7aa..12707dd 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -216,98 +216,140 @@ fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -
+ }
+ 
+ /// [`chain_lookup`] for a register-tier read of object `o`, when the answer
+-/// is a plain value. `None` decides nothing — no entry answers, or one does
+-/// with a getter to call — and the caller takes [`Vm::ic_get_prop`].
++/// is a plain value: the value is stored straight into `regs[dst]`, the
++/// destination register, and `true` returned. `false` decides nothing — no
++/// entry answers, or one does with a getter to call — leaves the registers
++/// untouched, and the caller takes [`Vm::ic_get_prop`].
+ ///
+ /// The first entry is checked in place for the forms it nearly always has at
+ /// a site that settled on these entries: a value on the receiver itself (a
+ /// further receiver shape), or one level up (a method read off the prototype
+ /// of instances that have own fields), or the key's recorded absence from a
+-/// chain that short. The checks are [`entry_lookup`]'s.
++/// chain that short. The checks are [`entry_lookup`]'s. At a site that keeps
++/// hints, the entry this receiver was answered from last time is checked the
++/// same way, in the same call.
+ ///
+ /// A site that reads `length` off arrays (see [`IcEntry::ARRAY_LENGTH`]) is
+ /// answered here as well, from an array that has no reified own properties.
++///
++/// Storing into the register here, rather than returning the value, keeps
++/// the value's bytes from being copied through an `Option` on the way out,
++/// and the one call covers what took two (the first entry, then the hinted
++/// one) — the register loop's guard calls it only once the site's own
++/// cached shape has missed, so nothing it needs stays live across the call.
++///
++/// On a hit, register `consumed` (when it is a register index: the
++/// receiver's own, a temp the read consumes) is left `undefined`.
+ #[inline(never)]
+-pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
+-    if ic.own_slot.get() == IcEntry::ARRAY_LENGTH {
+-        return array_length(o);
+-    }
+-    let cold = ic.poly()?;
++pub(crate) fn first_entry_into(
++    o: JsObject,
++    ic: &IcEntry,
++    regs: &mut [Value],
++    dst: usize,
++    consumed: usize,
++) -> bool {
+     let b = o.borrow();
+-    let v = entry_value(cold.chain0.borrow().as_ref()?, o, &b);
+-    if v.is_some() {
+-        return v;
++    if !first_entry_put(&o, &b, ic, &mut regs[dst]) {
++        return false;
++    }
++    drop(b);
++    if let Some(r) = regs.get_mut(consumed) {
++        Value::put(r, Value::Undefined);
+     }
+-    later_entry_value(o, &b, cold)
++    true
+ }
+ 
+-/// The plain value entry `e` answers a read of `o` (borrowed as `b`) with,
+-/// if it does: [`entry_lookup`] with the two short forms checked in place.
++/// [`first_entry_into`]'s lookup: store the answer into `out`.
+ #[inline(always)]
+-fn entry_value(e: &ChainIc, o: &JsObject, b: &ObjectData) -> Option<Value> {
+-    if level_ok(&e.first, o, b) && !(e.has_dict && e.epoch != dict_epoch()) {
+-        match &e.rest {
+-            ChainRest::None => return slot_value(b, e.slot),
+-            ChainRest::One(level) => {
+-                if let Some(p) = b.proto {
+-                    let pb = p.borrow();
+-                    if level_ok(level, &p, &pb) {
+-                        return slot_value(&pb, e.slot);
+-                    }
+-                }
++fn first_entry_put(o: &JsObject, b: &ObjectData, ic: &IcEntry, out: &mut Value) -> bool {
++    if ic.own_slot.get() == IcEntry::ARRAY_LENGTH {
++        return match &b.internal {
++            Internal::Array(a) if b.own_is_empty() => {
++                Value::put(out, Value::Number(a.len() as f64));
++                true
+             }
+-            ChainRest::Many(_) => return hit_value(entry_lookup(e, o, b, dict_epoch())),
+-        }
++            _ => false,
++        };
+     }
+-    None
+-}
+-
+-/// `o.length` for an array `o` whose length is its dense storage's (it has
+-/// no reified own properties), for [`first_entry_value`].
+-#[inline(never)]
+-fn array_length(o: &JsObject) -> Option<Value> {
+-    let b = o.borrow();
+-    match &b.internal {
+-        Internal::Array(a) if b.own_is_empty() => Some(Value::Number(a.len() as f64)),
+-        _ => None,
++    let Some(cold) = ic.poly() else {
++        return false;
++    };
++    {
++        let first = cold.chain0.borrow();
++        let Some(first) = first.as_ref() else {
++            return false;
++        };
++        if entry_put(first, o, b, out) {
++            return true;
++        }
+     }
+-}
+-
+-/// The entries after the first, for [`first_entry_value`]. At a site that
+-/// keeps hints the entry this receiver was answered from last time is read
+-/// directly, as the first entry is; anything else is [`later_entries`]'.
+-#[inline(never)]
+-fn later_entry_value(o: &JsObject, b: &ObjectData, cold: &IcCold) -> Option<Value> {
+     if let Some(hints) = cold.hints.get() {
+         let chain = cold.chain.borrow();
+         if let Some(e) = chain.get(hints[hint_slot(o, b)].get() as usize) {
+-            if let Some(v) = entry_value(e, o, b) {
+-                return Some(v);
++            if entry_put(e, o, b, out) {
++                return true;
+             }
+         }
+     }
+-    hit_value(later_entries(o, b, cold, dict_epoch()))
++    later_entries_into(o, b, cold, out)
+ }
+ 
+-#[inline(always)]
+-fn hit_value(hit: ChainHit) -> Option<Value> {
+-    match hit {
+-        ChainHit::Value(v) => Some(v),
+-        ChainHit::Getter(_) | ChainHit::Miss => None,
++/// The entries after the first, in order, for [`first_entry_into`].
++#[inline(never)]
++fn later_entries_into(o: &JsObject, b: &ObjectData, cold: &IcCold, out: &mut Value) -> bool {
++    match later_entries(o, b, cold, dict_epoch()) {
++        ChainHit::Value(v) => {
++            Value::put(out, v);
++            true
++        }
++        ChainHit::Getter(_) | ChainHit::Miss => false,
+     }
+ }
+ 
+-/// [`read_slot`] for [`first_entry_value`]: the data value at `slot` of the
+-/// last level, or `undefined` for a recorded absence.
++/// Whether entry `e` answers a read of `o` (borrowed as `b`) with a plain
++/// value, storing it into `out` if so: [`entry_lookup`] with the two short
++/// forms checked in place.
+ #[inline(always)]
+-fn slot_value(b: &ObjectData, slot: u32) -> Option<Value> {
+-    if slot == ChainIc::ABSENT {
+-        return b.proto.is_none().then_some(Value::Undefined);
+-    }
+-    match b.own_kind_at_inline(slot as usize)? {
+-        PropertyKind::Data { value, .. } => Some(value.clone()),
+-        PropertyKind::Accessor(_) => None,
++fn entry_put(e: &ChainIc, o: &JsObject, b: &ObjectData, out: &mut Value) -> bool {
++    if level_ok(&e.first, o, b) && !(e.has_dict && e.epoch != dict_epoch()) {
++        match &e.rest {
++            ChainRest::None => return slot_put(b, e.slot, out),
++            ChainRest::One(level) => {
++                if let Some(p) = b.proto {
++                    let pb = p.borrow();
++                    if level_ok(level, &p, &pb) {
++                        return slot_put(&pb, e.slot, out);
++                    }
++                }
++            }
++            ChainRest::Many(_) => {
++                if let ChainHit::Value(v) = entry_lookup(e, o, b, dict_epoch()) {
++                    Value::put(out, v);
++                    return true;
++                }
++            }
++        }
+     }
++    false
++}
++
++/// [`read_slot`] for [`first_entry_into`]: the data value at `slot` of the
++/// last level, or `undefined` for a recorded absence, stored into `out`.
++#[inline(always)]
++fn slot_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
++    let v = if slot == ChainIc::ABSENT {
++        if b.proto.is_some() {
++            return false;
++        }
++        Value::Undefined
++    } else {
++        match b.own_kind_at_inline(slot as usize) {
++            Some(PropertyKind::Data { value, .. }) => value.clone(),
++            _ => return false,
++        }
++    };
++    Value::put(out, v);
++    true
+ }
+ 
+ /// Whether entry `e` answers a lookup starting at `start` (borrowed as
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index fe61d8e..220ac5b 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -3697,3 +3697,79 @@ fn array_push_and_ascii_case() {
+         )],
+     );
+ }
++
++/// Register-tier named reads answered from a site's polymorphic entries
++/// (`ic::first_entry_into`), which store the value straight into the
++/// destination register: further receiver shapes (past the hint-table
++/// threshold), methods one level up, recorded absences, array `length`, and
++/// a read whose destination is its own receiver register — with every
++/// change that must turn a cached answer into a miss.
++#[test]
++fn polymorphic_reads_store_into_destination() {
++    let src = r#"
++        var out = [];
++        function mk(i) {
++            var o = {};
++            for (var j = 0; j < i; j++) o["f" + j] = j;
++            o.v = i;
++            return o;
++        }
++        var objs = [];
++        for (var i = 0; i < 9; i++) objs.push(mk(i));
++        function readV(o) { return o.v; }
++        var sum = 0;
++        for (var r = 0; r < 40; r++) for (var i = 0; i < objs.length; i++) sum += readV(objs[i]);
++        out.push(sum);
++        // A getter replaces one shape's data property: never a plain value.
++        Object.defineProperty(objs[4], "v", { get: function () { return 100; } });
++        sum = 0;
++        for (var i = 0; i < objs.length; i++) sum += readV(objs[i]);
++        out.push(sum);
++        // Methods one level up, then the prototype's method replaced.
++        function A(x) { this.x = x; } A.prototype.m = function () { return this.x; };
++        function B(x) { this.x = x; this.y = 1; } B.prototype.m = function () { return -this.x; };
++        var ms = [];
++        for (var r = 0; r < 30; r++) { ms.push(new A(r).m(), new B(r).m()); }
++        out.push(ms.slice(-2).join(","));
++        A.prototype.m = function () { return "re" + this.x; };
++        out.push(new A(5).m(), new B(5).m());
++        // An absent key, then added to Object.prototype, then shadowed.
++        function readQ(o) { return o.q; }
++        var qs = [];
++        for (var r = 0; r < 30; r++) qs.push(readQ({ a: r }));
++        Object.prototype.q = "proto";
++        qs.push(readQ({ a: 1 }));
++        var sh = { a: 1 }; Object.setPrototypeOf(sh, { q: "mid" });
++        qs.push(readQ(sh));
++        delete Object.prototype.q;
++        qs.push(readQ({ a: 2 }));
++        out.push(qs.slice(-4).join(","));
++        // Array length, then an array with a reified own property.
++        function len(a) { return a.length; }
++        var ls = 0;
++        for (var r = 0; r < 30; r++) ls += len([1, 2, r]);
++        var ar = [1, 2]; ar.extra = 1; ls += len(ar);
++        out.push(ls, len("abcd"), len({ length: 7 }));
++        // Linked-list walk: the read's destination is its receiver's register.
++        function Node(n, next) { this.n = n; this.next = next; }
++        function Leaf(n) { this.n = n; this.next = null; this.leaf = true; }
++        var list = new Leaf(0);
++        for (var i = 1; i < 20; i++) list = i % 3 ? new Node(i, list) : new Leaf2(i, list);
++        function Leaf2(n, next) { this.z = 0; this.n = n; this.next = next; }
++        var p = list, ns = 0;
++        while (p) { ns += p.n; p = p.next; }
++        out.push(ns);
++        // Frozen and dictionary-mode receivers keep reading the right value.
++        var fr = Object.freeze({ v: "frozen" });
++        var dict = { v: "dict", w: 1 }; delete dict.w;
++        var mixed = [fr, dict, objs[0], objs[1], objs[2], objs[3]];
++        var vs = [];
++        for (var r = 0; r < 3; r++) for (var i = 0; i < mixed.length; i++) vs.push(readV(mixed[i]));
++        out.push(vs.slice(-6).join(","));
++        console.log(out.join(" "));
++    "#;
++    assert_eq!(
++        console(src),
++        "1440 132 29,-29 re5 -5 ,proto,mid, 92 4 7 190 frozen,dict,0,1,2,3"
++    );
++}
+-- 
+2.43.0
+

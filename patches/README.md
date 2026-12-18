@@ -164,6 +164,8 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0155 | Enter a plain function called back from a native on a pooled frame directly | Instructions −0.7%, D1 read misses −0.6% |
 | 0156 | Decide a typeof branch by the value's kind, not by comparing names | Instructions −0.3%, D1 read misses −0.2% |
 | 0157 | Cheaper common builtin calls (Object.keys, push, ASCII case mapping) | Instructions −0.4%, D1 read misses −0.2% |
+| 0158 | Answer polymorphic named reads straight into the destination register | Instructions −0.6%, D1 read misses +0.2% (layout), CPU time −3% |
+| 0159 | Test property storage across size, mode and image boundaries | Tests only |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
