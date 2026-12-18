@@ -260,6 +260,29 @@ pub struct InlineSite {
     /// slots are freed the slot holds that same function, so a callee in
     /// it passes without a look inside (but for the caller's own cells).
     pub seen_obj: std::cell::Cell<(usize, usize, u64)>,
+    /// What an [`ROp::InlineExit`] in the copy needs to make the callee's
+    /// frame (`None` when the copy has none).
+    pub exit: Option<Box<InlineExitInfo>>,
+}
+
+/// How a copy's state becomes a frame of its callee ([`ROp::InlineExit`]).
+#[derive(Debug)]
+pub struct InlineExitInfo {
+    /// Per callee register: the caller register holding it, tagged
+    /// [`TAKE`] when it is the copy's own (it moves into the frame) and
+    /// not when it is an argument the copy reads in place (it is copied).
+    pub regs: Box<[u16]>,
+    /// The registers of the call's arguments, when the frame's code after
+    /// an exit may read them as arguments (`Frame::args`).
+    pub args: Option<Box<[u16]>>,
+    /// The call's callee register (it holds the closure the guard let
+    /// through), and its `this` register (`None`: `undefined`).
+    pub func: u16,
+    pub this: Option<u16>,
+    /// The call's destination register.
+    pub dst: u16,
+    /// Whether the frame keeps its function object (`arguments.callee`).
+    pub func_obj: bool,
 }
 
 /// Marks a [`RegProto::pos`] entry of an expanded body's op.
@@ -934,6 +957,18 @@ pub enum ROp {
     /// [`ROp::InlineRet`] for a call whose result nothing reads: leave the
     /// call level and go on at `target`.
     InlineLeave {
+        target: u32,
+    },
+    /// A point in a copied body past which the copy does not go (an op it
+    /// cannot hold, or a block that throws after the copy did something):
+    /// the call goes on as a real call. A frame of the callee is made from
+    /// the copy's registers ([`InlineSite::exit`]) and run from op `pc` of
+    /// the callee's own code; the caller waits under it, as under a call,
+    /// to go on at `target`, the op after the original call, with the
+    /// result in the call's destination.
+    InlineExit {
+        site: u32,
+        pc: u32,
         target: u32,
     },
     Ret {
@@ -2253,6 +2288,7 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
         | ROp::InlineRet { target, .. }
         | ROp::InlineRetUndef { target, .. }
         | ROp::InlineLeave { target }
+        | ROp::InlineExit { target, .. }
         | ROp::InlineRetNew { target, .. }
         | ROp::CompletionJump { target, .. } => Some(target),
         _ => None,

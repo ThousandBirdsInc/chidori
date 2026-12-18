@@ -7481,6 +7481,20 @@ impl Vm {
                         self.call_depth -= 1;
                         ops = code[*target as usize..].iter();
                     }
+                    ROp::InlineExit { site, pc, target } => {
+                        // The copy becomes the call: its callee's frame
+                        // runs on from here, at the call level the guard
+                        // entered, and the caller waits under it.
+                        let callee = self.inline_exit(&mut frame, reg, *site, *pc);
+                        frame.ip = *target as usize;
+                        let caller = std::mem::replace(&mut frame, callee);
+                        std::mem::forget(frame.caller.replace(caller));
+                        resumed = false;
+                        if self.gc_due.get() && self.gc_block == 0 {
+                            self.gc_safepoint(&frame);
+                        }
+                        continue 'frame;
+                    }
                     ROp::InlineNew {
                         func,
                         this,
@@ -7783,6 +7797,60 @@ impl Vm {
             p = s.call_pos;
         }
         Some(p)
+    }
+
+    /// The frame an [`crate::reg::ROp::InlineExit`] of the copy expanded at
+    /// `site` goes on in: a frame of the callee the guard let through, as
+    /// its call would have made it, holding the copy's registers and set to
+    /// run from `pc`. The caller's `ret_dst` is set to the call's.
+    #[cold]
+    #[inline(never)]
+    fn inline_exit(
+        &mut self,
+        frame: &mut Frame,
+        reg: &crate::reg::RegProto,
+        site: u32,
+        pc: u32,
+    ) -> Box<Frame> {
+        let x = reg.inlines[site as usize]
+            .exit
+            .as_deref()
+            .expect("an exit's site says how to leave");
+        let func_v = frame.locals[x.func as usize].clone();
+        let Some(bf) = peek_plain_bytecode(&func_v) else {
+            unreachable!("the guard let through a plain function")
+        };
+        let this = match x.this {
+            Some(r) => frame.locals[r as usize].clone(),
+            None => Value::Undefined,
+        };
+        let mut callee = self.take_frame(true);
+        self.init_frame(&mut callee, bf, this, Value::Undefined);
+        if callee.locals.len() < REG_WINDOW {
+            callee.locals.resize(REG_WINDOW, Value::Undefined);
+        }
+        for (r, &src) in x.regs.iter().enumerate() {
+            let i = (src & !crate::reg::TAKE) as usize;
+            let v = if src & crate::reg::TAKE != 0 {
+                std::mem::replace(&mut frame.locals[i], Value::Undefined)
+            } else {
+                frame.locals[i].clone()
+            };
+            Value::put(&mut callee.locals[r], v);
+        }
+        if let Some(args) = &x.args {
+            for &a in args.iter() {
+                callee.args.push(frame.locals[a as usize].clone());
+            }
+        }
+        if x.func_obj {
+            if let Value::Object(o) = func_v {
+                callee.func_obj = Some(o);
+            }
+        }
+        callee.ip = pc as usize;
+        frame.ret_dst = x.dst;
+        callee
     }
 
     /// The guard of an expanded `new` ([`crate::reg::ROp::InlineNew`]) of

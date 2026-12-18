@@ -43,8 +43,9 @@
 //! * `this` and the arguments: `This` reads the call's `this` register (or
 //!   `undefined`), `Arg i` the call's `i`th argument register (or
 //!   `undefined`); a sloppy callee still binds `this` with its own
-//!   `BindThisSloppy`. Callees that use `arguments`, rest parameters,
-//!   cells, closures, `finally`, loop kernels or suspension are not copied.
+//!   `BindThisSloppy`. Callees with `finally`, loop kernels or suspension
+//!   are not copied; what else a copy cannot do, it leaves to the call
+//!   (exits, below).
 //! * `new`: a `new c(…)` of a plain function `c` is expanded the same way
 //!   behind [`ROp::InlineNew`], which also makes the fresh `this` (from
 //!   `c`'s own `prototype` data property, which must be an object, or the
@@ -72,6 +73,24 @@
 //!   clause's error path) is not copied: its first op becomes a jump to the
 //!   original call, which then runs the whole call from the start — nothing
 //!   done so far was observable.
+//! * Exits: an op a copy cannot hold (one that needs the callee's own
+//!   frame: its cells, a closure over them, its arguments as an object or
+//!   by index, a for-in, …), and a block that throws after the copy did
+//!   something, become [`ROp::InlineExit`] in the copy: there the copy
+//!   becomes the call it stands for. `Vm::inline_exit` makes the frame the
+//!   call would have made (function, `this`, cells, the arguments when the
+//!   code past an exit may read them) and moves the copy's registers into
+//!   it ([`crate::reg::InlineExitInfo`]); the frame runs on from that op of
+//!   the callee's own code (`fix_exits` finds where it went once every
+//!   round has rewritten it), and the caller waits under it as under a
+//!   call, at the op after the original call, at the call level the guard
+//!   entered. From there on it is the call: its throws and stack traces
+//!   are a frame's, the closures it makes capture its own cells (a copy
+//!   touches no cell of its callee's), and it may be suspended or imaged as
+//!   any frame. Nothing before an exit is run twice. An exit is placed
+//!   only where the callee has no handler pushed, a `new` copies no exit,
+//!   and a callee with no path to a return that does not exit is not
+//!   copied.
 //! * A call inside a copy is expanded in turn by the next round (three in
 //!   all): its copy goes above the enclosing copy's registers, and its
 //!   site's call position is the enclosing copy's mark, so a throw there
@@ -90,8 +109,8 @@ type HashMap<K, V> = StdHashMap<K, V, std::hash::BuildHasherDefault<crate::fxhas
 
 use crate::bytecode::{CmpOp, Const, FuncKind, FuncProto, Op, UpvalueSource};
 use crate::reg::{
-    rop_target_mut, InlineSite, ROp, RUnary, RegProto, SwitchTable, INLINE_POS, NO_POS, REG_WINDOW,
-    TAKE,
+    rop_target_mut, InlineExitInfo, InlineSite, ROp, RUnary, RegProto, SwitchTable, INLINE_POS,
+    NO_POS, REG_WINDOW, TAKE,
 };
 
 /// The most register ops a copied body may have.
@@ -124,8 +143,12 @@ struct Callee {
     obj_tpls: Vec<Rc<crate::bytecode::ObjTemplate>>,
     upvalues: Vec<UpvalueSource>,
     is_strict: bool,
+    uses_arguments: bool,
     kind: FuncKind,
-    plan: Copyable,
+    /// How a call copies it, and how a `new` does (a `new`'s copy has no
+    /// exits).
+    plan: Option<Copyable>,
+    plan_new: Option<Copyable>,
 }
 
 /// What a function enclosing the one being rewritten (or that function
@@ -162,6 +185,9 @@ struct Unit {
     tops: HashMap<(usize, u32), u16>,
     /// Which round of expansion is running (the first is 0).
     round: usize,
+    /// Per function whose code a round rewrote: where each op of its own
+    /// code went.
+    pcmaps: HashMap<usize, Vec<u32>>,
     /// Each function's declarations worth copying, found in the first round.
     decls: HashMap<usize, Rc<Decls>>,
     /// Per function, the sites the last round expanded in it: only calls in
@@ -197,6 +223,7 @@ pub fn inline_tree(root: &mut FuncProto) {
         edges: HashMap::default(),
         tops: HashMap::default(),
         round: 0,
+        pcmaps: HashMap::default(),
         decls: HashMap::default(),
         fresh: HashMap::default(),
         made: HashMap::default(),
@@ -216,6 +243,8 @@ pub fn inline_tree(root: &mut FuncProto) {
             break;
         }
     }
+    // An exit resumes its callee where the op it stands for is now.
+    fix_exits(root, &unit.pcmaps);
     // Each expanded call's guard compares against its function, which the
     // site now keeps alive.
     let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::default();
@@ -251,6 +280,29 @@ fn snapshot(f: &FuncProto, unit: &mut Unit) {
             }
         }
         snapshot(c, unit);
+    }
+}
+
+fn fix_exits(f: &mut FuncProto, pcmaps: &HashMap<usize, Vec<u32>>) {
+    if let Some(reg) = f.reg.as_mut().and_then(Rc::get_mut) {
+        let RegProto { code, inlines, .. } = reg;
+        for op in code.iter_mut() {
+            if let ROp::InlineExit { site, pc, .. } = op {
+                if let Some(m) = inlines
+                    .get(*site as usize)
+                    .and_then(|s| pcmaps.get(&s.addr))
+                {
+                    *pc = m[*pc as usize];
+                }
+            }
+        }
+    }
+    for k in f.consts.iter_mut() {
+        if let Const::Func(child) = k {
+            if let Some(c) = child.get_mut() {
+                fix_exits(c, pcmaps);
+            }
+        }
     }
 }
 
@@ -774,16 +826,35 @@ fn succs(code: &[ROp], switches: &[SwitchTable], pc: usize, out: &mut Vec<usize>
 /// call (`cut[pc]` at the block's first op), which ops are not copied
 /// (`dropped`: the rest of a cut block, and what nothing reaches), and the
 /// upvalues the copy reads.
+#[derive(Clone)]
 struct Copyable {
     /// How many try-handlers the function has pushed at each op.
     handlers: Vec<u16>,
     cut: Vec<bool>,
+    /// Ops a copy does not run: it becomes a real call there
+    /// ([`ROp::InlineExit`]).
+    exit: Vec<bool>,
     dropped: Vec<bool>,
     used_ups: Vec<u32>,
+    /// Whether some exit is copied.
+    has_exit: bool,
+    /// Whether the code past an exit may read the call's arguments as
+    /// arguments (so the copy leaves them where they are).
+    needs_args: bool,
 }
 
 fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
-    let plan = copyable(p)?;
+    let plan = copyable(p);
+    // A plan without exits is the one a `new` would make.
+    let plan_new = match &plan {
+        Some(c) if !c.has_exit && p.cells_live == 0 && !p.uses_arguments && !p.has_rest => {
+            Some(c.clone())
+        }
+        _ => copyable0(p, false),
+    };
+    if plan.is_none() && plan_new.is_none() {
+        return None;
+    }
     let reg = p.reg.as_deref()?;
     Some(Callee {
         addr,
@@ -809,17 +880,23 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
             .collect(),
         upvalues: p.upvalues.clone(),
         is_strict: p.is_strict,
+        uses_arguments: p.uses_arguments,
         kind: p.kind,
         plan,
+        plan_new,
     })
 }
 
 fn copyable(p: &FuncProto) -> Option<Copyable> {
+    copyable0(p, true)
+}
+
+fn copyable0(p: &FuncProto, exits: bool) -> Option<Copyable> {
     let reg = p.reg.as_deref()?;
-    if p.cells_live != 0
-        || p.uses_arguments
-        || p.has_rest
-        || !matches!(p.kind, FuncKind::Normal | FuncKind::Arrow)
+    if !exits && (p.cells_live != 0 || p.uses_arguments || p.has_rest) {
+        return None;
+    }
+    if !matches!(p.kind, FuncKind::Normal | FuncKind::Arrow)
         || reg.code.len() > BODY_MAX
         || !reg.kernel_resume.is_empty()
         || reg.pos.len() != reg.code.len()
@@ -828,18 +905,13 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
     }
     let code = &reg.code;
     let n = code.len();
-    let mut used_ups = Vec::new();
-    for op in code {
-        regs_mut(&mut op.clone(), &mut |_| {})?;
-        if let ROp::LoadUpvalue { idx, .. }
-        | ROp::StoreUpvalue { idx, .. }
-        | ROp::StoreUpvalueChecked { idx, .. } = op
-        {
-            if !used_ups.contains(idx) {
-                used_ups.push(*idx);
-            }
-        }
-    }
+    // An op a copy cannot hold (it touches the callee's own frame: its
+    // cells, its arguments, a for-in, a closure over its variables…) is
+    // where the copy becomes a real call.
+    let nocopy: Vec<bool> = code
+        .iter()
+        .map(|op| regs_mut(&mut op.clone(), &mut |_| {}).is_none())
+        .collect();
     let mut s = Vec::new();
     // The try-handlers pushed at each op (the same on every path, or the
     // function is not copied): a return pops them, as the call's return
@@ -908,36 +980,99 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
         }
     }
     // A block that throws, reached only through ops without an effect,
-    // need not be copied: it becomes a jump to the original call.
+    // need not be copied: it becomes a jump to the original call. One
+    // reached after an effect becomes a real call where it starts (outside
+    // any handler the callee pushed: a handler of the copy's is the
+    // caller's frame's).
     let mut cut = vec![false; n];
+    let mut exit = vec![false; n];
     for x in 0..n {
-        if !leaves_copy(&code[x]) || !(seen[x][0] || seen[x][1]) {
+        let reached = seen[x][0] || seen[x][1];
+        if nocopy[x] && reached {
+            if handlers[x] != 0 || !exits {
+                return None;
+            }
+            exit[x] = true;
+        }
+        if !leaves_copy(&code[x]) || !reached {
             continue;
         }
         let b = (0..=x).rev().find(|&i| start[i]).unwrap_or(0);
         if b != 0 && !seen[b][1] {
             cut[b] = true;
+        } else if exits && b != 0 && handlers[b] == 0 {
+            exit[b] = true;
         }
     }
-    // What still runs once the cuts jump away: everything else is dropped.
+    // What still runs once the cuts and exits leave: everything else is
+    // dropped.
     let mut live = vec![false; n];
     let mut work = vec![0usize];
+    let mut returns = false;
     while let Some(pc) = work.pop() {
         if pc >= n || live[pc] {
             continue;
         }
         live[pc] = true;
-        if cut[pc] {
+        if cut[pc] || exit[pc] {
             continue;
         }
+        returns |= matches!(
+            code[pc],
+            ROp::Ret { .. } | ROp::RetUndef | ROp::RetCompletion
+        );
         succs(code, &reg.switches, pc, &mut s);
         work.extend_from_slice(&s);
+    }
+    // A copy that cannot return without becoming a call is no copy.
+    let has_exit = (0..n).any(|pc| live[pc] && exit[pc]);
+    if has_exit && !returns {
+        return None;
+    }
+    let mut used_ups = Vec::new();
+    for (pc, op) in code.iter().enumerate() {
+        if !live[pc] || cut[pc] || exit[pc] {
+            continue;
+        }
+        if let ROp::LoadUpvalue { idx, .. }
+        | ROp::StoreUpvalue { idx, .. }
+        | ROp::StoreUpvalueChecked { idx, .. } = op
+        {
+            if !used_ups.contains(idx) {
+                used_ups.push(*idx);
+            }
+        }
+    }
+    // Whether the code an exit runs may read an argument as one.
+    let mut needs_args = has_exit && (p.uses_arguments || p.has_rest);
+    if has_exit && !needs_args {
+        let mut past = vec![false; n];
+        let mut work: Vec<usize> = (0..n).filter(|&pc| live[pc] && exit[pc]).collect();
+        while let Some(pc) = work.pop() {
+            if pc >= n || past[pc] {
+                continue;
+            }
+            past[pc] = true;
+            if !matches!(
+                code[pc],
+                ROp::Arg { .. } | ROp::ArgsLength { .. } | ROp::ArgsGet { .. }
+            ) {
+                succs(code, &reg.switches, pc, &mut s);
+                work.extend_from_slice(&s);
+            } else {
+                needs_args = true;
+                break;
+            }
+        }
     }
     Some(Copyable {
         handlers,
         cut,
+        exit,
         dropped: live.iter().map(|l| !l).collect(),
         used_ups,
+        has_exit,
+        needs_args,
     })
 }
 
@@ -959,6 +1094,9 @@ struct Site {
     /// How many argument `Mov`s just before the call move behind the
     /// copy, in front of the call (the copy reads their sources).
     moved: usize,
+    /// Whether the copy has an exit (it reads the callee from the call's
+    /// callee register, so the guard does not load it itself).
+    has_exit: bool,
 }
 
 /// Rewrite `f`'s call sites (`chain.last()` is `f`'s own level).
@@ -1177,6 +1315,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         if is_new && cp.kind != FuncKind::Normal {
             continue;
         }
+        let Some(plan) = (if is_new { &cp.plan_new } else { &cp.plan }) else {
+            continue;
+        };
         // An expanded `new` keeps its `this` just above the callee's
         // registers.
         let new_this = cbase + cp.num_regs;
@@ -1192,7 +1333,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         // its upvalues; one it lacks is added (with what each enclosing
         // function needs to hand it on).
         let mut ws: Vec<(u32, (usize, u32))> = Vec::new();
-        for &i in &cp.plan.used_ups {
+        for &i in &plan.used_ups {
             match cp
                 .upvalues
                 .get(i as usize)
@@ -1202,7 +1343,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                 _ => break,
             }
         }
-        if ws.len() != cp.plan.used_ups.len() {
+        if ws.len() != plan.used_ups.len() {
             continue;
         }
         for (i, w) in ws {
@@ -1271,12 +1412,11 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         // Nothing reads the call's result: a return only leaves the call.
         let unread = !has_try && unread_after(&reg.code, &switches, pc + 1, dst);
         let site = inlines.len() as u32;
-        let plan = &cp.plan;
         let has_cut = plan.cut.iter().any(|&c| c);
         // An argument moves out of a dying temp only when the copy reads it
         // once (a leading argument load) and no cut may re-run the call.
         let arg_reg = |i: usize| -> Option<u16> {
-            let take = !has_cut && i < cp.direct_args.len();
+            let take = !has_cut && !plan.needs_args && i < cp.direct_args.len();
             args.get(i).map(|&a| if take { a } else { a & !TAKE })
         };
         // A parameter the callee only reads is the argument's register
@@ -1341,6 +1481,17 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                     dst: m(0),
                     src: m(0),
                     target: FALLBACK,
+                });
+                bpos.push(p);
+                continue;
+            }
+            if plan.exit[cpc] {
+                // The callee's pc in its own code (once that is final,
+                // `fix_exits` maps it there).
+                body.push(ROp::InlineExit {
+                    site,
+                    pc: cpc as u32,
+                    target: CONT,
                 });
                 bpos.push(p);
                 continue;
@@ -1511,6 +1662,23 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         unit.tops.insert((me, site), top as u16);
         // The caller's own cells first (see `InlineSite::cell_ups`).
         ups.sort_by_key(|u| u.1 & UP_CELL == 0);
+        let exit = plan.has_exit.then(|| {
+            Box::new(InlineExitInfo {
+                regs: (0..cp.num_regs)
+                    .map(|r| match renamed.get(r as usize) {
+                        Some(&Some(a)) => a,
+                        _ => (cbase + r) | TAKE,
+                    })
+                    .collect(),
+                args: plan
+                    .needs_args
+                    .then(|| args.iter().map(|&a| a & !TAKE).collect()),
+                func: func & !TAKE,
+                this: this_reg,
+                dst,
+                func_obj: cp.uses_arguments,
+            })
+        });
         inlines.push(InlineSite {
             addr: cp.addr,
             proto: std::cell::OnceCell::new(),
@@ -1520,6 +1688,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             seen: Default::default(),
             seen_at: Default::default(),
             seen_obj: Default::default(),
+            exit,
         });
         sites.push(Site {
             pc,
@@ -1530,6 +1699,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             pos: bpos,
             tables: first_table..switches.len(),
             moved,
+            has_exit: plan.has_exit,
         });
     }
     if sites.is_empty() {
@@ -1539,7 +1709,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         return;
     }
     unit.made.insert(me, first_site..inlines.len() as u32);
-    splice(reg, sites, &mut switches, &targeted);
+    let map = splice(reg, sites, &mut switches, &targeted);
+    // Where each op of the function's own code is now (an exit of a copy of
+    // it resumes there).
+    let pm = unit
+        .pcmaps
+        .entry(me)
+        .or_insert_with(|| (0..map.len() as u32).collect());
+    for p in pm.iter_mut() {
+        *p = map[*p as usize];
+    }
     reg.switches = switches.into_boxed_slice();
     reg.num_regs = num_regs;
     reg.ic = (0..ic_len)
@@ -1599,7 +1778,15 @@ fn targeted(code: &[ROp], switches: &[SwitchTable], resume: &[(u32, u32)]) -> Ve
 
 /// Put each site's guard and body in front of its call op, and move every
 /// original target to where its op went.
-fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], targeted: &[bool]) {
+///
+/// Returns where each op of the old code went (an argument move or callee
+/// load the guard took in, to the guard).
+fn splice(
+    reg: &mut RegProto,
+    sites: Vec<Site>,
+    switches: &mut [SwitchTable],
+    targeted: &[bool],
+) -> Vec<u32> {
     let old = std::mem::take(&mut reg.code);
     let old_costs = std::mem::take(&mut reg.costs);
     let old_pos = std::mem::take(&mut reg.pos);
@@ -1632,6 +1819,7 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], ta
             let fused = match (out.last(), orig.last()) {
                 (Some(&ROp::LoadUpvalue { dst, idx }), Some(true))
                     if s.new_this.is_none()
+                        && !s.has_exit
                         && s.func & TAKE != 0
                         && dst == s.func & !TAKE
                         && !targeted[pc - s.moved] =>
@@ -1649,6 +1837,12 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], ta
                 }
                 None => (0, old_pos[pc]),
             };
+            // The ops the guard went in front of (or took in) resume at it.
+            let guard = out.len() as u32;
+            let first = pc - s.moved - usize::from(fused.is_some());
+            for m in &mut map[first..pc] {
+                *m = guard;
+            }
             let start = out.len() as u32 + 1;
             let fallback = start + s.body.len() as u32;
             let call = fallback + s.moved as u32;
@@ -1734,4 +1928,5 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], ta
     reg.code = out;
     reg.costs = costs.into_boxed_slice();
     reg.pos = pos.into_boxed_slice();
+    map
 }

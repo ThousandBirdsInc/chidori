@@ -3188,3 +3188,226 @@ fn has_own_property_probe_needs_no_activation() {
         .join()
         .unwrap();
 }
+
+/// A copy goes as far as it can and then becomes the call it stands for
+/// (`ROp::InlineExit`): after a getter has run, at a closure over the
+/// callee's variables, at a block that throws after an effect, and at an
+/// argument read by index. The callee's frame takes over the copy's
+/// registers and goes on where the copy stopped, so a getter runs once,
+/// closures capture cells of their own call, a throw names the callee's
+/// frame (then the caller's) and recursion through the frame runs as
+/// calls. Both tiers agree, under every op budget too.
+#[test]
+fn inlined_calls_become_calls_where_the_copy_stops() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var log = [];
+            function ref(o, k) {
+                var a = o.ref;
+                if (a !== null && typeof a !== "function") {
+                    var e = a, f = "" + k;
+                    if (k > 100) throw new Error("big " + k);
+                    var g = function (z) { return e + f + z; };
+                    g.tag = f;
+                    return g;
+                }
+                return a;
+            }
+            function rec(n, o) {
+                var t = o.p;
+                if (n <= 0) return t;
+                var f = function () { return n; };
+                return rec(n - 1, o) + f();
+            }
+            function late(o, x) {
+                var t = o.v;
+                if (t > 0) { log.push("late" + t); throw new Error("late " + x); }
+                return x;
+            }
+            function frames(e) {
+                return e.stack.split("\n").slice(1).map(function (l) {
+                    return l.trim().split(" ")[1];
+                }).join(">");
+            }
+            var made = [];
+            function user(i) {
+                var o = { ref: i % 3 ? null : "r" + i }, s = "";
+                var r = ref(o, i);
+                if (r !== null) { made.push(r); s += r("z") + r.tag; }
+                s += "/" + rec(i % 4, { p: i });
+                return s + "/" + late({ v: i % 5 - 3 }, i);
+            }
+            for (var i = 0; i < 12; i++) {
+                try { out.push(user(i)); } catch (e) { out.push(e.message + "@" + frames(e)); }
+            }
+            out.push(made.map(function (g) { return g(1); }).join(","));
+            var g = { get ref() { log.push("get"); return "G"; } };
+            out.push(ref(g, 3)("y"), log.join(","));
+            var bad = { get ref() { log.push("bad"); throw new Error("getter"); } };
+            function viaBad(k) { return ref(bad, k); }
+            function viaBig(k) { return ref({ ref: "x" }, k); }
+            try { viaBad(1); } catch (e) { out.push(e.message + "@" + frames(e)); }
+            try { viaBig(200); } catch (e) { out.push(e.message + "@" + frames(e)); }
+            (function () {
+                "use strict";
+                function count(a, b) {
+                    var t = a.v;
+                    if (t > 0) return arguments.length + ":" + arguments[arguments.length - 1] + ":" + arguments[1];
+                    return t;
+                }
+                for (var i = 0; i < 6; i++) out.push(count({ v: i % 3 - 1 }, i, "x", i * 2), count({ v: i - 2 }));
+            })();
+        })();
+        console.log(out.join(" "));
+    "#;
+    assert!(
+        reg_ops(src)
+            .iter()
+            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineExit { .. }))
+            .count()
+            >= 4,
+        "too few exits"
+    );
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    assert_eq!(
+        base.0,
+        ["r00z0/0/0 /2/1 /5/2 r33z3/9/3 late 4@late>user /6/5 r66z6/9/6 /13/7 /8/8 late 9@late>user /13/10 /17/11 r001,r331,r661,r991 G3y late1,late1,get getter@get>ref>viaBad big 200@ref>viaBig -1 -2 0 -1 4:4:2 0 -1 1:[object Object]:undefined 0 1:[object Object]:undefined 4:10:5 1:[object Object]:undefined"],
+        "{base:?}"
+    );
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(13).chain(total - 3..=total + 2) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// Recursion whose every level leaves its copy for a real call reaches the
+/// call-depth limit at the depth it does on the stack tier, and the copy's
+/// state stays exact when a level returns into a copy that was itself left
+/// from: a deep chain through exits unwinds to the same values.
+#[test]
+fn inlined_call_exits_count_toward_the_depth_limit() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var depth = 0, o = { p: 1 };
+            function deep(n) {
+                var t = o.p;
+                depth = n;
+                if (n < 0) return t;
+                var f = function () { return n; };
+                return deep(n + 1) + f();
+            }
+            function sum(n) {
+                var t = o.p;
+                if (n <= 0) return t;
+                var f = function () { return n; };
+                return sum(n - 1) + f();
+            }
+            function go(k) { return deep(k); }
+            function add(k) { return sum(k); }
+            try { go(0); } catch (e) { out.push(e instanceof RangeError, depth); }
+            out.push(add(300));
+        })();
+        console.log(out.join(" "));
+    "#;
+    let src = src.to_string();
+    let got = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let [stack, reg] = both_tiers(&src);
+            (run_budgeted(&stack, None), run_budgeted(&reg, None))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got.0, got.1);
+    assert!(got.0 .0[0].starts_with("true "), "{got:?}");
+    assert!(got.0 .0[0].ends_with(" 45151"), "{got:?}");
+}
+
+/// An async function whose calls are expanded in place, with exits, keeps
+/// its state across awaits, and when it is suspended at a host effect and
+/// imaged, the restored program finishes as the uninterrupted one does.
+#[test]
+fn inlined_call_exits_across_suspension_and_images() {
+    use chidori_js::replay::{DriveOutcome, ReplayRuntime};
+    use serde_json::{json, Value as Json};
+    const BUNDLE: &str = r#"
+        var made = [];
+        function ref(o, k) {
+            var a = o.ref;
+            if (a !== null && typeof a !== "function") {
+                var e = a, f = "" + k;
+                var g = function (z) { return e + f + z; };
+                return g;
+            }
+            return a;
+        }
+        async function main() {
+            var s = "";
+            for (var i = 0; i < 4; i++) {
+                var r = ref({ ref: i % 2 ? null : "r" + i }, i);
+                if (r !== null) made.push(r);
+                var v = await fetchValue("k" + i);
+                s += v + (r === null ? "-" : r(v)) + ";";
+            }
+            report(s + made.map(function (g) { return g("!"); }).join(","));
+        }
+        main();
+    "#;
+    let effects = ["fetchValue", "report"];
+    let finish = |mut rt: ReplayRuntime, mut op: u64, first: u64| -> Vec<Json> {
+        let mut reported = Vec::new();
+        let mut value = first;
+        loop {
+            let mut handler = |name: &str, args: &Json| -> Option<Result<Json, String>> {
+                match name {
+                    "report" => {
+                        reported.push(args[0].clone());
+                        Some(Ok(json!(null)))
+                    }
+                    _ => None,
+                }
+            };
+            match rt
+                .provide_and_drive(op, Ok(json!(value)), &mut handler)
+                .unwrap()
+            {
+                DriveOutcome::Suspended { op_id, .. } => op = op_id,
+                DriveOutcome::Completed => break,
+            }
+            value += 1;
+        }
+        reported
+    };
+    let start = || {
+        let mut rt = ReplayRuntime::record(BUNDLE, &effects);
+        rt.enable_imaging();
+        let mut handler = |name: &str, _: &Json| -> Option<Result<Json, String>> {
+            (name != "fetchValue").then_some(Ok(json!(null)))
+        };
+        match rt.drive(&mut handler).unwrap() {
+            DriveOutcome::Suspended { op_id, .. } => (rt, op_id),
+            DriveOutcome::Completed => panic!("completed without suspending"),
+        }
+    };
+    let (rt, op) = start();
+    let straight = finish(rt, op, 10);
+    assert_eq!(straight, vec![json!("10r0010;11-;12r2212;13-;r00!,r22!")]);
+    let (rt, op) = start();
+    let journal = rt.journal_bytes();
+    let image = rt.to_image().expect("imageable at a host suspension");
+    drop(rt);
+    let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
+    assert_eq!(finish(rt, op, 10), straight);
+}
