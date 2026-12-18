@@ -169,6 +169,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0160 | Answer primitive-receiver property reads in the register guard | Instructions −0.3%, D1 read misses −0.4% |
 | 0161 | Hint slots hold entry copies, reached from the read line | Instructions −0.0%, D1 read misses −1.7% |
 | 0162 | Cut calls from the cached property-write path | Instructions −0.4%, D1 read misses −1.0% |
+| 0163 | Hash shape-keyed caches by a per-shape number, not its address | Instructions −0.03%, layout noise 9.9M → 0.3M |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
