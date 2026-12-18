@@ -4040,3 +4040,66 @@ fn property_storage_round_trip_through_images() {
     let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
     assert_eq!(finish(rt, op), straight);
 }
+
+#[test]
+fn primitive_receiver_reads_follow_wrapper_prototype_changes() {
+    // A property read on a string, number or boolean starts at the wrapper
+    // prototype; the cached answer must track that prototype (and the
+    // chain behind it) as user code changes it.
+    let src = r#"
+        var out = [];
+        function m(s) { return s.slice; }
+        function tf(n) { return n.toFixed; }
+        function q(v) { return v.q; }
+        function len(s) { return s.length; }
+        var orig = String.prototype.slice, ok = 0;
+        for (var r = 0; r < 40; r++) if (m("abc") === orig) ok++;
+        out.push(ok);
+        // Replacing the method: the next read sees the new value.
+        String.prototype.slice = function () { return "patched"; };
+        out.push(m("abc")());
+        // A getter on the prototype: called with the primitive as `this`.
+        Object.defineProperty(String.prototype, "slice", {
+            get: function () { "use strict"; return "get:" + typeof this + ":" + this; },
+            configurable: true
+        });
+        out.push(m("xy"));
+        Object.defineProperty(String.prototype, "slice", {
+            value: orig, writable: true, configurable: true
+        });
+        out.push(m("hello") === orig);
+        // Number.prototype gains a getter after cached reads.
+        var nf = Number.prototype.toFixed, nok = 0;
+        for (var r = 0; r < 40; r++) if (tf(r) === nf) nok++;
+        Object.defineProperty(Number.prototype, "toFixed", {
+            get: function () { return "num:" + this; }, configurable: true
+        });
+        out.push(nok, tf(7));
+        Object.defineProperty(Number.prototype, "toFixed", {
+            value: nf, writable: true, configurable: true
+        });
+        // An absent key, then provided by Object.prototype, then shadowed on
+        // the wrapper prototype, then deleted again.
+        var qs = [];
+        for (var r = 0; r < 30; r++) qs.push(q(r % 2 ? "s" : r));
+        Object.prototype.q = "obj";
+        qs.push(q("s"), q(1), q(true));
+        Boolean.prototype.q = "bool";
+        String.prototype.q = "str";
+        qs.push(q("s"), q(1), q(true));
+        delete String.prototype.q;
+        delete Boolean.prototype.q;
+        delete Object.prototype.q;
+        qs.push(q("s"), q(1), q(true));
+        out.push(qs.slice(-9).join(","));
+        // Mixed primitive and object receivers at one site, and `length`.
+        var ls = [];
+        for (var r = 0; r < 30; r++) ls.push(len(r % 3 ? "abcd" : { length: r }));
+        out.push(ls.slice(-3).join(","), len([1, 2, 3]));
+        console.log(out.join(" "));
+    "#;
+    assert_eq!(
+        console(src),
+        "40 patched get:string:xy true 40 num:7 obj,obj,obj,str,obj,bool,,, 27,4,4 3"
+    );
+}

@@ -7340,6 +7340,39 @@ impl Vm {
                                         consumed,
                                     );
                                 }
+                            } else if let Some(site) = reg.ic.get(*ic as usize) {
+                                // A primitive receiver (`str.slice`,
+                                // `n.toFixed`): its lookup starts at the
+                                // wrapper prototype, and the site's
+                                // polymorphic entries were filled from that
+                                // same start (`Vm::lookup_start`), so they
+                                // are asked here just as `ic_get_prop` would
+                                // ask them. Only a plain value is stored; a
+                                // getter (called with the primitive as
+                                // `this`), `str.length` (never cached in the
+                                // entries) and every miss take the arm below.
+                                let start = match &regs[oi & RM] {
+                                    Value::String(_) => Some(self.realm.string_proto),
+                                    Value::Number(_) => Some(self.realm.number_proto),
+                                    Value::Bool(_) => Some(self.realm.boolean_proto),
+                                    _ => None,
+                                };
+                                if let (Some(start), Some(_)) = (start, site.poly()) {
+                                    let d = *dst as usize & RM;
+                                    let consumed =
+                                        if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
+                                            oi & RM
+                                        } else {
+                                            usize::MAX
+                                        };
+                                    hit = crate::ic::first_entry_into(
+                                        start,
+                                        site,
+                                        &mut regs[..],
+                                        d,
+                                        consumed,
+                                    );
+                                }
                             }
                             hit
                         } => {}
