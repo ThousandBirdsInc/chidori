@@ -87,6 +87,13 @@ pub struct Shape {
     /// the same count, so the buffer can be sized for it instead of grown by
     /// doubling. Never observable and never serialized.
     reach: std::cell::Cell<u32>,
+    /// A number for this shape, from a per-thread counter: what the VM's
+    /// hashed caches (the string-key lookup and keyed-add tables, the read
+    /// sites' hint tables) mix in instead of the shape's address, so their
+    /// hit rates do not move with the allocator's layout. Only a hash input — every entry still
+    /// confirms its shape by identity — so two shapes may share one (the
+    /// counter wraps) and it is never serialized: a loaded image mints new.
+    id: u32,
     /// Slot index of `key` in the owning object's slot vector (== depth-1).
     slot: u32,
     /// Parent shape; `None` for the empty root.
@@ -157,6 +164,19 @@ thread_local! {
     /// identity alone. A shape is only ever a key list, so sharing the tree
     /// between realms shares nothing observable.
     static THREAD_ROOT: Rc<Shape> = Shape::new_root();
+
+    /// The next [`Shape::id`] on this thread.
+    static NEXT_ID: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+/// A fresh [`Shape::id`].
+#[inline]
+fn next_id() -> u32 {
+    NEXT_ID.with(|n| {
+        let id = n.get();
+        n.set(id.wrapping_add(1));
+        id
+    })
 }
 
 /// Objects wider than this are stored in dictionary mode: a transition
@@ -188,6 +208,7 @@ impl Shape {
             forin: OnceCell::new(),
             without: RefCell::new(None),
             reach: std::cell::Cell::new(0),
+            id: next_id(),
         })
     }
 
@@ -200,6 +221,12 @@ impl Shape {
             self.reach.set(r);
         }
         r as usize
+    }
+
+    /// This shape's hash number (see the field).
+    #[inline(always)]
+    pub(crate) fn id(&self) -> u32 {
+        self.id
     }
 
     /// Number of properties an object of this shape has (== its slot count).
@@ -534,6 +561,7 @@ impl Shape {
             forin: OnceCell::new(),
             without: RefCell::new(None),
             reach: std::cell::Cell::new(self.len() as u32 + 1),
+            id: next_id(),
         });
         let weak = Rc::downgrade(&child);
         match &mut *tr {

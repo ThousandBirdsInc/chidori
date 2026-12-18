@@ -173,19 +173,21 @@ pub(crate) fn chain_lookup(start: &JsObject, ic: &IcEntry) -> ChainHit {
 }
 
 /// The [`crate::bytecode::IcHints`] slot of a receiver: a hash of what an
-/// entry's first level compares (the address of the receiver's shape, or of
-/// the receiver itself in dictionary mode) and of its prototype's address.
+/// entry's first level compares (the receiver's shape, by its number
+/// [`crate::shape::Shape::id`] so that the spread does not move with the
+/// allocator's layout, or the receiver's address in dictionary mode) and of
+/// its prototype's address.
 /// The prototype is there because a shape is a key list and says nothing of
 /// the chain behind it: instances of thirty classes that assign the same
 /// fields share one shape, and at a method read each has its own entry.
 #[inline(always)]
 fn hint_slot(start: &JsObject, sb: &ObjectData) -> usize {
     let pin = match sb.own_shape() {
-        Some(s) => Rc::as_ptr(s) as usize,
-        None => start.ptr_id(),
+        Some(s) => u64::from(s.id()),
+        None => start.ptr_id() as u64 >> 4,
     };
     let proto = sb.proto.map_or(0, |p| p.ptr_id());
-    let mixed = (pin as u64 >> 4) ^ (proto as u64).rotate_left(21);
+    let mixed = pin ^ (proto as u64).rotate_left(21);
     (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - IC_HINTS.trailing_zeros())) as usize
 }
 
@@ -602,8 +604,9 @@ pub(crate) struct KeyedAdd {
 const KEYED_ADDS: usize = 1024;
 
 /// The table index for a write of `key` to an object at `shape`: the shape's
-/// address mixed with the key's length and its first and last bytes — cheap,
-/// and equal for equal keys however they are stored.
+/// number ([`crate::shape::Shape::id`], not its address, so the spread does
+/// not depend on the allocator) mixed with the key's length and its first
+/// and last bytes — cheap, and equal for equal keys however they are stored.
 #[inline]
 fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
     let bytes = key.wtf8_bytes();
@@ -616,7 +619,7 @@ fn keyed_add_index(shape: &Rc<crate::shape::Shape>, key: &JsString) -> usize {
             h = (h << 8) | c as u64;
         }
     }
-    h ^= (Rc::as_ptr(shape) as usize as u64) >> 4;
+    h ^= u64::from(shape.id()) << 32;
     (h.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> (64 - KEYED_ADDS.trailing_zeros())) as usize
         & (KEYED_ADDS - 1)
 }
@@ -677,7 +680,7 @@ impl Vm {
                 .find(&crate::value::StrKey(key))
                 .map(|(slot, _, flags)| (slot, flags));
         };
-        let mixed = word ^ (Rc::as_ptr(shape) as usize as u64 >> 4);
+        let mixed = word ^ (u64::from(shape.id()) << 32);
         let at = (mixed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 48) as usize & (STR_FINDS - 1);
         if let Some(e) = &self.str_finds[at] {
             if Rc::ptr_eq(&e.shape, shape) && e.key.same_stored(key) {

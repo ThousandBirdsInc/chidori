@@ -4303,3 +4303,40 @@ fn cached_adds_respect_receiver_state() {
         "false false TypeError 1 false xyyy true 7 false"
     );
 }
+
+/// The VM's hashed caches (string-key lookups, keyed adds, the read sites'
+/// hint tables) spread entries by each shape's number rather than its
+/// address. Hundreds of shapes through one site, computed-key adds and
+/// reads over them, and classes that share a shape but not a prototype all
+/// still answer by shape identity.
+#[test]
+fn shape_numbered_caches_answer_by_identity() {
+    let src = r#"
+        var shapes = [];
+        for (var i = 0; i < 300; i++) { var o = {}; o["k" + i] = i; o.x = i; shapes.push(o); }
+        var sum = 0;
+        for (var r = 0; r < 3; r++) for (var i = 0; i < 300; i++) sum += shapes[i].x;
+        var keys = ["a", "b", "c", "d"];
+        for (var r = 0; r < 2; r++) for (var i = 0; i < 300; i++) {
+            var o = {}; o["k" + (i % 50)] = 1;
+            for (var j = 0; j < 4; j++) o[keys[j]] = j + i;
+            if (r == 1) sum += o.d;
+        }
+        var hits = 0;
+        for (var i = 0; i < 300; i++) {
+            if (shapes[i].hasOwnProperty("k" + i)) hits++;
+            if (shapes[i]["k" + ((i + 1) % 300)] !== undefined) hits += 1000;
+            if (shapes[i]["k" + i] !== i) hits += 1e6;
+        }
+        var cls = [];
+        for (var c = 0; c < 40; c++) (function (c) {
+            function K() { this.v = c; }
+            K.prototype.m = function () { return this.v * 2 + c; };
+            cls.push(K);
+        })(c);
+        var t = 0;
+        for (var r = 0; r < 3; r++) for (var c = 0; c < 40; c++) t += new cls[c]().m();
+        console.log(sum, hits, t);
+    "#;
+    assert_eq!(console(src), "180300 300 7020");
+}
