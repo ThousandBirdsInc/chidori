@@ -185,12 +185,13 @@ fn inline_pos_within(reg: &crate::reg::RegProto, mut p: Option<u32>, site: u32) 
     false
 }
 
-/// Peek a call op's callee: the Rust closure when it is a native function.
+/// Peek a call op's callee: the Rust closure when it is a native function,
+/// with the builtin it is (see [`NativeKind`]).
 #[inline]
-fn peek_native(v: &Value) -> Option<NativeFn> {
+fn peek_native(v: &Value) -> Option<(NativeFn, NativeKind)> {
     if let Value::Object(o) = v {
         if let Internal::Function(FunctionInner::Native(nf)) = &o.borrow().internal {
-            return Some(nf.func.clone());
+            return Some((nf.func.clone(), nf.kind));
         }
     }
     None
@@ -6680,13 +6681,30 @@ impl Vm {
                                     continue 'frame;
                                 }
                             }
-                        } else if let Some(native) = peek_native(&func_v) {
+                        } else if let Some((native, kind)) = peek_native(&func_v) {
                             // A native function reads its arguments where
                             // they lie, in the canonical registers, which
                             // are cleared once it is back.
                             $settle!();
                             drop(crate::value::Taken::new(func_v));
-                            self.call_native_at(native, this_v, regs, $at as usize, $argc as usize)
+                            if kind == NativeKind::Other {
+                                self.call_native_at(
+                                    native,
+                                    this_v,
+                                    regs,
+                                    $at as usize,
+                                    $argc as usize,
+                                )
+                            } else {
+                                self.call_builtin_at(
+                                    native,
+                                    kind,
+                                    this_v,
+                                    regs,
+                                    $at as usize,
+                                    $argc as usize,
+                                )
+                            }
                         } else {
                             // Arguments MOVE out of their (dead) canonical slots
                             // into the pooled buffer — same ownership shape as the
@@ -8193,6 +8211,110 @@ impl Vm {
             }
         }
         r
+    }
+
+    /// [`Vm::call_native_at`] for a builtin with a [`NativeKind`] (its
+    /// closure is `native`), whose common case runs here without the
+    /// closure:
+    ///
+    /// - `hasOwnProperty` on a plain object with a string key: one probe of
+    ///   its own keys;
+    /// - `call`: see [`Vm::function_call_at`].
+    #[inline(never)]
+    fn call_builtin_at(
+        &mut self,
+        native: NativeFn,
+        kind: NativeKind,
+        this: Value,
+        regs: &mut [Value; REG_WINDOW],
+        at: usize,
+        argc: usize,
+    ) -> Result<Value, Value> {
+        // A zero-argument window's `at` may sit one past the register file.
+        let args: &mut [Value] = if argc == 0 {
+            &mut []
+        } else {
+            &mut regs[at..at + argc]
+        };
+        if self.call_depth >= self.max_call_depth {
+            return self.native_call_too_deep(args);
+        }
+        self.call_depth += 1;
+        self.gc_block += 1;
+        let r = match kind {
+            NativeKind::HasOwnProperty => {
+                match crate::builtins::fundamental::has_own_plain(self, &this, args) {
+                    Some(b) => Ok(Value::Bool(b)),
+                    None => native(self, this, args),
+                }
+            }
+            NativeKind::FunctionCall => self.function_call_at(native, this, args),
+            NativeKind::Other => native(self, this, args),
+        };
+        self.gc_block -= 1;
+        self.call_depth -= 1;
+        for slot in args.iter_mut() {
+            if slot.may_be_counted() {
+                Value::clear(slot);
+            } else {
+                std::mem::forget(std::mem::replace(slot, Value::Undefined));
+            }
+        }
+        r
+    }
+
+    /// `Function.prototype.call` (the closure `native`) with `this` and
+    /// `args`, entered as its own activation is. A native or bytecode
+    /// target is called here with the first argument as its receiver and
+    /// the rest as its arguments, read where they lie: a native one under
+    /// the depth guard [`Vm::call`] applies (`hasOwnProperty`'s common case
+    /// answered without its closure), a bytecode one through [`Vm::call`]
+    /// itself. Any other receiver is the closure's to handle.
+    #[inline]
+    fn function_call_at(
+        &mut self,
+        native: NativeFn,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        // `Some(None)`: a bytecode target.
+        let target = match &this {
+            Value::Object(t) => match &t.borrow().internal {
+                Internal::Function(FunctionInner::Native(nf)) => {
+                    Some(Some((nf.func.clone(), nf.kind)))
+                }
+                Internal::Function(FunctionInner::Bytecode(_)) => Some(None),
+                _ => None,
+            },
+            _ => None,
+        };
+        let Some(target) = target else {
+            return native(self, this, args);
+        };
+        let (this_arg, rest) = match args.split_first() {
+            Some((first, rest)) => (first, rest),
+            None => (&Value::Undefined, &[][..]),
+        };
+        match target {
+            // [`Vm::call`]'s guard: past the limit, it throws.
+            Some((f, k)) if self.call_depth < self.max_call_depth => {
+                self.call_depth += 1;
+                self.gc_block += 1;
+                let r = match k {
+                    NativeKind::HasOwnProperty => {
+                        match crate::builtins::fundamental::has_own_plain(self, this_arg, rest) {
+                            Some(b) => Ok(Value::Bool(b)),
+                            None => f(self, this_arg.clone(), rest),
+                        }
+                    }
+                    _ => f(self, this_arg.clone(), rest),
+                };
+                self.gc_block -= 1;
+                self.call_depth -= 1;
+                r
+            }
+            _ => self.call(this, this_arg.clone(), rest),
+        }
     }
 
     /// [`Vm::call_native_at`] at the call-depth limit: the RangeError, made

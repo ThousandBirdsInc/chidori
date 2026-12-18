@@ -804,21 +804,31 @@ fn store_property(
     Ok(())
 }
 
+/// `Object.prototype.hasOwnProperty` for a plain object asked about a
+/// string key — the guard of every `for (k in o)` copy loop — which has
+/// nothing to convert and no exotic own property to consider: the answer
+/// is one probe of its own keys. `None` for any other receiver or key,
+/// which the full algorithm answers.
+#[inline(always)]
+pub(crate) fn has_own_plain(vm: &mut Vm, this: &Value, args: &[Value]) -> Option<bool> {
+    if let (Value::Object(o), Some(Value::String(s))) = (this, args.first()) {
+        let b = o.borrow();
+        if matches!(b.internal, Internal::Ordinary) {
+            return Some(match b.own_shape() {
+                Some(shape) => vm.find_str(shape, s).is_some(),
+                None => b.own_contains_key(&crate::value::StrKey(s)),
+            });
+        }
+    }
+    None
+}
+
 fn install_object(vm: &mut Vm) {
     let proto = vm.realm.object_proto;
 
     vm.define_method(&proto, "hasOwnProperty", 1, |vm, this, args| {
-        // A plain object asked about a string key — the guard of every
-        // `for (k in o)` copy loop — has nothing to convert and no exotic
-        // own property to consider: the answer is one probe of its own keys.
-        if let (Value::Object(o), Some(Value::String(s))) = (&this, args.first()) {
-            let b = o.borrow();
-            if matches!(b.internal, Internal::Ordinary) {
-                return Ok(Value::Bool(match b.own_shape() {
-                    Some(shape) => vm.find_str(shape, s).is_some(),
-                    None => b.own_contains_key(&crate::value::StrKey(s)),
-                }));
-            }
+        if let Some(has) = has_own_plain(vm, &this, args) {
+            return Ok(Value::Bool(has));
         }
         let key = vm.to_property_key(&arg(args, 0))?;
         let o = this_object(vm, &this)?;
@@ -832,6 +842,7 @@ fn install_object(vm: &mut Vm) {
         let has = own_property_exists(&o, &key);
         Ok(Value::Bool(has))
     });
+    vm.set_native_kind(&proto, "hasOwnProperty", NativeKind::HasOwnProperty);
 
     vm.define_method(&proto, "isPrototypeOf", 1, |vm, this, args| {
         // A non-object argument returns false BEFORE ToObject(this) (so a
@@ -2133,6 +2144,7 @@ fn install_function(vm: &mut Vm) {
         let rest = if args.len() > 1 { &args[1..] } else { &[] };
         vm.call(this, this_arg, rest)
     });
+    vm.set_native_kind(&proto, "call", NativeKind::FunctionCall);
     vm.define_method(&proto, "apply", 2, |vm, this, args| {
         if !vm.is_callable(&this) {
             return Err(vm.throw_type("Function.prototype.apply called on non-callable"));
@@ -2258,6 +2270,7 @@ fn install_function(vm: &mut Vm) {
             length: 0,
             func: std::rc::Rc::new(|_vm, _t, _a| Ok(Value::Undefined)),
             construct: None,
+            kind: crate::value::NativeKind::Other,
         })));
 
     let has_instance = vm.realm.symbol_has_instance.clone();

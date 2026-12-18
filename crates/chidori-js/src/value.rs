@@ -3779,6 +3779,26 @@ pub struct NativeFunction {
     pub func: NativeFn,
     /// Native constructor (e.g. `new Map()`), if this is constructable.
     pub construct: Option<NativeFn>,
+    /// Which builtin this is, for the few a call site runs without calling
+    /// `func` (see [`NativeKind`]).
+    pub kind: NativeKind,
+}
+
+/// The identity of a builtin whose call the interpreter may run in place.
+/// Only the realm's own builtin object carries a kind other than `Other`,
+/// set when the realm is built, so a call through a value that is still
+/// that object is a call of exactly that builtin: replacing the property
+/// (`Object.prototype.hasOwnProperty = …`) leaves the site holding some
+/// other function, which takes the ordinary path. A kind only chooses a
+/// faster way to compute what `func` itself computes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum NativeKind {
+    #[default]
+    Other,
+    /// `Object.prototype.hasOwnProperty`.
+    HasOwnProperty,
+    /// `Function.prototype.call`.
+    FunctionCall,
 }
 
 #[derive(Clone)]
@@ -3884,6 +3904,7 @@ mod kind_fast_path_tests {
                 length: 0,
                 func: Rc::new(|_, _, _| Ok(Value::Undefined)),
                 construct: None,
+                kind: NativeKind::Other,
             }))),
         ));
         let obj = JsObject::ordinary(None);

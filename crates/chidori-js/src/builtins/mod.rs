@@ -245,6 +245,7 @@ fn install_restricted_properties(vm: &mut Vm) {
             ))
         }),
         construct: None,
+        kind: crate::value::NativeKind::Other,
     };
     let tte = vm.alloc(ObjectData::new(
         Some(vm.realm.function_proto),

@@ -954,6 +954,7 @@ impl Vm {
             length,
             func: Rc::new(func),
             construct: None,
+            kind: crate::value::NativeKind::Other,
         };
         let obj = self.alloc(ObjectData::new(
             Some(self.realm.function_proto),
@@ -1004,6 +1005,7 @@ impl Vm {
             length,
             func: Rc::new(call),
             construct: Some(Rc::new(construct)),
+            kind: crate::value::NativeKind::Other,
         };
         let obj = self.alloc(ObjectData::new(
             Some(self.realm.function_proto),
@@ -1072,6 +1074,25 @@ impl Vm {
         target
             .borrow_mut()
             .own_insert(PropertyKey::str(name), Property::builtin(Value::Object(f)));
+    }
+
+    /// Mark the native function at `target[name]` (an own data property,
+    /// just defined by the realm's setup) as the builtin `kind`.
+    pub(crate) fn set_native_kind(
+        &self,
+        target: &JsObject,
+        name: &str,
+        kind: crate::value::NativeKind,
+    ) {
+        let f = target
+            .borrow()
+            .own_get(&crate::value::StrKeyRef(name))
+            .and_then(|p| p.value().cloned());
+        if let Some(Value::Object(f)) = f {
+            if let Internal::Function(FunctionInner::Native(nf)) = &mut f.borrow_mut().internal {
+                nf.kind = kind;
+            }
+        }
     }
 
     pub fn define_value(&self, target: &JsObject, name: &str, value: Value) {

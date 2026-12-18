@@ -2973,3 +2973,144 @@ fn inlined_calls_whose_result_is_unread_only_leave() {
         );
     }
 }
+
+/// `hasOwnProperty` and `Function.prototype.call`, which a register-tier
+/// call site runs without their closures when the callee is still exactly
+/// that builtin (`NativeKind`): plain and exotic receivers, keys of every
+/// kind, a key whose conversion runs code, getters (never run), missing
+/// arguments, thrown errors with their stack text, `call` on native,
+/// bytecode, bound and non-callable targets, recursion through `call` to
+/// the depth limit, and both builtins replaced by user functions. Both
+/// tiers agree, under every op budget too.
+#[test]
+fn builtin_calls_run_in_place_keep_their_semantics() {
+    let src = r#"
+        var out = [];
+        (function () {
+            var log = [];
+            var hop = Object.prototype.hasOwnProperty;
+            var o = { a: 1, get g() { log.push("get"); return 2; } };
+            var sym = Symbol("s");
+            o[sym] = 3;
+            o[7] = 4;
+            var dict = {};
+            for (var i = 0; i < 40; i++) dict["k" + i] = i;
+            delete dict.k3;
+            var arr = [1, 2];
+            var prox = new Proxy({ p: 1 }, {
+                getOwnPropertyDescriptor: function (t, k) {
+                    log.push("gopd:" + String(k));
+                    return Object.getOwnPropertyDescriptor(t, k);
+                }
+            });
+            var key = { toString: function () { log.push("ts"); return "a"; } };
+            var res = [];
+            for (var r = 0; r < 3; r++) {
+                res.push(
+                    o.hasOwnProperty("a"), o.hasOwnProperty("b"), o.hasOwnProperty("g"),
+                    o.hasOwnProperty(sym), o.hasOwnProperty(7), o.hasOwnProperty("7"),
+                    o.hasOwnProperty(key), o.hasOwnProperty(),
+                    dict.hasOwnProperty("k2"), dict.hasOwnProperty("k3"),
+                    arr.hasOwnProperty("length"), arr.hasOwnProperty(1), arr.hasOwnProperty("2"),
+                    prox.hasOwnProperty("p"), "x".hasOwnProperty("length"),
+                    hop.call(o, "a"), hop.call(o, "zz"), hop.call(o, sym), hop.call(o),
+                    hop.call(dict, "k5"), hop.call(arr, 0), hop.call(prox, "q"), hop.call(o, key),
+                    hop.call(o, "a", "extra")
+                );
+            }
+            out.push(res.join(","), log.join(","));
+            var errs = [];
+            try { hop.call(null, "a"); } catch (e) { errs.push(e.name); }
+            try { hop.call(); } catch (e) { errs.push(e.name); }
+            try { hop.call(undefined, { toString: function () { throw new Error("key!"); } }); }
+            catch (e) { errs.push(e.message); }
+            try { Function.prototype.call.call({}); } catch (e) { errs.push(e.name); }
+            out.push(errs.join(","));
+            function f(a, b) { return [this === undefined ? "u" : this.n, a, b].join("/"); }
+            var bound = f.bind({ n: "B" }, "x");
+            var calls = [];
+            for (var r = 0; r < 3; r++) {
+                calls.push(
+                    f.call({ n: 1 }, 2, 3), f.call(), f.call({ n: 4 }), bound.call({ n: 5 }, "y"),
+                    Array.prototype.push.call(arr, r), Object.prototype.toString.call([]),
+                    Function.prototype.call.call(f, { n: 6 }, 7), String.prototype.slice.call("abc", 1)
+                );
+            }
+            out.push(calls.join(","), arr.length);
+            function thrower(x) { if (x > 1) throw new Error("boom" + x); return x; }
+            function viaCall(x) { return thrower.call(null, x); }
+            try { viaCall(1); viaCall(2); } catch (e) {
+                out.push(e.message, e.stack.split("\n").map(function (l) { return l.trim().split(" ")[1]; }).join(">"));
+            }
+            var depth = 0;
+            function rec() { depth++; return rec.call(null); }
+            try { rec(); } catch (e) { out.push(e.name, depth > 100); }
+            var depth2 = 0;
+            function rec2() { depth2++; return hop.call(o, "a") && rec2(); }
+            try { rec2(); } catch (e) { out.push(e.name, depth2 > 100); }
+            Object.prototype.hasOwnProperty = function (k) { return "own:" + k; };
+            out.push(o.hasOwnProperty("a"), hop.call(o, "a"), Object.prototype.hasOwnProperty.call(o, "q"));
+            Object.prototype.hasOwnProperty = hop;
+            var realCall = Function.prototype.call;
+            Function.prototype.call = function (t, k) { return "call:" + k; };
+            out.push(hop.call(o, "a"), f.call(null, 1));
+            Function.prototype.call = realCall;
+            out.push(hop.call(o, "a"), o.hasOwnProperty("a"));
+            // Each builtin call at the last few depths before the limit.
+            var near = [], deepest = 0;
+            function probe(d) {
+                var r = [d > deepest - 4];
+                try { r.push(hop.call(o, "a")); } catch (e) { r.push(e.name); }
+                try { r.push(o.hasOwnProperty("a")); } catch (e) { r.push(e.name); }
+                try { r.push(Object.prototype.toString.call(o)); } catch (e) { r.push(e.name); }
+                try { r.push(f.call(null, 1)); } catch (e) { r.push(e.name); }
+                try { r.push(Function.prototype.call.call(hop, o, "a")); } catch (e) { r.push(e.name); }
+                near.push(r.join(","));
+            }
+            function down(d) {
+                deepest = d;
+                try { down(d + 1); } catch (e) { if (deepest - d < 4) probe(d); throw e; }
+            }
+            try { down(0); } catch (e) { out.push(e.name, near.join(";")); }
+        })();
+        console.log(out.join(" | "));
+    "#;
+    // The recursions go to the call-depth limit, which is set for a main
+    // thread's stack (as in `native_calls_read_arguments_in_place`).
+    std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || builtin_calls_check(src))
+        .unwrap()
+        .join()
+        .unwrap();
+}
+
+fn builtin_calls_check(src: &str) {
+    let [stack, reg] = both_tiers(src);
+    let base = run_budgeted(&stack, None);
+    let row = "true,false,true,true,true,true,true,false,true,false,true,true,false,true,true,\
+               true,false,true,false,true,true,false,true,true";
+    let want = format!(
+        "{row},{row},{row} | ts,gopd:p,gopd:q,ts,ts,gopd:p,gopd:q,ts,ts,gopd:p,gopd:q,ts \
+         | TypeError,TypeError,key!,TypeError \
+         | 1/2/3,//,4//,B/x/y,3,[object Array],6/7/,bc,1/2/3,//,4//,B/x/y,4,[object Array],6/7/,bc,\
+         1/2/3,//,4//,B/x/y,5,[object Array],6/7/,bc | 5 \
+         | boom2 | boom2>thrower>viaCall \
+         | RangeError | true | RangeError | true \
+         | own:a | true | own:q | call:a | call:1 | true | true | RangeError \
+         | true,RangeError,true,RangeError,RangeError,RangeError;true,true,true,[object Object],RangeError,RangeError"
+    );
+    assert_eq!(base.0, [want], "{base:?}");
+    assert_eq!(run_budgeted(&reg, None), base);
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in (0..=total + 2).step_by(97) {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}

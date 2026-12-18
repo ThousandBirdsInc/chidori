@@ -1364,6 +1364,7 @@ impl Trace for Internal {
                         length: _,
                         func: _,
                         construct: _,
+                        kind: _,
                     } = &**nf;
                 }
             },
