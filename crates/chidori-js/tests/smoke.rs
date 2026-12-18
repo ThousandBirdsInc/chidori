@@ -3697,3 +3697,79 @@ fn array_push_and_ascii_case() {
         )],
     );
 }
+
+/// Register-tier named reads answered from a site's polymorphic entries
+/// (`ic::first_entry_into`), which store the value straight into the
+/// destination register: further receiver shapes (past the hint-table
+/// threshold), methods one level up, recorded absences, array `length`, and
+/// a read whose destination is its own receiver register — with every
+/// change that must turn a cached answer into a miss.
+#[test]
+fn polymorphic_reads_store_into_destination() {
+    let src = r#"
+        var out = [];
+        function mk(i) {
+            var o = {};
+            for (var j = 0; j < i; j++) o["f" + j] = j;
+            o.v = i;
+            return o;
+        }
+        var objs = [];
+        for (var i = 0; i < 9; i++) objs.push(mk(i));
+        function readV(o) { return o.v; }
+        var sum = 0;
+        for (var r = 0; r < 40; r++) for (var i = 0; i < objs.length; i++) sum += readV(objs[i]);
+        out.push(sum);
+        // A getter replaces one shape's data property: never a plain value.
+        Object.defineProperty(objs[4], "v", { get: function () { return 100; } });
+        sum = 0;
+        for (var i = 0; i < objs.length; i++) sum += readV(objs[i]);
+        out.push(sum);
+        // Methods one level up, then the prototype's method replaced.
+        function A(x) { this.x = x; } A.prototype.m = function () { return this.x; };
+        function B(x) { this.x = x; this.y = 1; } B.prototype.m = function () { return -this.x; };
+        var ms = [];
+        for (var r = 0; r < 30; r++) { ms.push(new A(r).m(), new B(r).m()); }
+        out.push(ms.slice(-2).join(","));
+        A.prototype.m = function () { return "re" + this.x; };
+        out.push(new A(5).m(), new B(5).m());
+        // An absent key, then added to Object.prototype, then shadowed.
+        function readQ(o) { return o.q; }
+        var qs = [];
+        for (var r = 0; r < 30; r++) qs.push(readQ({ a: r }));
+        Object.prototype.q = "proto";
+        qs.push(readQ({ a: 1 }));
+        var sh = { a: 1 }; Object.setPrototypeOf(sh, { q: "mid" });
+        qs.push(readQ(sh));
+        delete Object.prototype.q;
+        qs.push(readQ({ a: 2 }));
+        out.push(qs.slice(-4).join(","));
+        // Array length, then an array with a reified own property.
+        function len(a) { return a.length; }
+        var ls = 0;
+        for (var r = 0; r < 30; r++) ls += len([1, 2, r]);
+        var ar = [1, 2]; ar.extra = 1; ls += len(ar);
+        out.push(ls, len("abcd"), len({ length: 7 }));
+        // Linked-list walk: the read's destination is its receiver's register.
+        function Node(n, next) { this.n = n; this.next = next; }
+        function Leaf(n) { this.n = n; this.next = null; this.leaf = true; }
+        var list = new Leaf(0);
+        for (var i = 1; i < 20; i++) list = i % 3 ? new Node(i, list) : new Leaf2(i, list);
+        function Leaf2(n, next) { this.z = 0; this.n = n; this.next = next; }
+        var p = list, ns = 0;
+        while (p) { ns += p.n; p = p.next; }
+        out.push(ns);
+        // Frozen and dictionary-mode receivers keep reading the right value.
+        var fr = Object.freeze({ v: "frozen" });
+        var dict = { v: "dict", w: 1 }; delete dict.w;
+        var mixed = [fr, dict, objs[0], objs[1], objs[2], objs[3]];
+        var vs = [];
+        for (var r = 0; r < 3; r++) for (var i = 0; i < mixed.length; i++) vs.push(readV(mixed[i]));
+        out.push(vs.slice(-6).join(","));
+        console.log(out.join(" "));
+    "#;
+    assert_eq!(
+        console(src),
+        "1440 132 29,-29 re5 -5 ,proto,mid, 92 4 7 190 frozen,dict,0,1,2,3"
+    );
+}

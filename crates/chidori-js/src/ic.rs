@@ -216,98 +216,140 @@ fn later_entries(start: &JsObject, sb: &ObjectData, cold: &IcCold, epoch: u64) -
 }
 
 /// [`chain_lookup`] for a register-tier read of object `o`, when the answer
-/// is a plain value. `None` decides nothing — no entry answers, or one does
-/// with a getter to call — and the caller takes [`Vm::ic_get_prop`].
+/// is a plain value: the value is stored straight into `regs[dst]`, the
+/// destination register, and `true` returned. `false` decides nothing — no
+/// entry answers, or one does with a getter to call — leaves the registers
+/// untouched, and the caller takes [`Vm::ic_get_prop`].
 ///
 /// The first entry is checked in place for the forms it nearly always has at
 /// a site that settled on these entries: a value on the receiver itself (a
 /// further receiver shape), or one level up (a method read off the prototype
 /// of instances that have own fields), or the key's recorded absence from a
-/// chain that short. The checks are [`entry_lookup`]'s.
+/// chain that short. The checks are [`entry_lookup`]'s. At a site that keeps
+/// hints, the entry this receiver was answered from last time is checked the
+/// same way, in the same call.
 ///
 /// A site that reads `length` off arrays (see [`IcEntry::ARRAY_LENGTH`]) is
 /// answered here as well, from an array that has no reified own properties.
+///
+/// Storing into the register here, rather than returning the value, keeps
+/// the value's bytes from being copied through an `Option` on the way out,
+/// and the one call covers what took two (the first entry, then the hinted
+/// one) — the register loop's guard calls it only once the site's own
+/// cached shape has missed, so nothing it needs stays live across the call.
+///
+/// On a hit, register `consumed` (when it is a register index: the
+/// receiver's own, a temp the read consumes) is left `undefined`.
 #[inline(never)]
-pub(crate) fn first_entry_value(o: &JsObject, ic: &IcEntry) -> Option<Value> {
-    if ic.own_slot.get() == IcEntry::ARRAY_LENGTH {
-        return array_length(o);
-    }
-    let cold = ic.poly()?;
+pub(crate) fn first_entry_into(
+    o: JsObject,
+    ic: &IcEntry,
+    regs: &mut [Value],
+    dst: usize,
+    consumed: usize,
+) -> bool {
     let b = o.borrow();
-    let v = entry_value(cold.chain0.borrow().as_ref()?, o, &b);
-    if v.is_some() {
-        return v;
+    if !first_entry_put(&o, &b, ic, &mut regs[dst]) {
+        return false;
     }
-    later_entry_value(o, &b, cold)
+    drop(b);
+    if let Some(r) = regs.get_mut(consumed) {
+        Value::put(r, Value::Undefined);
+    }
+    true
 }
 
-/// The plain value entry `e` answers a read of `o` (borrowed as `b`) with,
-/// if it does: [`entry_lookup`] with the two short forms checked in place.
+/// [`first_entry_into`]'s lookup: store the answer into `out`.
 #[inline(always)]
-fn entry_value(e: &ChainIc, o: &JsObject, b: &ObjectData) -> Option<Value> {
+fn first_entry_put(o: &JsObject, b: &ObjectData, ic: &IcEntry, out: &mut Value) -> bool {
+    if ic.own_slot.get() == IcEntry::ARRAY_LENGTH {
+        return match &b.internal {
+            Internal::Array(a) if b.own_is_empty() => {
+                Value::put(out, Value::Number(a.len() as f64));
+                true
+            }
+            _ => false,
+        };
+    }
+    let Some(cold) = ic.poly() else {
+        return false;
+    };
+    {
+        let first = cold.chain0.borrow();
+        let Some(first) = first.as_ref() else {
+            return false;
+        };
+        if entry_put(first, o, b, out) {
+            return true;
+        }
+    }
+    if let Some(hints) = cold.hints.get() {
+        let chain = cold.chain.borrow();
+        if let Some(e) = chain.get(hints[hint_slot(o, b)].get() as usize) {
+            if entry_put(e, o, b, out) {
+                return true;
+            }
+        }
+    }
+    later_entries_into(o, b, cold, out)
+}
+
+/// The entries after the first, in order, for [`first_entry_into`].
+#[inline(never)]
+fn later_entries_into(o: &JsObject, b: &ObjectData, cold: &IcCold, out: &mut Value) -> bool {
+    match later_entries(o, b, cold, dict_epoch()) {
+        ChainHit::Value(v) => {
+            Value::put(out, v);
+            true
+        }
+        ChainHit::Getter(_) | ChainHit::Miss => false,
+    }
+}
+
+/// Whether entry `e` answers a read of `o` (borrowed as `b`) with a plain
+/// value, storing it into `out` if so: [`entry_lookup`] with the two short
+/// forms checked in place.
+#[inline(always)]
+fn entry_put(e: &ChainIc, o: &JsObject, b: &ObjectData, out: &mut Value) -> bool {
     if level_ok(&e.first, o, b) && !(e.has_dict && e.epoch != dict_epoch()) {
         match &e.rest {
-            ChainRest::None => return slot_value(b, e.slot),
+            ChainRest::None => return slot_put(b, e.slot, out),
             ChainRest::One(level) => {
                 if let Some(p) = b.proto {
                     let pb = p.borrow();
                     if level_ok(level, &p, &pb) {
-                        return slot_value(&pb, e.slot);
+                        return slot_put(&pb, e.slot, out);
                     }
                 }
             }
-            ChainRest::Many(_) => return hit_value(entry_lookup(e, o, b, dict_epoch())),
-        }
-    }
-    None
-}
-
-/// `o.length` for an array `o` whose length is its dense storage's (it has
-/// no reified own properties), for [`first_entry_value`].
-#[inline(never)]
-fn array_length(o: &JsObject) -> Option<Value> {
-    let b = o.borrow();
-    match &b.internal {
-        Internal::Array(a) if b.own_is_empty() => Some(Value::Number(a.len() as f64)),
-        _ => None,
-    }
-}
-
-/// The entries after the first, for [`first_entry_value`]. At a site that
-/// keeps hints the entry this receiver was answered from last time is read
-/// directly, as the first entry is; anything else is [`later_entries`]'.
-#[inline(never)]
-fn later_entry_value(o: &JsObject, b: &ObjectData, cold: &IcCold) -> Option<Value> {
-    if let Some(hints) = cold.hints.get() {
-        let chain = cold.chain.borrow();
-        if let Some(e) = chain.get(hints[hint_slot(o, b)].get() as usize) {
-            if let Some(v) = entry_value(e, o, b) {
-                return Some(v);
+            ChainRest::Many(_) => {
+                if let ChainHit::Value(v) = entry_lookup(e, o, b, dict_epoch()) {
+                    Value::put(out, v);
+                    return true;
+                }
             }
         }
     }
-    hit_value(later_entries(o, b, cold, dict_epoch()))
+    false
 }
 
+/// [`read_slot`] for [`first_entry_into`]: the data value at `slot` of the
+/// last level, or `undefined` for a recorded absence, stored into `out`.
 #[inline(always)]
-fn hit_value(hit: ChainHit) -> Option<Value> {
-    match hit {
-        ChainHit::Value(v) => Some(v),
-        ChainHit::Getter(_) | ChainHit::Miss => None,
-    }
-}
-
-/// [`read_slot`] for [`first_entry_value`]: the data value at `slot` of the
-/// last level, or `undefined` for a recorded absence.
-#[inline(always)]
-fn slot_value(b: &ObjectData, slot: u32) -> Option<Value> {
-    if slot == ChainIc::ABSENT {
-        return b.proto.is_none().then_some(Value::Undefined);
-    }
-    match b.own_kind_at_inline(slot as usize)? {
-        PropertyKind::Data { value, .. } => Some(value.clone()),
-        PropertyKind::Accessor(_) => None,
-    }
+fn slot_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
+    let v = if slot == ChainIc::ABSENT {
+        if b.proto.is_some() {
+            return false;
+        }
+        Value::Undefined
+    } else {
+        match b.own_kind_at_inline(slot as usize) {
+            Some(PropertyKind::Data { value, .. }) => value.clone(),
+            _ => return false,
+        }
+    };
+    Value::put(out, v);
+    true
 }
 
 /// Whether entry `e` answers a lookup starting at `start` (borrowed as

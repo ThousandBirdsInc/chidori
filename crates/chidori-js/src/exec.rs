@@ -7302,6 +7302,7 @@ impl Vm {
                                 (&regs[oi & RM], reg.ic.get(*ic as usize))
                             {
                                 let o = *o;
+                                let d = *dst as usize & RM;
                                 let b = o.borrow();
                                 if matches!(b.internal, Internal::Ordinary)
                                     && b.own_shape().is_some_and(|s| site.own_is(s))
@@ -7309,7 +7310,6 @@ impl Vm {
                                     if let Some(PropertyKind::Data { value, .. }) =
                                         b.own_kind_at(site.own_slot.get() as usize)
                                     {
-                                        let d = *dst as usize & RM;
                                         // A consumed temp is left `undefined`,
                                         // as `rref!` leaves it.
                                         if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
@@ -7318,6 +7318,27 @@ impl Vm {
                                         Value::put(&mut regs[d], value.clone());
                                         hit = true;
                                     }
+                                }
+                                // The site's own cached shape does not
+                                // answer: its polymorphic entries are asked
+                                // next, before the general path, and store a
+                                // plain-value answer straight into the
+                                // destination.
+                                if !hit {
+                                    drop(b);
+                                    let consumed =
+                                        if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
+                                            oi & RM
+                                        } else {
+                                            usize::MAX
+                                        };
+                                    hit = crate::ic::first_entry_into(
+                                        o,
+                                        site,
+                                        &mut regs[..],
+                                        d,
+                                        consumed,
+                                    );
                                 }
                             }
                             hit
@@ -7331,19 +7352,12 @@ impl Vm {
                         let taken;
                         let obj_ref: &Value = rref!(*obj, taken);
                         let site = reg.ic.get(*ic as usize);
-                        // The guard above already found that the site's own
-                        // cached shape does not answer; its first polymorphic
-                        // entry is asked next, before the general path.
-                        let first = match (obj_ref, site) {
-                            (Value::Object(o), Some(ic)) => crate::ic::first_entry_value(o, ic),
-                            _ => None,
-                        };
-                        let v = match first {
-                            Some(v) => v,
-                            None => match &consts[*name as usize] {
-                                Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
-                                _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
-                            },
+                        // The guard above already found that neither the
+                        // site's own cached shape nor its polymorphic entries
+                        // answer with a plain value.
+                        let v = match &consts[*name as usize] {
+                            Const::String(n) => tryv!(self.ic_get_prop(obj_ref, n, site)),
+                            _ => tryv!(self.ic_get_prop(obj_ref, &JsString::new(""), site)),
                         };
                         wr!(*dst, v);
                     }
