@@ -246,6 +246,22 @@ pub(crate) struct PreparedKernel {
     native: Option<crate::jit::NativeKernel>,
 }
 
+/// A plain bytecode function a native calls back once per element,
+/// looked at once ([`Vm::prepare_lean_callee`]).
+pub(crate) struct LeanCallee {
+    obj: JsObject,
+    bf: Rc<BytecodeFunction>,
+}
+
+/// Whether a call of `bf` may enter a pooled frame without the general
+/// entry: not a class constructor (whose call throws), a generator or an
+/// async function, and with no function kernel.
+#[inline(always)]
+fn lean_callable(bf: &BytecodeFunction) -> bool {
+    let kind = bf.proto.kind;
+    !(bf.is_class_ctor || kind.is_generator() || kind.is_async() || bf.proto.fn_kernel.is_some())
+}
+
 /// Control-flow outcome of a register-mode completion dispatch (the
 /// register tier neither suspends nor delegates, so this is `Ctl` minus
 /// those arms).
@@ -400,9 +416,7 @@ impl Vm {
                     self.gc_block += 1;
                     let r = match disp {
                         Disp::Native(f) => f(self, this, args),
-                        Disp::Bytecode(bf) => {
-                            self.call_bytecode(&o, bf, this, args, Value::Undefined, false)
-                        }
+                        Disp::Bytecode(bf) => self.call_bytecode_blocked(&o, bf, this, args),
                         _ => unreachable!(),
                     };
                     self.gc_block -= 1;
@@ -3461,6 +3475,115 @@ impl Vm {
         } else {
             self.run_frame(frame)
         }
+    }
+
+    /// [`Vm::call_bytecode`] for a call made with collection blocked (a
+    /// callback from a native function, `Function.prototype.call`, an
+    /// accessor): a plain function the register loop can enter lean takes
+    /// a pooled frame and starts its own activation of the loop here,
+    /// without the layers of the general entry (`run_frame` and the tier
+    /// choice it makes). What those layers do for such a frame is done
+    /// here too: the frame counts as running, a throw records its unwind
+    /// frame on the error. Everything else takes the general entry.
+    #[inline(always)]
+    fn call_bytecode_blocked(
+        &mut self,
+        func_obj: &JsObject,
+        bf: Rc<BytecodeFunction>,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        debug_assert!(self.gc_block != 0);
+        if !lean_callable(&bf) || self.trace_sink.is_some() {
+            return self.call_bytecode(func_obj, bf, this, args, Value::Undefined, false);
+        }
+        self.call_lean_blocked(func_obj, bf, this, args)
+    }
+
+    /// The body of [`Vm::call_bytecode_blocked`] for a function that
+    /// passed its checks.
+    #[inline(always)]
+    fn call_lean_blocked(
+        &mut self,
+        func_obj: &JsObject,
+        bf: Rc<BytecodeFunction>,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        let Some(mut frame) = self.lean_frame(&bf, args) else {
+            return self.call_bytecode(func_obj, bf, this, args, Value::Undefined, false);
+        };
+        set_value_slot(&mut frame.this, this);
+        if bf.proto.uses_arguments {
+            frame.func_obj = Some(*func_obj);
+        }
+        frame.func = bf;
+        self.gc_running_frames += 1;
+        let flow = self.run_reg_frame(frame);
+        self.gc_running_frames -= 1;
+        match flow {
+            Flow::Return(v) => Ok(v),
+            Flow::Throw(e) => {
+                self.record_callee_unwind(func_obj, &e);
+                Err(e)
+            }
+            Flow::Suspend(_) => Err(self.throw_type("internal: sync function suspended")),
+        }
+    }
+
+    /// Look once at a function a native is about to call back many times
+    /// (an array method's callback, a sort comparator): `Some` when it is
+    /// a plain bytecode function, whose calls then go straight to
+    /// [`Vm::call_lean_callee`].
+    pub(crate) fn prepare_lean_callee(&self, f: &Value) -> Option<LeanCallee> {
+        let Value::Object(o) = f else { return None };
+        match &o.borrow().internal {
+            Internal::Function(FunctionInner::Bytecode(bf)) if lean_callable(bf) => {
+                Some(LeanCallee {
+                    obj: *o,
+                    bf: bf.clone(),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// [`Vm::call`] of a prepared callee (see [`Vm::prepare_lean_callee`]):
+    /// the same depth guard and collection block, without looking at the
+    /// function again.
+    #[inline]
+    pub(crate) fn call_lean_callee(
+        &mut self,
+        c: &LeanCallee,
+        this: Value,
+        args: &[Value],
+    ) -> Result<Value, Value> {
+        if self.at_host_level() || self.trace_sink.is_some() {
+            return self.call(Value::Object(c.obj), this, args);
+        }
+        self.call_depth += 1;
+        if self.call_depth > self.max_call_depth {
+            self.call_depth -= 1;
+            return Err(self.throw_range("Maximum call stack size exceeded"));
+        }
+        self.gc_block += 1;
+        let r = self.call_lean_blocked(&c.obj, c.bf.clone(), this, args);
+        self.gc_block -= 1;
+        self.call_depth -= 1;
+        r
+    }
+
+    /// The unwind record `run_frame` makes for a frame that a throw leaves
+    /// (see `run_frame_tiered`), for the function object that ran it.
+    #[cold]
+    #[inline(never)]
+    fn record_callee_unwind(&mut self, func_obj: &JsObject, e: &Value) {
+        let proto = match &func_obj.borrow().internal {
+            Internal::Function(FunctionInner::Bytecode(bf)) => Rc::clone(bf.proto.get()),
+            _ => unreachable!("a bytecode function stays one"),
+        };
+        let pos = self.throw_pos.take();
+        self.record_unwind_frame(e, &proto, pos);
     }
 
     fn call_bytecode(

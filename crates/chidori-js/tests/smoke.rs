@@ -3411,3 +3411,128 @@ fn inlined_call_exits_across_suspension_and_images() {
     let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
     assert_eq!(finish(rt, op, 10), straight);
 }
+
+/// Runs `src` on both tiers, checks the console lines against `want`, and
+/// checks that every op budget up to the program's total leaves both tiers
+/// with the same output, error and remaining budget.
+fn tiers_match_under_every_budget(src: &str, want: &[&str]) {
+    let [stack, reg] = both_tiers(src);
+    let out = run_budgeted(&stack, None);
+    assert_eq!(out, run_budgeted(&reg, None));
+    assert_eq!(out.0, want, "{out:?}");
+    let total = 1_000_000
+        - run_budgeted(&stack, Some(1_000_000))
+            .2
+            .expect("budget installed");
+    for k in 0..=total + 2 {
+        assert_eq!(
+            run_budgeted(&stack, Some(k)),
+            run_budgeted(&reg, Some(k)),
+            "budget {k} diverged"
+        );
+    }
+}
+
+/// Functions called back from natives (array callbacks, sort comparators,
+/// `call`/`apply`, getters) enter a pooled frame directly: throws, stack
+/// text, mutation of the array being walked, recursion, `arguments`,
+/// `this`, generators, async functions, class constructors, bound
+/// functions and proxies behave as through the general entry.
+#[test]
+fn native_callbacks_enter_lean_frames() {
+    let src = r#"
+        var out = [];
+        function boom(x) { if (x === 3) throw new Error("bad " + x); return x * 2; }
+        try { [1, 2, 3, 4].map(boom); } catch (e) { out.push(e.message, String(e.stack).indexOf("boom") >= 0); }
+        try { [5, 3, 1].sort(function cmp(a, b) { if (a === 1 || b === 1) throw new TypeError("cmp"); return a - b; }); }
+        catch (e) { out.push(e.name + ":" + e.message, String(e.stack).indexOf("cmp") >= 0); }
+        var a = [1, 2, 3];
+        a.forEach(function (x, i, arr) { if (i === 0) { arr.push(9); arr[2] = 7; } out.push(x); });
+        out.push(a.join("/"));
+        var b = [1, 2, 3, 4];
+        out.push(b.filter(function (x, i, arr) { arr.pop(); return x % 2; }).join("/"));
+        function fact(n) { return n <= 1 ? 1 : [n].map(function (k) { return k * fact(k - 1); })[0]; }
+        out.push(fact(10));
+        var nested = [[3, 1], [2, 0]].map(function (r) { return r.slice().sort(function (p, q) { return p - q; }).join(""); });
+        out.push(nested.join("|"));
+        out.push([1, 2, 3].reduce(function (acc, x) { return acc + x; }, 10));
+        function withArgs() { return arguments.length + ":" + arguments[0]; }
+        out.push([7].map(withArgs).join(""));
+        out.push([1, 2].map(function (x) { "use strict"; return typeof this; }, undefined).join(","));
+        out.push([1].map(function () { return this.k; }, { k: "kk" })[0]);
+        out.push(Math.max.apply(null, [4, 8, 2]), (function (p, q) { return p + q + this.z; }).call({ z: 1 }, 2, 3));
+        out.push((function (p) { return p + this; }).apply("s", ["t"]));
+        var o = { get g() { return [1, 2].map(function (x) { return x + 1; }).join(""); } };
+        out.push(o.g);
+        var gen = function* () { yield 1; };
+        out.push([gen].map(function (g) { return g().next().value; })[0]);
+        class K { constructor() {} }
+        try { [1].map(K); } catch (e) { out.push(e instanceof TypeError); }
+        var asyncCb = async function (x) { return x; };
+        out.push([1].map(asyncCb)[0] instanceof Promise);
+        var bound = function (x, y) { return this.b + x + y; }.bind({ b: 1 }, 2);
+        out.push([3].map(bound)[0]);
+        var cnt = 0;
+        try { [1, 2, 3].forEach(function (x) { cnt++; if (x === 2) throw x; }); } catch (e) { out.push("thrown " + e + " " + cnt); }
+        out.push([3, 1, 2].sort(function (x, y) { return y - x; }).join(""));
+        out.push(["b", "a", "c"].sort(function (x, y) { return x < y ? -1 : x > y ? 1 : 0; }).join(""));
+        var p = new Proxy(function (x) { return x + 100; }, {});
+        out.push([1].map(p)[0]);
+        var ph = new Proxy(function (x) { return x; }, { apply: function (t, th, args) { return "ap" + args[0]; } });
+        out.push([5].map(ph)[0]);
+        console.log(out.join(" "));
+    "#;
+    tiers_match_under_every_budget(
+        src,
+        &[
+            "bad 3 true TypeError:cmp true 1 2 7 1/2/7/9 1 3628800 13|02 16 3:7 \
+           undefined,undefined kk 8 6 ts 23 1 true true 6 thrown 2 2 321 abc 101 ap5",
+        ],
+    );
+}
+
+/// A throw out of a callback records the same stack text, and recursion
+/// through callbacks reaches the call-depth limit at the same depth.
+#[test]
+fn native_callback_stack_text_and_depth_limit() {
+    let src = r#"
+        function inner(x) { if (x > 1) throw new Error("deep " + x); return x; }
+        function cb(x) { return inner(x); }
+        function outer() { return [1, 2].map(cb); }
+        try { outer(); } catch (e) { console.log(e.stack); }
+        try { [3, 1].sort(function cmpf(a, b) { return inner(a + b); }); } catch (e) { console.log(e.stack); }
+        try { (function viaCall() { return cb.call(null, 5); })(); } catch (e) { console.log(e.stack); }
+    "#;
+    tiers_match_under_every_budget(
+        src,
+        &[
+            "Error: deep 2\n    at inner (2:46)\n    at cb (3:33)\n    at outer (4:35)",
+            "Error: deep 4\n    at inner (2:46)\n    at cmpf (6:56)",
+            "Error: deep 5\n    at inner (2:46)\n    at cb (3:33)\n    at viaCall (7:44)",
+        ],
+    );
+    let src = r#"
+        var d = 0, m = 0;
+        function down(n) { d = n; return [n].map(function (k) { return down(k + 1); }); }
+        try { down(0); } catch (e) { m = d; }
+        var d2 = 0;
+        function cmpdown(n) { d2 = n; return [n, n + 1].sort(function (a, b) { cmpdown(n + 1); return a - b; }); }
+        try { cmpdown(0); } catch (e) {}
+        var d3 = 0;
+        function calldown(n) { d3 = n; return calldown.call(null, n + 1); }
+        try { calldown(0); } catch (e) {}
+        console.log(m, d2, d3);
+    "#
+    .to_string();
+    let got = std::thread::Builder::new()
+        .stack_size(256 << 20)
+        .spawn(move || {
+            let [stack, reg] = both_tiers(&src);
+            (run_budgeted(&stack, None), run_budgeted(&reg, None))
+        })
+        .unwrap()
+        .join()
+        .unwrap();
+    assert_eq!(got.0, got.1);
+    assert_eq!(got.0 .0, ["666 666 999"]);
+}

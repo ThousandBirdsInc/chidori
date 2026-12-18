@@ -886,7 +886,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             if let Some(v) = has_get_elem(vm, &ov, k)? {
@@ -931,7 +931,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             if let Some(v) = has_get_elem(vm, &ov, k)? {
@@ -983,7 +983,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             if let Some(v) = has_get_elem(vm, &ov, k)? {
@@ -1022,7 +1022,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             let v = vm.get_prop(&ov, &elem_key(k))?;
@@ -1054,7 +1054,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             let v = vm.get_prop(&ov, &elem_key(k))?;
@@ -1074,7 +1074,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
     });
     vm.define_method(proto, "findLast", 1, |vm, this, args| {
         let (ov, len, cb, this_arg) = iter_setup(vm, &this, args)?;
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         let mut k = len - 1.0;
         while k >= 0.0 {
             vm.native_tick()?;
@@ -1095,7 +1095,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
     });
     vm.define_method(proto, "findLastIndex", 1, |vm, this, args| {
         let (ov, len, cb, this_arg) = iter_setup(vm, &this, args)?;
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         let mut k = len - 1.0;
         while k >= 0.0 {
             vm.native_tick()?;
@@ -1129,7 +1129,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             if let Some(v) = has_get_elem(vm, &ov, k)? {
@@ -1163,7 +1163,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
             }
             None => {}
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             if let Some(v) = has_get_elem(vm, &ov, k)? {
@@ -1224,7 +1224,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
                 None => {}
             }
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         while k < len {
             vm.native_tick()?;
             if let Some(v) = has_get_elem(vm, &ov, k)? {
@@ -1260,7 +1260,7 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
                 }
             }
         }
-        let mut prep = vm.prepare_kernel_callback(&cb);
+        let mut prep = prepare_cb(vm, &cb);
         let mut acc = acc;
         while k >= 0.0 {
             vm.native_tick()?;
@@ -1785,7 +1785,16 @@ fn merge_sort(vm: &mut Vm, items: &mut [Value], cmp: &Value, has_cmp: bool) -> R
     // malloc/free + refcount churn was a measurable slice of sort-heavy runs.
     let mut aux: Vec<Value> = Vec::with_capacity(items.len() / 2 + 1);
     let n = items.len();
-    merge_sort_range(vm, items, &mut aux, 0, n, cmp, has_cmp, &mut prep)
+    let lean = if has_cmp {
+        vm.prepare_lean_callee(cmp)
+    } else {
+        None
+    };
+    let cmp = SortCmp {
+        cmp,
+        lean: lean.as_ref(),
+    };
+    merge_sort_range(vm, items, &mut aux, 0, n, &cmp, has_cmp, &mut prep)
 }
 
 /// Default-comparator sort of an all-primitive snapshot by precomputed
@@ -1919,7 +1928,7 @@ fn merge_sort_range(
     aux: &mut Vec<Value>,
     lo: usize,
     hi: usize,
-    cmp: &Value,
+    cmp: &SortCmp,
     has_cmp: bool,
     prep: &mut Option<crate::exec::PreparedKernel>,
 ) -> Result<(), Value> {
@@ -1962,11 +1971,18 @@ fn merge_sort_range(
     Ok(())
 }
 
+/// A sort's comparator, and the same looked at once when it is a plain
+/// bytecode function (see [`Vm::prepare_lean_callee`]).
+struct SortCmp<'a> {
+    cmp: &'a Value,
+    lean: Option<&'a crate::exec::LeanCallee>,
+}
+
 fn compare_values(
     vm: &mut Vm,
     a: &Value,
     b: &Value,
-    cmp: &Value,
+    cmp: &SortCmp,
     has_cmp: bool,
     prep: &mut Option<crate::exec::PreparedKernel>,
 ) -> Result<i32, Value> {
@@ -2005,13 +2021,14 @@ fn compare_values(
             }
         }
         // SortCompare with a user comparator: call it, coerce the result via
-        // ToNumber, and treat NaN as 0 (spec). Errors propagate. Owned-args
-        // path: the pooled buffer moves straight into the callee frame instead
-        // of being copied a second time by the slice path's make_frame.
-        let mut argv = vm.take_value_vec();
-        argv.push(a.clone());
-        argv.push(b.clone());
-        let r = vm.call_valuevec(cmp.clone(), Value::Undefined, argv)?;
+        // ToNumber, and treat NaN as 0 (spec). Errors propagate. A plain
+        // comparator binds the two arguments straight into a pooled frame's
+        // registers (`Vm::call`'s lean entry), so they go by slice.
+        let args = [a.clone(), b.clone()];
+        let r = match cmp.lean {
+            Some(c) => vm.call_lean_callee(c, Value::Undefined, &args)?,
+            None => vm.call(cmp.cmp.clone(), Value::Undefined, &args)?,
+        };
         let n = vm.to_number(&r)?;
         Ok(if n < 0.0 {
             -1
@@ -2063,17 +2080,34 @@ fn utf16_cmp(a: &str, b: &str) -> i32 {
 /// on the fast path is unobservable.
 fn call_cb(
     vm: &mut Vm,
-    prep: &mut Option<crate::exec::PreparedKernel>,
+    prep: &mut PreparedCb,
     cb: &Value,
     this_arg: &Value,
     args: &[Value],
 ) -> Result<Value, Value> {
-    if let Some(p) = prep {
+    if let Some(p) = &mut prep.kernel {
         if let Some(r) = vm.exec_prepared_kernel(p, args) {
             return r;
         }
     }
+    if let Some(c) = &prep.lean {
+        return vm.call_lean_callee(c, this_arg.clone(), args);
+    }
     vm.call(cb.clone(), this_arg.clone(), args)
+}
+
+/// An iteration callback looked at once for the whole loop: its function
+/// kernel when it has one, and whether it is a plain bytecode function
+/// (see [`Vm::prepare_lean_callee`]).
+struct PreparedCb {
+    kernel: Option<crate::exec::PreparedKernel>,
+    lean: Option<crate::exec::LeanCallee>,
+}
+
+fn prepare_cb(vm: &mut Vm, cb: &Value) -> PreparedCb {
+    let kernel = vm.prepare_kernel_callback(cb);
+    let lean = vm.prepare_lean_callee(cb);
+    PreparedCb { kernel, lean }
 }
 
 /// Shared prologue for the callback-taking iteration methods (forEach/map/
