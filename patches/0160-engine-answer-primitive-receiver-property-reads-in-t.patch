@@ -1,0 +1,154 @@
+From 1623fba06f0258f9c2702dc8d009135d4f34c98f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 12:32:34 +0000
+Subject: [PATCH] engine: answer primitive-receiver property reads in the
+ register guard
+
+A named read on a string, number or boolean (`str.slice`, `n.toFixed`)
+used to miss the register loop's GetProp guard (which only looked at
+object receivers) and go through `ic_get_prop`, which computes the
+wrapper prototype with `lookup_start` and consults the site's
+polymorphic entries from there. The guard now does the same for a
+primitive receiver: it starts at the realm's String/Number/Boolean
+prototype and asks `first_entry_into`, which stores only a plain-value
+answer.
+
+Soundness: the entries were filled from exactly that start object
+(`Vm::lookup_start` uses the same realm prototypes), and every hit
+re-checks each cached level's shape or dictionary identity plus the
+dictionary epoch and reads the slot's current kind, so mutating
+String.prototype, Object.prototype or installing getters is a miss, not
+a stale value. Getters (which must see the primitive as `this`) are
+never answered here. `str.length` is never stored in the entries (the
+key is not plain), and the ARRAY_LENGTH marker only answers Array
+receivers, so it still reaches `ic_get_prop`'s string-length path. A
+consumed receiver temp is cleared exactly as on the object path.
+
+Console bench (callgrind): Ir 10,078.9M -> 10,048.4M (-0.30%),
+D1mr 72.28M -> 71.96M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 33 +++++++++++++++++
+ crates/chidori-js/tests/smoke.rs | 63 ++++++++++++++++++++++++++++++++
+ 2 files changed, 96 insertions(+)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 3f932bc..10235b5 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7340,6 +7340,39 @@ impl Vm {
+                                         consumed,
+                                     );
+                                 }
++                            } else if let Some(site) = reg.ic.get(*ic as usize) {
++                                // A primitive receiver (`str.slice`,
++                                // `n.toFixed`): its lookup starts at the
++                                // wrapper prototype, and the site's
++                                // polymorphic entries were filled from that
++                                // same start (`Vm::lookup_start`), so they
++                                // are asked here just as `ic_get_prop` would
++                                // ask them. Only a plain value is stored; a
++                                // getter (called with the primitive as
++                                // `this`), `str.length` (never cached in the
++                                // entries) and every miss take the arm below.
++                                let start = match &regs[oi & RM] {
++                                    Value::String(_) => Some(self.realm.string_proto),
++                                    Value::Number(_) => Some(self.realm.number_proto),
++                                    Value::Bool(_) => Some(self.realm.boolean_proto),
++                                    _ => None,
++                                };
++                                if let (Some(start), Some(_)) = (start, site.poly()) {
++                                    let d = *dst as usize & RM;
++                                    let consumed =
++                                        if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
++                                            oi & RM
++                                        } else {
++                                            usize::MAX
++                                        };
++                                    hit = crate::ic::first_entry_into(
++                                        start,
++                                        site,
++                                        &mut regs[..],
++                                        d,
++                                        consumed,
++                                    );
++                                }
+                             }
+                             hit
+                         } => {}
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index a5351b6..4ba65b8 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -4040,3 +4040,66 @@ fn property_storage_round_trip_through_images() {
+     let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
+     assert_eq!(finish(rt, op), straight);
+ }
++
++#[test]
++fn primitive_receiver_reads_follow_wrapper_prototype_changes() {
++    // A property read on a string, number or boolean starts at the wrapper
++    // prototype; the cached answer must track that prototype (and the
++    // chain behind it) as user code changes it.
++    let src = r#"
++        var out = [];
++        function m(s) { return s.slice; }
++        function tf(n) { return n.toFixed; }
++        function q(v) { return v.q; }
++        function len(s) { return s.length; }
++        var orig = String.prototype.slice, ok = 0;
++        for (var r = 0; r < 40; r++) if (m("abc") === orig) ok++;
++        out.push(ok);
++        // Replacing the method: the next read sees the new value.
++        String.prototype.slice = function () { return "patched"; };
++        out.push(m("abc")());
++        // A getter on the prototype: called with the primitive as `this`.
++        Object.defineProperty(String.prototype, "slice", {
++            get: function () { "use strict"; return "get:" + typeof this + ":" + this; },
++            configurable: true
++        });
++        out.push(m("xy"));
++        Object.defineProperty(String.prototype, "slice", {
++            value: orig, writable: true, configurable: true
++        });
++        out.push(m("hello") === orig);
++        // Number.prototype gains a getter after cached reads.
++        var nf = Number.prototype.toFixed, nok = 0;
++        for (var r = 0; r < 40; r++) if (tf(r) === nf) nok++;
++        Object.defineProperty(Number.prototype, "toFixed", {
++            get: function () { return "num:" + this; }, configurable: true
++        });
++        out.push(nok, tf(7));
++        Object.defineProperty(Number.prototype, "toFixed", {
++            value: nf, writable: true, configurable: true
++        });
++        // An absent key, then provided by Object.prototype, then shadowed on
++        // the wrapper prototype, then deleted again.
++        var qs = [];
++        for (var r = 0; r < 30; r++) qs.push(q(r % 2 ? "s" : r));
++        Object.prototype.q = "obj";
++        qs.push(q("s"), q(1), q(true));
++        Boolean.prototype.q = "bool";
++        String.prototype.q = "str";
++        qs.push(q("s"), q(1), q(true));
++        delete String.prototype.q;
++        delete Boolean.prototype.q;
++        delete Object.prototype.q;
++        qs.push(q("s"), q(1), q(true));
++        out.push(qs.slice(-9).join(","));
++        // Mixed primitive and object receivers at one site, and `length`.
++        var ls = [];
++        for (var r = 0; r < 30; r++) ls.push(len(r % 3 ? "abcd" : { length: r }));
++        out.push(ls.slice(-3).join(","), len([1, 2, 3]));
++        console.log(out.join(" "));
++    "#;
++    assert_eq!(
++        console(src),
++        "40 patched get:string:xy true 40 num:7 obj,obj,obj,str,obj,bool,,, 27,4,4 3"
++    );
++}
+-- 
+2.43.0
+
