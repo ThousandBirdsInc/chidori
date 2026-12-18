@@ -167,6 +167,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0158 | Answer polymorphic named reads straight into the destination register | Instructions −0.6%, D1 read misses +0.2% (layout), CPU time −3% |
 | 0159 | Test property storage across size, mode and image boundaries | Tests only |
 | 0160 | Answer primitive-receiver property reads in the register guard | Instructions −0.3%, D1 read misses −0.4% |
+| 0161 | Hint slots hold entry copies, reached from the read line | Instructions −0.0%, D1 read misses −1.7% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
