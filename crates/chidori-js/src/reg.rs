@@ -106,6 +106,31 @@ impl TypeofTag {
     pub fn name(self) -> &'static str {
         TYPEOF_NAMES[self.0 as usize & 7]
     }
+    /// Whether `typeof v` is this tag's name: the same answer as comparing
+    /// `v.type_of()` with [`TypeofTag::name`], read off the value's kind
+    /// rather than by comparing the names' bytes.
+    #[inline]
+    pub fn matches(self, v: &crate::value::Value) -> bool {
+        use crate::value::Value;
+        let t = match v {
+            Value::Undefined | Value::Uninitialized | Value::Hole => 0,
+            Value::Null => 1,
+            Value::Bool(_) => 2,
+            Value::Number(_) => 3,
+            Value::String(_) => 4,
+            Value::Symbol(_) => 5,
+            Value::BigInt(_) => 7,
+            Value::Object(o) => {
+                if o.borrow().is_callable() {
+                    6
+                } else {
+                    1
+                }
+            }
+        };
+        debug_assert_eq!(t == self.0, v.type_of() == self.name());
+        t == self.0
+    }
 }
 
 /// Compiled register program for one function. Stored on

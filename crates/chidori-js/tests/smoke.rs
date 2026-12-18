@@ -3536,3 +3536,45 @@ fn native_callback_stack_text_and_depth_limit() {
     assert_eq!(got.0, got.1);
     assert_eq!(got.0 .0, ["666 666 999"]);
 }
+
+/// `typeof x === "<name>"` in a branch is decided by the value's kind: every
+/// kind of value, callable and revoked proxies, classes, bound functions,
+/// holes and `typeof` names built at run time (concatenated, sliced, with
+/// the same bytes in a different string) answer as the materialized
+/// `typeof` does.
+#[test]
+fn typeof_branch_by_value_kind() {
+    let src = r#"
+        var names = ["undefined", "object", "boolean", "number", "string", "symbol", "function", "bigint"];
+        var vals = [undefined, null, true, 0, -0, NaN, 1.5, "", "s", "\u00e9\u{1F600}", Symbol("y"), 10n,
+            {}, [], [1, , 3][1], function () {}, class {}, (function () {}).bind(null), Math.max,
+            new Proxy({}, {}), new Proxy(function () {}, {}), Proxy.revocable(function () {}, {}).proxy,
+            Object.create(null), new Date(0), /r/, new String("x"), Object(1n), (function () { return arguments; })()];
+        var out = [];
+        for (var i = 0; i < vals.length; i++) {
+            var v = vals[i], s = "";
+            if (typeof v === "undefined") s += "u";
+            if (typeof v === "object") s += "o";
+            if (typeof v === "boolean") s += "b";
+            if (typeof v === "number") s += "n";
+            if (typeof v !== "string") {} else s += "s";
+            if (typeof v === "symbol") s += "y";
+            if (typeof v == "function") s += "f";
+            if (typeof v !== "bigint") {} else s += "g";
+            var dyn = "";
+            for (var j = 0; j < names.length; j++) {
+                var nm = names[j].slice(0, 2) + names[j].slice(2);
+                if (typeof v === nm) dyn += j;
+            }
+            out.push(s + dyn + (typeof v === typeof v ? "" : "!"));
+        }
+        var held = { k: 1 };
+        delete held.k;
+        out.push(typeof held.k === "undefined", typeof missingGlobal === "undefined", typeof "str" + "" === "string");
+        console.log(out.join(" "));
+    "#;
+    tiers_match_under_every_budget(
+        src,
+        &["u0 o1 b2 n3 n3 n3 n3 s4 s4 s4 y5 g7 o1 o1 u0 f6 f6 f6 f6 o1 f6 f6 o1 o1 o1 o1 o1 o1 true true true"],
+    );
+}

@@ -7265,9 +7265,9 @@ impl Vm {
                         target,
                     } => {
                         // Total: `typeof` never throws, and the tag is one of
-                        // the eight statics `Value::type_of` returns, so this
-                        // is content equality of the unmaterialized compare.
-                        if (regs[*src as usize & RM].type_of() == tag.name()) == *br_on_eq {
+                        // the eight names `Value::type_of` returns, so this is
+                        // the unmaterialized compare, decided by value kind.
+                        if tag.matches(&regs[*src as usize & RM]) == *br_on_eq {
                             jump!(*target);
                         }
                     }
