@@ -28,8 +28,9 @@ pub fn install(vm: &mut Vm) {
     vm.install_ctor("Array", &ctor, &proto);
     vm.install_species(&ctor);
 
-    vm.define_method(&ctor, "isArray", 1, |vm, _t, args| {
-        Ok(Value::Bool(spec_is_array(vm, &arg(args, 0))?))
+    vm.define_method(&ctor, "isArray", 1, |vm, _t, args| match args.first() {
+        Some(v) => Ok(Value::Bool(spec_is_array(vm, v)?)),
+        None => Ok(Value::Bool(false)),
     });
     vm.define_method(&ctor, "of", 0, |vm, t, args| {
         // C = this; A = IsConstructor(C) ? Construct(C, «len») : ArrayCreate(len).
@@ -379,7 +380,12 @@ fn install_proto_methods(vm: &mut Vm, proto: &JsObject) {
                     // No user code ran since the guard borrow; the conditions
                     // still hold.
                     if let Internal::Array(arr) = &mut o.borrow_mut().internal {
-                        arr.extend_from_slice(args);
+                        // One argument, the usual call: a plain push, without
+                        // the general slice extend.
+                        match args {
+                            [v] => arr.push(v.clone()),
+                            _ => arr.extend_from_slice(args),
+                        }
                         return Ok(Value::Number(arr.len() as f64));
                     }
                 }

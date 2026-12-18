@@ -2514,6 +2514,25 @@ impl Vm {
         })
     }
 
+    /// `Object.keys` of an ordinary object whose shape has a key plan
+    /// (see [`Vm::enumerable_own_string_keys`]) and whose properties are
+    /// all enumerable, as the values of the array it returns. `None` for
+    /// every other object.
+    pub(crate) fn plain_enumerable_key_values(&self, obj: &JsObject) -> Option<Vec<Value>> {
+        let b = obj.borrow();
+        if !matches!(b.internal, Internal::Ordinary) || !b.all_own_enumerable() {
+            return None;
+        }
+        let plan = b.own_shape()?.forin_plan()?;
+        let mut out = Vec::with_capacity(plan.len());
+        for k in plan.iter() {
+            if let PropertyKey::Str(s) = k {
+                out.push(Value::String(s.clone()));
+            }
+        }
+        Some(out)
+    }
+
     /// Enumerable own string keys (for `Object.keys`, `for-in` own portion).
     pub fn enumerable_own_string_keys(&self, obj: &JsObject) -> Vec<JsString> {
         {

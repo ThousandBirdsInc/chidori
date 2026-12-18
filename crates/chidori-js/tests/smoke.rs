@@ -3578,3 +3578,122 @@ fn typeof_branch_by_value_kind() {
         &["u0 o1 b2 n3 n3 n3 n3 s4 s4 s4 y5 g7 o1 o1 u0 f6 f6 f6 f6 o1 f6 f6 o1 o1 o1 o1 o1 o1 true true true"],
     );
 }
+
+/// `Object.keys` of an ordinary object reads its shape's key list: objects
+/// whose keys change (added, deleted, re-added, integer-like, symbols,
+/// non-enumerable), getters, proxies, arrays, primitives and dictionary
+/// objects list the same keys; `Object.is`, `Array.isArray` and `String`
+/// answer as before.
+#[test]
+fn object_keys_and_small_natives() {
+    let src = r#"
+        var out = [];
+        function k(o) { return Object.keys(o).join(","); }
+        function Pt(x, y) { this.x = x; this.y = y; }
+        var a = new Pt(1, 2), b = new Pt(3, 4);
+        out.push(k(a), k(b));
+        b.z = 5; out.push(k(a), k(b));
+        delete a.x; out.push(k(a), k(new Pt(0, 0)));
+        var r = { b: 1, a: 2 }; out.push(k(r));
+        delete r.b; r.b = 3; out.push(k(r));
+        var n = { x: 1, 2: "two", 1: "one" }; out.push(k(n));
+        var n2 = { x: 1 }; n2[0] = 0; out.push(k(n2));
+        var s = { p: 1 }; s[Symbol("q")] = 2; s.t = 3; out.push(k(s));
+        var ne = { u: 1, v: 2 }; Object.defineProperty(ne, "h", { value: 3, enumerable: false }); out.push(k(ne));
+        Object.defineProperty(ne, "u", { enumerable: false }); out.push(k(ne));
+        var g = { get gg() { return 1; }, w: 2 }; out.push(k(g));
+        var px = new Proxy({ m: 1, n: 2 }, { ownKeys: function () { return ["n", "m", "zz"]; } }); out.push(k(px));
+        var px2 = new Proxy({ m: 1 }, {}); out.push(k(px2));
+        out.push(k([1, , 3]), k("ab"), k(5), k(function () {}));
+        try { Object.keys(null); } catch (e) { out.push(e instanceof TypeError); }
+        try { Object.keys(); } catch (e) { out.push(e instanceof TypeError); }
+        var frozen = Object.freeze({ f1: 1, f2: 2 }); out.push(k(frozen));
+        var proto = Object.create({ inh: 1 }); proto.own = 2; out.push(k(proto));
+        var arr1 = Object.keys({ q: 1 }); arr1.push("x"); out.push(arr1.join(","), k({ q: 1 }));
+        var many = {}; for (var i = 0; i < 40; i++) many["k" + i] = i; out.push(Object.keys(many).length);
+        for (var i = 0; i < 30; i++) delete many["k" + i]; out.push(k(many));
+        var cls = new (class { constructor() { this.c1 = 1; } m() {} })(); out.push(k(cls));
+        out.push(k(Object.create(null)));
+        var e = new Error("m"); out.push(k(e));
+        out.push(Object.is(NaN, NaN), Object.is(0, -0), Object.is(-0, -0), Object.is("a", "a"), Object.is(a, a), Object.is(a, b), Object.is(), Object.is(undefined), Object.is(null, undefined), Object.is(1n, 1n));
+        out.push(Array.isArray([]), Array.isArray(), Array.isArray({}), Array.isArray(new Proxy([], {})), Array.isArray("x"));
+        var rv = Proxy.revocable([], {}); rv.revoke();
+        try { Array.isArray(rv.proxy); } catch (e) { out.push(e instanceof TypeError); }
+        out.push(String(), String(1), String(Symbol("d")), String({ toString: function () { return "ts"; } }), String(null));
+        var seen = [];
+        for (var i = 0; i < 6; i++) { var o = { a: 1, b: 2 }; if (i === 2) o.c = 3; if (i === 3) delete o.a; if (i === 4) o[5] = 1; if (i === 5) Object.defineProperty(o, "b", { enumerable: false }); seen.push(k(o)); }
+        out.push(seen.join(";"));
+        console.log(out.join(" | "));
+    "#;
+    tiers_match_under_every_budget(
+        src,
+        &[concat!(
+            "x,y | x,y | x,y | x,y,z | y | x,y | b,a | a,b | 1,2,x | 0,x | p,t",
+            " | u,v | v | gg,w | n,m | m | 0,2 | 0,1 |  |  | true | true | f1,f2",
+            " | own | q,x | q | 40 | k30,k31,k32,k33,k34,k35,k36,k37,k38,k39 | c1",
+            " |  |  | true | false | true | true | true | false | true | true",
+            " | false | true | true | false | false | true | false | true |  | 1",
+            " | Symbol(d) | ts | null | a,b;a,b;a,b,c;b;5,a,b;a",
+        )],
+    );
+}
+
+/// `push` appends in place only where nothing on the prototype chain can
+/// see the new index: setters and index keys on `Array.prototype` or
+/// `Object.prototype`, an exotic prototype, frozen or non-extensible
+/// arrays, holes, several arguments and proxies behave as the generic
+/// path does. `toUpperCase`/`toLowerCase` of ASCII strings (already in
+/// case, mixed, long, empty, built by concatenation) match the general
+/// mapping, as do non-ASCII strings and non-string receivers.
+#[test]
+fn array_push_and_ascii_case() {
+    let src = r#"
+        var out = [];
+        var a = [];
+        for (var i = 0; i < 20; i++) a.push(i);
+        out.push(a.length, a.push(), a.push(1, 2, 3), a.slice(-4).join(","));
+        var h = [1, , 3]; h.push(4); out.push(h.length, 1 in h, h.join("/"));
+        var seen = [];
+        Object.defineProperty(Array.prototype, "3", { set: function (v) { seen.push("set " + v); }, configurable: true });
+        var b = [0, 1, 2]; b.push(9); out.push(b.length, b.hasOwnProperty(3), seen.join(";"));
+        delete Array.prototype[3];
+        var c = [0, 1, 2]; c.push(9); out.push(c.length, c[3]);
+        Object.prototype[1] = "proto";
+        var d = [7]; d.push(8); out.push(d.join(","), d.hasOwnProperty(1));
+        Object.defineProperty(Object.prototype, "2", { get: function () { return "g"; }, set: function (v) { seen.push("oset " + v); }, configurable: true });
+        var e = [7, 8]; e.push(5); out.push(e.length, e.hasOwnProperty(2), seen.join(";"));
+        delete Object.prototype[1]; delete Object.prototype[2];
+        var f = Object.freeze([1]);
+        try { f.push(2); } catch (err) { out.push(err instanceof TypeError, f.length); }
+        var g = Object.preventExtensions([1]);
+        try { g.push(2); } catch (err) { out.push(err instanceof TypeError, g.length); }
+        var pr = new Proxy([], { set: function (t, k, v) { seen.push("p" + String(k)); t[k] = v; return true; } });
+        pr.push("x"); out.push(pr.length, seen.slice(-2).join(";"));
+        var sub = Object.create(new Proxy([], {})); out.push(Array.prototype.push.call(sub, 1));
+        var ol = { length: 2 }; Array.prototype.push.call(ol, "q"); out.push(ol.length, ol[2]);
+        var fp = []; Object.setPrototypeOf(fp, new Proxy(Array.prototype, { set: function (t, k, v, r) { seen.push("ps" + String(k)); return Reflect.set(t, k, v, r); } }));
+        fp.push(4); out.push(fp.length, seen[seen.length - 1]);
+        var lenw = [1, 2]; Object.defineProperty(lenw, "length", { writable: false });
+        try { lenw.push(3); } catch (err) { out.push(err instanceof TypeError, lenw.length); }
+        var strs = ["abc", "ABC", "aBc-Z9", "", "already upper TEXT", "x".repeat(70) + "Y", "\u00e9t\u00e9", "stra\u00dfe", "\u0130I", "a" + "B"];
+        var cs = [];
+        for (var j = 0; j < strs.length; j++) cs.push(strs[j].toUpperCase() + "|" + strs[j].toLowerCase());
+        out.push(cs.join(" "));
+        out.push(String.prototype.toUpperCase.call(12), String.prototype.toLowerCase.call(true), new String("Ab").toUpperCase());
+        try { String.prototype.toUpperCase.call(null); } catch (err) { out.push(err instanceof TypeError); }
+        var lo = "keep"; out.push(lo.toLowerCase() === lo, lo.toUpperCase().length);
+        console.log(out.join(" "));
+    "#;
+    tiers_match_under_every_budget(
+        src,
+        &[concat!(
+            "20 20 23 19,1,2,3 4 false 1//3/4 4 false set 9 4 9 7,8 true 3 false set 9;oset 5",
+            " true 1 true 1 1 p0;plength 1 3 q 1 ps0 true 2 ABC|abc ABC|abc ABC-Z9|abc-z9 |",
+            " ALREADY UPPER TEXT|already upper text",
+            " XXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXXY",
+            "|xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxy",
+            " \u{c9}T\u{c9}|\u{e9}t\u{e9} STRASSE|stra\u{df}e \u{130}I|i\u{307}i AB|ab",
+            " 12 true AB true true 4",
+        )],
+    );
+}

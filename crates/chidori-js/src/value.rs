@@ -1739,7 +1739,27 @@ fn fmt_index(idx: u32, buf: &mut [u8; 10]) -> &str {
 /// (which may be an accessor or non-writable) can intercept or veto the
 /// write. The hot dense-array write fast paths call this before creating;
 /// anything else declines to the generic path.
+#[inline]
 pub fn protos_allow_index_create(proto: Option<JsObject>, idx: u32, count: u32) -> bool {
+    // The usual chain has no index-keyed own property on any level: that
+    // is answered by the flags alone, in line. A level with index keys (or
+    // an exotic one) takes the probing walk.
+    let mut cur = proto;
+    while let Some(p) = cur {
+        let b = p.borrow();
+        if !matches!(b.internal, Internal::Ordinary | Internal::Array(_)) || b.has_idx_keys() {
+            drop(b);
+            return protos_allow_index_create_probing(proto, idx, count);
+        }
+        cur = b.proto;
+    }
+    true
+}
+
+/// [`protos_allow_index_create`] for a chain with an exotic level or one
+/// that carries index keys.
+#[inline(never)]
+fn protos_allow_index_create_probing(proto: Option<JsObject>, idx: u32, count: u32) -> bool {
     // The index is stack-formatted LAZILY, on the first level that actually
     // carries index keys: the overwhelmingly common chain (`Array.prototype`
     // → `Object.prototype`, neither with a reified index) answers from the

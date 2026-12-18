@@ -1044,6 +1044,13 @@ fn install_object(vm: &mut Vm) {
     vm.install_ctor("Object", &ctor, &proto);
 
     vm.define_method(&ctor, "keys", 1, |vm, _t, args| {
+        // An ordinary object whose shape lists its keys in order: the
+        // keys go straight into the new array's elements.
+        if let Some(Value::Object(o)) = args.first() {
+            if let Some(keys) = vm.plain_enumerable_key_values(o) {
+                return Ok(Value::Object(vm.new_array(keys)));
+            }
+        }
         let o = vm.to_object(&arg(args, 0))?;
         let keys: Vec<Value> = enumerable_own_strings_dyn(vm, &o)?
             .into_iter()
@@ -1317,7 +1324,10 @@ fn install_object(vm: &mut Vm) {
         Ok(Value::Object(obj))
     });
     vm.define_method(&ctor, "is", 2, |_vm, _t, args| {
-        Ok(Value::Bool(same_value(&arg(args, 0), &arg(args, 1))))
+        let undef = Value::Undefined;
+        let a = args.first().unwrap_or(&undef);
+        let b = args.get(1).unwrap_or(&undef);
+        Ok(Value::Bool(same_value(a, b)))
     });
 }
 

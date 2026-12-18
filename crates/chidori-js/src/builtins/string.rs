@@ -235,6 +235,43 @@ fn units_of(vm: &mut Vm, v: &Value) -> Result<Vec<u16>, Value> {
     Ok(vm.to_js_string(v)?.to_utf16_vec())
 }
 
+/// `toUpperCase` (`upper`) or `toLowerCase` of a primitive ASCII string,
+/// where case mapping is byte for byte: the string itself when it has no
+/// letter to map, else the mapped copy. `None` for any other receiver.
+fn ascii_case(this: &Value, upper: bool) -> Option<Value> {
+    let Value::String(s) = this else {
+        return None;
+    };
+    let b = s.ascii_bytes()?;
+    let maps = |c: &u8| {
+        if upper {
+            c.is_ascii_lowercase()
+        } else {
+            c.is_ascii_uppercase()
+        }
+    };
+    let Some(first) = b.iter().position(maps) else {
+        return Some(this.clone());
+    };
+    // A short string is mapped on the stack, with no buffer to free.
+    let mut stack = [0u8; 64];
+    let mut heap = Vec::new();
+    let out: &mut [u8] = if b.len() <= stack.len() {
+        let out = &mut stack[..b.len()];
+        out.copy_from_slice(b);
+        out
+    } else {
+        heap.extend_from_slice(b);
+        &mut heap
+    };
+    if upper {
+        out[first..].make_ascii_uppercase()
+    } else {
+        out[first..].make_ascii_lowercase()
+    }
+    Some(Value::str(std::str::from_utf8(out).ok()?))
+}
+
 /// The receiver and the search string of a search method as bytes, when both
 /// are primitive strings made of ASCII only: a byte offset is then a code
 /// unit offset, so the search runs on the strings where they are, with no
@@ -591,9 +628,15 @@ fn install_proto(vm: &mut Vm, proto: &JsObject) {
         })
     });
     vm.define_method(proto, "toUpperCase", 0, |vm, this, _a| {
+        if let Some(v) = ascii_case(&this, true) {
+            return Ok(v);
+        }
         Ok(Value::str(str_this(vm, &this)?.to_uppercase()))
     });
     vm.define_method(proto, "toLowerCase", 0, |vm, this, _a| {
+        if let Some(v) = ascii_case(&this, false) {
+            return Ok(v);
+        }
         Ok(Value::str(str_this(vm, &this)?.to_lowercase()))
     });
     vm.define_method(proto, "toLocaleUpperCase", 0, |vm, this, _a| {
