@@ -1,0 +1,487 @@
+From f07a161acdc13cb28efeeedfa8c7cb9e3f05018b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 19:40:30 +0000
+Subject: [PATCH] engine: cut calls from the cached property-write path
+
+Named writes that a site's write entries answer (`ic::set_lookup`, and
+the keyed-add cache) now do the common case with no call that anything
+stays live across, so `set_lookup` saves two registers instead of six on
+every write, and the write entry that answers is moved to the front.
+
+- `set_lookup` checks only the first write entry. A receiver it does not
+  apply to goes to `set_lookup_later` (a tail call), which finds the
+  later entry that does and swaps it into `set0`, so a site that writes
+  to one receiver kind for a while answers from its first entry. Every
+  entry is still checked in full (`set_entry_ok`: receiver shape, the
+  prototype it was recorded against, the dictionary epoch) before it is
+  used, wherever it sits in the list; `set0` stays `None` exactly when
+  there are no entries.
+- An overwrite (`own_put_cached`) and an add (`own_append_quick`) take a
+  value that clones inline (`Value::clone_inline`: handles, numbers,
+  booleans, null/undefined, inline strings and plain heap strings);
+  others take an out-of-line clone. The add takes the quick path only
+  when the object is extensible, not watched by a chain cache, already
+  keeps its properties in the slot buffer and has room for one more:
+  the same conditions under which `push_slot` stores in place.
+  Everything else goes to `own_append_at_from`, which is
+  `own_append_cached` with the `from` check already made by the caller.
+  Frozen, sealed and non-extensible receivers still fail the add (no
+  write), so sloppy code ignores and strict code throws as before;
+  setters, read-only properties and proxies on the chain are still
+  covered by the prototype identity and epoch checks.
+- Shape lifetime: the old shape the object drops on an add is released
+  only after the write-entry borrow is let go, and the entry (or, for
+  keyed adds, the `KeyedAdd`) still holds a count of it, so the release
+  never frees it.
+
+Console bench (callgrind): Ir 10,049.5M -> 10,013.5M (-36.1M, -0.36%),
+D1mr 70.95M -> 70.35M. (An otherwise identical build laid out
+differently measured -41.0M / -1.06M D1mr: the rest of the spread is the
+address-hashed keyed-add and string-find tables.)
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/ic.rs      | 100 +++++++++++++++++------
+ crates/chidori-js/src/value.rs   | 132 +++++++++++++++++++++++++++++++
+ crates/chidori-js/tests/smoke.rs | 132 +++++++++++++++++++++++++++++++
+ 3 files changed, 341 insertions(+), 23 deletions(-)
+
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 6981420..b8a9617 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -467,10 +467,18 @@ fn set_entry_ok(e: &SetIc, shape: &Rc<crate::shape::Shape>, proto: Option<JsObje
+ 
+ /// Consult the write entries of a site for a plain-object receiver (already
+ /// mutably borrowed as `b`). `true` means the write was performed.
+-#[inline]
++///
++/// The usual write, which the site's first entry answers with a value that
++/// needs no out-of-line clone, is done here with no call that anything
++/// stays live across (the only ones left release what the write replaced,
++/// as the last step), so the function saves few registers. The rest of
++/// the first entry's writes are finished out of line, and a receiver the
++/// first entry does not apply to goes to [`set_lookup_later`], each called
++/// in tail position.
++#[inline(never)]
+ pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bool {
+     let sets = cold.sets.borrow();
+-    let Some(first) = &sets.set0 else {
++    let Some(e) = &sets.set0 else {
+         return false;
+     };
+     let Some(shape) = b.own_shape() else {
+@@ -478,29 +486,59 @@ pub(crate) fn set_lookup(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bo
+     };
+     // Entries that share `from` differ in the prototype they were recorded
+     // against (one constructor body run for several classes).
+-    let proto = b.proto;
+-    let e = if set_entry_ok(first, shape, proto) {
+-        first
+-    } else {
+-        match later_set_entry(&sets.more, shape, proto) {
+-            Some(e) => e,
+-            None => return false,
+-        }
+-    };
++    if !set_entry_ok(e, shape, b.proto) {
++        drop(sets);
++        return set_lookup_later(b, cold, value);
++    }
+     match &e.kind {
+         SetIcKind::Own(slot) => {
+             // The entry was recorded for a writable data property, and
+             // `from` (the object's shape) fixes the attributes.
+-            if let Some(PropertyKind::Data { value: cell }) =
+-                b.own_shaped_kind_at_mut(*slot as usize)
+-            {
+-                *cell = value.clone();
++            let slot = *slot as usize;
++            drop(sets);
++            b.own_put_cached(slot, value)
++        }
++        SetIcKind::Add { to, .. } => {
++            // `e.from` is the receiver's shape (checked above), which is
++            // what both appends require of their caller.
++            if let Some(old) = b.own_append_quick(to, value) {
++                drop(sets);
++                // `e.from` still holds a count of the old shape, so this
++                // only lowers it.
++                drop(old);
+                 return true;
+             }
+-            false
++            let to = to.clone();
++            drop(sets);
++            b.own_append_at_from(to, value)
++        }
++    }
++}
++
++/// [`set_lookup`] for a receiver its first write entry does not apply to:
++/// the later entries, the one that applies moved to the front.
++#[inline(never)]
++fn set_lookup_later(b: &mut ObjectData, cold: &IcCold, value: &Value) -> bool {
++    let mut sets = cold.sets.borrow_mut();
++    let Some(shape) = b.own_shape() else {
++        return false;
++    };
++    if !later_set_entry(&mut sets, shape, b.proto) {
++        return false;
++    }
++    let Some(e) = &sets.set0 else {
++        return false;
++    };
++    match &e.kind {
++        SetIcKind::Own(slot) => {
++            let slot = *slot as usize;
++            drop(sets);
++            b.own_put_cached(slot, value)
+         }
+         SetIcKind::Add { to, .. } => {
+-            b.extensible && b.own_append_cached(&e.from, to, value.clone()).is_ok()
++            let to = to.clone();
++            drop(sets);
++            b.own_append_at_from(to, value)
+         }
+     }
+ }
+@@ -521,14 +559,23 @@ pub(crate) fn mono_add(b: &mut ObjectData, ic: &IcEntry, value: &Value) -> bool
+     }
+ }
+ 
+-/// The write entry after the first that applies, for [`set_lookup`].
++/// For [`set_lookup`]: find the write entry after the first that applies,
++/// and swap it with the first, so that a site that writes to one kind of
++/// receiver for a while answers from its first entry, without reading the
++/// list. `false` when none applies.
+ #[inline(never)]
+-fn later_set_entry<'a>(
+-    more: &'a [SetIc],
++fn later_set_entry(
++    sets: &mut crate::bytecode::SetExt,
+     shape: &Rc<crate::shape::Shape>,
+     proto: Option<JsObject>,
+-) -> Option<&'a SetIc> {
+-    more.iter().find(|e| set_entry_ok(e, shape, proto))
++) -> bool {
++    let Some(i) = sets.more.iter().position(|e| set_entry_ok(e, shape, proto)) else {
++        return false;
++    };
++    if let Some(first) = &mut sets.set0 {
++        std::mem::swap(first, &mut sets.more[i]);
++    }
++    true
+ }
+ 
+ /// A cached property-ADDING write through a computed string key
+@@ -963,7 +1010,14 @@ impl Vm {
+             && e.key == *name
+             && e.epoch == dict_epoch()
+             && same_proto(e.proto, b.proto)
+-            && b.own_append_cached(&e.from, &e.to, value.clone()).is_ok()
++            && match b.own_append_quick(&e.to, value) {
++                // The entry still holds a count of the old shape (`e.from`).
++                Some(old) => {
++                    drop(old);
++                    true
++                }
++                None => b.own_append_cached(&e.from, &e.to, value.clone()).is_ok(),
++            }
+     }
+ 
+     /// The miss path of [`Vm::keyed_add`]: perform the ordinary `[[Set]]`,
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 2171e37..129e482 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1299,6 +1299,54 @@ impl Value {
+         }
+     }
+ 
++    /// A clone that never calls out of line: objects, numbers, booleans,
++    /// `null`, `undefined` and the two common string forms (inline, and a
++    /// plain heap string's count bump); `None` for the rest, whose callers
++    /// take their general path.
++    #[cfg_attr(not(debug_assertions), inline(always))]
++    pub(crate) fn clone_inline(&self) -> Option<Value> {
++        // As in [`Value::clone`], the hint only chooses which `match` runs.
++        #[cfg(not(feature = "jit"))]
++        {
++            let hint = self.kind_hint();
++            if hint < 3 {
++                match self {
++                    Value::Object(o) => return Some(Value::Object(*o)),
++                    Value::Number(n) => return Some(Value::Number(*n)),
++                    Value::Bool(b) => return Some(Value::Bool(*b)),
++                    _ => {}
++                }
++            } else if hint < 7 {
++                match self {
++                    Value::Null => return Some(Value::Null),
++                    Value::Undefined => return Some(Value::Undefined),
++                    Value::Hole => return Some(Value::Hole),
++                    Value::Uninitialized => return Some(Value::Uninitialized),
++                    _ => {}
++                }
++            }
++        }
++        match self {
++            Value::String(JsString(Repr::Inline { meta, buf })) => {
++                Some(Value::String(JsString(Repr::Inline {
++                    meta: *meta,
++                    buf: *buf,
++                })))
++            }
++            Value::String(JsString(Repr::Utf8(h))) => {
++                Some(Value::String(JsString(Repr::Utf8(Rc::clone(h)))))
++            }
++            Value::Object(o) => Some(Value::Object(*o)),
++            Value::Number(n) => Some(Value::Number(*n)),
++            Value::Bool(b) => Some(Value::Bool(*b)),
++            Value::Null => Some(Value::Null),
++            Value::Undefined => Some(Value::Undefined),
++            Value::Hole => Some(Value::Hole),
++            Value::Uninitialized => Some(Value::Uninitialized),
++            Value::Symbol(_) | Value::BigInt(_) | Value::String(_) => None,
++        }
++    }
++
+     /// Whether this is one of the kinds that can own a reference count: a
+     /// string, a symbol or a bigint. One compare of the tag against a
+     /// constant, in place, which is what a register write can afford;
+@@ -2895,6 +2943,90 @@ impl ObjectData {
+         }
+     }
+ 
++    /// [`Self::own_append_cached`] for the case that makes no call: the
++    /// object is extensible, not watched by a chain cache, already has its
++    /// properties in the slot buffer and room there for one more, and
++    /// `value` clones inline ([`Value::clone_inline`]). The CALLER must
++    /// have checked that the object's shape is the transition's `from`.
++    /// Returns the old shape, for the caller to let go of once nothing
++    /// else is left to do; `None` (and nothing done) otherwise.
++    #[inline]
++    pub(crate) fn own_append_quick(
++        &mut self,
++        to: &Rc<crate::shape::Shape>,
++        value: &Value,
++    ) -> Option<Rc<crate::shape::Shape>> {
++        if !self.extensible || self.ic_watched || self.one_inline {
++            return None;
++        }
++        let PropStorage::Shaped { shape, slots } = &mut self.props else {
++            return None;
++        };
++        if slots.len() >= slots.capacity() {
++            return None;
++        }
++        let v = value.clone_inline()?;
++        let reach = shape.note_step(to);
++        let old = std::mem::replace(shape, to.clone());
++        // The checks above are `push_slot`'s own: it stores in place.
++        self.push_slot(PropertyKind::Data { value: v }, reach, true);
++        Some(old)
++    }
++
++    /// [`Self::own_append_cached`] when the CALLER has checked that the
++    /// object's shape is the transition's `from`, taking `to` by value:
++    /// `false` (nothing done) for a non-extensible object.
++    #[inline(never)]
++    pub(crate) fn own_append_at_from(
++        &mut self,
++        to: Rc<crate::shape::Shape>,
++        value: &Value,
++    ) -> bool {
++        if !self.extensible {
++            return false;
++        }
++        let PropStorage::Shaped { shape, .. } = &mut self.props else {
++            return false;
++        };
++        let reach = shape.note_step(&to);
++        *shape = to;
++        if self.ic_watched {
++            bump_dict_epoch();
++        }
++        self.push_slot(
++            PropertyKind::Data {
++                value: value.clone(),
++            },
++            reach,
++            true,
++        );
++        true
++    }
++
++    /// Overwrite the data value at slot `i` of a shaped object; `false`
++    /// (and nothing done) when the slot is not a data property. The caller
++    /// has checked the shape, as for [`Self::own_shaped_kind_at_mut`]. A
++    /// value that clones inline is stored with no call (one that releases
++    /// the old value comes last); any other is [`Self::own_put_slow`]'s.
++    #[inline(always)]
++    pub(crate) fn own_put_cached(&mut self, i: usize, value: &Value) -> bool {
++        let Some(PropertyKind::Data { value: cell }) = self.own_shaped_kind_at_mut(i) else {
++            return false;
++        };
++        let Some(v) = value.clone_inline() else {
++            return Self::own_put_slow(cell, value);
++        };
++        Value::put(cell, v);
++        true
++    }
++
++    /// [`Self::own_put_cached`] for a value whose clone is out of line.
++    #[inline(never)]
++    fn own_put_slow(cell: &mut Value, value: &Value) -> bool {
++        *cell = value.clone();
++        true
++    }
++
+     /// Append a default data property by a CACHED shape transition: valid
+     /// only when the object is currently at `from`, and `to` is `from` plus
+     /// the key being added (the caller's cache established both). Returns
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index d967f69..97969e4 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -4171,3 +4171,135 @@ fn hinted_read_sites_revalidate_copied_entries() {
+         [first, changed, moved, objp, moved, "4100", moved].join("\n")
+     );
+ }
++
++#[test]
++fn reordered_write_entries_keep_their_checks() {
++    // One property-adding site sees several receiver kinds, in runs and
++    // interleaved, so its write entries trade places; each entry must still
++    // only apply to its own shape and prototype, and changes to a chain or
++    // to the receiver after caching must still be honoured.
++    let src = r#"
++        "use strict";
++        function put(o, v) { o.x = v; return o; }
++        var A = { a: 1 }, B = { b: 1 }, C = { c: 1 };
++        function make(p, k) { var o = Object.create(p); o["k" + k] = k; return o; }
++        var out = [], n = 0;
++        for (var r = 0; r < 30; r++) {
++            var p = r < 10 ? A : r < 20 ? B : [A, B, C][r % 3];
++            var o = put(make(p, r % 4), r);
++            if (o.x === r && Object.keys(o).length === 2) n++;
++        }
++        out.push(n);
++        // A setter appears on one prototype: writes through it call it.
++        var seen = [];
++        Object.defineProperty(B, "x", {
++            set: function (v) { seen.push(v); }, configurable: true
++        });
++        var ob = put(make(B, 1), 7), oa = put(make(A, 1), 8);
++        out.push(seen.join(","), Object.keys(ob).length, oa.x);
++        // A read-only data property on another prototype: strict TypeError.
++        Object.defineProperty(C, "x", { value: "ro", writable: false });
++        try { put(make(C, 2), 9); out.push("no error"); }
++        catch (e) { out.push(e instanceof TypeError); }
++        // Non-extensible and frozen receivers of a cached shape.
++        var ne = Object.preventExtensions(make(A, 3));
++        try { put(ne, 1); out.push("added"); } catch (e) { out.push("ne " + (e instanceof TypeError)); }
++        var fr = make(A, 0); fr.x = 5; Object.freeze(fr);
++        try { put(fr, 6); out.push("wrote"); } catch (e) { out.push("fr " + fr.x); }
++        // A proxy prototype sees the write as a [[Set]] trap.
++        var trapped = [];
++        var px = new Proxy({}, { set: function (t, k, v, r) { trapped.push(k + "=" + v); return true; } });
++        put(make(px, 1), 3);
++        out.push(trapped.join(","));
++        // And the plain receivers still take the cached add.
++        var ok = 0;
++        for (var r = 0; r < 12; r++) {
++            var o2 = put(make(A, r % 4), r);
++            if (o2.x === r && o2.hasOwnProperty("x")) ok++;
++        }
++        out.push(ok);
++        console.log(out.join(" "));
++    "#;
++    assert_eq!(console(src), "30 7 1 8 true ne true fr 5 k1=1,x=3 12");
++}
++
++#[test]
++fn cached_writes_of_every_value_kind() {
++    // A site's cached overwrite and cached add store each kind of value
++    // (some clone in place, some out of line) and release what they replace;
++    // the objects then read back exactly what was written.
++    let src = r#"
++        "use strict";
++        function Box(v) { this.a = 0; this.b = 0; this.c = v; }
++        function set(o, v) { o.a = v; return o; }
++        function show(v) {
++            if (typeof v === "symbol") return "sym:" + v.description;
++            if (typeof v === "bigint") return v + "n";
++            if (typeof v === "object" && v !== null) return "obj:" + v.z;
++            if (typeof v === "string" && v.length > 20) return "long:" + v.length;
++            return String(v);
++        }
++        var heap = "h".repeat(40);
++        var vals = [1, 2.5, true, null, undefined, "s", heap, Symbol.for("k"), 10n, {z: 1}, heap + "!"];
++        var out;
++        for (var r = 0; r < 3; r++) {
++            out = [];
++            for (var i = 0; i < vals.length; i++) {
++                var o = new Box(vals[i]);
++                set(o, vals[(i + 1) % vals.length]);
++                set(o, vals[(i + 2) % vals.length]);
++                out.push(show(o.a) + "|" + show(o.c));
++            }
++        }
++        heap = null; vals = null;
++        console.log(out.join(","));
++    "#;
++    assert_eq!(
++        console(src),
++        "true|1,null|2.5,undefined|true,s|null,long:40|undefined,sym:k|s,\
++         10n|long:40,obj:1|sym:k,long:41|10n,1|obj:1,2.5|long:41"
++    );
++}
++
++#[test]
++fn cached_adds_respect_receiver_state() {
++    // A constructor's cached adds, then receivers of the same shape that can
++    // no longer take the add, and a prototype that later gains a setter or a
++    // read-only property.
++    let src = r#"
++        function P() { this.a = 1; this.b = 2; this.c = 3; }
++        var out = [];
++        for (var i = 0; i < 5; i++) new P();
++        // Sloppy writes to non-extensible / sealed / frozen receivers of the
++        // cached shape fail silently.
++        function addD(o) { o.d = "x" + "y".repeat(3); return o; }
++        for (var i = 0; i < 4; i++) addD(new P());
++        var ne = Object.preventExtensions(new P());
++        addD(ne);
++        out.push("d" in ne);
++        var fr = Object.freeze(new P());
++        addD(fr);
++        out.push("d" in fr);
++        // In strict code they throw.
++        function addS(o) { "use strict"; o.d = 1; }
++        for (var i = 0; i < 4; i++) addS(new P());
++        try { addS(Object.seal(new P())); out.push("no"); } catch (e) { out.push(e.constructor.name); }
++        // A setter appearing on the prototype is called by the cached add.
++        var calls = 0;
++        Object.defineProperty(P.prototype, "d", { set: function (v) { calls++; }, configurable: true });
++        var q = addD(new P());
++        out.push(calls, q.hasOwnProperty("d"));
++        delete P.prototype.d;
++        var r = addD(new P());
++        out.push(r.d, r.hasOwnProperty("d"));
++        // A read-only inherited property blocks the add.
++        Object.defineProperty(P.prototype, "d", { value: 7, writable: false, configurable: true });
++        var s = addD(new P());
++        out.push(s.d, s.hasOwnProperty("d"));
++        console.log(out.join(" "));
++    "#;
++    assert_eq!(
++        console(src),
++        "false false TypeError 1 false xyyy true 7 false"
++    );
++}
+-- 
+2.43.0
+
