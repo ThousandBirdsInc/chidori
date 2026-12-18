@@ -72,7 +72,7 @@
 //!   clause's error path) is not copied: its first op becomes a jump to the
 //!   original call, which then runs the whole call from the start — nothing
 //!   done so far was observable.
-//! * A call inside a copy is expanded in turn by the next round (two in
+//! * A call inside a copy is expanded in turn by the next round (three in
 //!   all): its copy goes above the enclosing copy's registers, and its
 //!   site's call position is the enclosing copy's mark, so a throw there
 //!   leaves both copies (each adds its frame to the trace). No function
@@ -82,8 +82,11 @@
 //!   `COUNTING`), so the call charges exactly what it always did; the copy's
 //!   ops carry no units.
 
-use std::collections::HashMap;
+use std::collections::HashMap as StdHashMap;
 use std::rc::Rc;
+
+/// The pass's maps are keyed by addresses and small indices.
+type HashMap<K, V> = StdHashMap<K, V, std::hash::BuildHasherDefault<crate::fxhash::FxHasher>>;
 
 use crate::bytecode::{CmpOp, Const, FuncKind, FuncProto, Op, UpvalueSource};
 use crate::reg::{
@@ -131,6 +134,13 @@ struct Level {
     /// The function's upvalue descriptors (relative to its parent level),
     /// with those the rewrite adds (written back once it is done).
     upvalues: Vec<UpvalueSource>,
+    decls: Rc<Decls>,
+}
+
+/// The function declarations worth copying a function's scope holds (the
+/// same in every round).
+#[derive(Default)]
+struct Decls {
     /// Cells holding a hoisted function declaration worth copying.
     cells: HashMap<u32, Rc<Callee>>,
     /// The same for the function's own local registers (a declaration
@@ -152,6 +162,13 @@ struct Unit {
     tops: HashMap<(usize, u32), u16>,
     /// Which round of expansion is running (the first is 0).
     round: usize,
+    /// Each function's declarations worth copying, found in the first round.
+    decls: HashMap<usize, Rc<Decls>>,
+    /// Per function, the sites the last round expanded in it: only calls in
+    /// their copies are new to the next round.
+    fresh: HashMap<usize, std::ops::Range<u32>>,
+    /// The same for the round running.
+    made: HashMap<usize, std::ops::Range<u32>>,
 }
 
 impl Unit {
@@ -176,10 +193,13 @@ impl Unit {
 /// Expand calls in place throughout the function tree under `root`.
 pub fn inline_tree(root: &mut FuncProto) {
     let mut unit = Unit {
-        callees: HashMap::new(),
-        edges: HashMap::new(),
-        tops: HashMap::new(),
+        callees: HashMap::default(),
+        edges: HashMap::default(),
+        tops: HashMap::default(),
         round: 0,
+        decls: HashMap::default(),
+        fresh: HashMap::default(),
+        made: HashMap::default(),
     };
     snapshot(root, &mut unit);
     if unit.callees.is_empty() {
@@ -191,10 +211,14 @@ pub fn inline_tree(root: &mut FuncProto) {
         unit.round = round;
         let mut chain = Vec::new();
         visit(root, &mut chain, &mut unit);
+        unit.fresh = std::mem::take(&mut unit.made);
+        if unit.fresh.is_empty() {
+            break;
+        }
     }
     // Each expanded call's guard compares against its function, which the
     // site now keeps alive.
-    let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::new();
+    let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::default();
     collect(root, &mut protos);
     attach(root, &protos);
 }
@@ -207,7 +231,7 @@ fn rounds() -> usize {
         std::env::var("CHIDORI_INLINE_ROUNDS")
             .ok()
             .and_then(|v| v.parse().ok())
-            .unwrap_or(2)
+            .unwrap_or(3)
     })
 }
 
@@ -286,10 +310,26 @@ fn ensure_up(chain: &mut [Level], lvl: usize, w: (usize, u32)) -> u32 {
     chain[lvl].upvalues.len() as u32 - 1
 }
 
-fn level_of(f: &FuncProto, unit: &Unit) -> Level {
-    let mut cells: HashMap<u32, Option<Rc<Callee>>> = HashMap::new();
-    let mut locals: HashMap<u32, Option<Rc<Callee>>> = HashMap::new();
-    let mut globals: HashMap<String, Option<Rc<Callee>>> = HashMap::new();
+fn level_of(f: &FuncProto, unit: &mut Unit) -> Level {
+    let me = f as *const FuncProto as usize;
+    let decls = match unit.decls.get(&me) {
+        Some(d) => d.clone(),
+        None => {
+            let d = Rc::new(decls_of(f, unit));
+            unit.decls.insert(me, d.clone());
+            d
+        }
+    };
+    Level {
+        upvalues: f.upvalues.clone(),
+        decls,
+    }
+}
+
+fn decls_of(f: &FuncProto, unit: &Unit) -> Decls {
+    let mut cells: HashMap<u32, Option<Rc<Callee>>> = HashMap::default();
+    let mut locals: HashMap<u32, Option<Rc<Callee>>> = HashMap::default();
+    let mut globals: HashMap<String, Option<Rc<Callee>>> = HashMap::default();
     for w in f.code.windows(2) {
         let Op::Closure(k) = w[0] else { continue };
         let Some(Const::Func(child)) = f.consts.get(k as usize) else {
@@ -318,8 +358,7 @@ fn level_of(f: &FuncProto, unit: &Unit) -> Level {
             _ => {}
         }
     }
-    Level {
-        upvalues: f.upvalues.clone(),
+    Decls {
         cells: cells
             .into_iter()
             .filter_map(|(c, p)| p.map(|p| (c, p)))
@@ -927,6 +966,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     let depth = chain.len() - 1;
     let strict = f.is_strict;
     let me = f as *const FuncProto as usize;
+    // After the first round, only calls in the copies the last one made
+    // are new.
+    let fresh = if unit.round == 0 {
+        None
+    } else {
+        match unit.fresh.get(&me) {
+            Some(r) => Some(r.clone()),
+            None => return,
+        }
+    };
     let mut up_of: Vec<Option<(usize, u32)>> = if depth == 0 {
         Vec::new()
     } else {
@@ -952,6 +1001,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     // A later round adds to what earlier ones expanded.
     let mut inlines: Vec<InlineSite> = std::mem::take(&mut reg.inlines).into_vec();
     let mut inline_pos: Vec<(u32, u32)> = std::mem::take(&mut reg.inline_pos).into_vec();
+    let first_site = inlines.len() as u32;
     // An expanded call's own op (the guard's fallback) stays a call.
     let mut fallback = std::collections::HashSet::new();
     for op in reg.code.iter() {
@@ -973,8 +1023,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         .iter()
         .any(|op| matches!(op, ROp::PushTryHandler { .. }));
     let mut sites: Vec<Site> = Vec::new();
-    let mut const_map: HashMap<(usize, u32), u32> = HashMap::new();
-    let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::new();
+    // Per callee: where each of its constants went in the caller's table.
+    let mut const_map: HashMap<usize, Vec<u32>> = HashMap::default();
+    let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::default();
     for pc in 0..reg.code.len() {
         // The argument registers; a dying temp is tagged `TAKE`.
         let mut is_new = false;
@@ -1030,6 +1081,14 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         if fallback.contains(&pc) || (unit.round > 0 && !within) {
             continue;
         }
+        if let Some(fr) = &fresh {
+            let s = inline_pos
+                .get((reg.pos[pc] & !INLINE_POS) as usize)
+                .map_or(u32::MAX, |p| p.0);
+            if !fr.contains(&s) {
+                continue;
+            }
+        }
         let fr = func & !TAKE;
         // The op that loaded the callee: the nearest write of its register
         // in the straight run before the call (a guess the guard checks).
@@ -1037,6 +1096,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         let mut callee: Option<(Rc<Callee>, usize)> = None;
         if u32::from(fr) < num_locals {
             callee = chain[depth]
+                .decls
                 .locals
                 .get(&u32::from(fr))
                 .map(|p| (p.clone(), depth));
@@ -1049,17 +1109,25 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             match op {
                 ROp::LoadUpvalue { dst, idx } if *dst == fr => {
                     if let Some(&Some((l, c))) = up_of.get(*idx as usize) {
-                        callee = chain[l].cells.get(&c).map(|p| (p.clone(), l));
+                        callee = chain[l].decls.cells.get(&c).map(|p| (p.clone(), l));
                     }
                     break;
                 }
                 ROp::LoadCell { dst, cell } if *dst == fr => {
-                    callee = chain[depth].cells.get(cell).map(|p| (p.clone(), depth));
+                    callee = chain[depth]
+                        .decls
+                        .cells
+                        .get(cell)
+                        .map(|p| (p.clone(), depth));
                     break;
                 }
                 ROp::LoadGlobal { dst, name, .. } if *dst == fr => {
                     if let Some(Const::String(s)) = consts.get(*name as usize) {
-                        callee = chain[0].globals.get(s.as_str()).map(|p| (p.clone(), 0));
+                        callee = chain[0]
+                            .decls
+                            .globals
+                            .get(s.as_str())
+                            .map(|p| (p.clone(), 0));
                     }
                     break;
                 }
@@ -1251,11 +1319,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             }
         }
         let mut tables: Vec<SwitchTable> = Vec::new();
+        let cmap = const_map
+            .entry(cp.addr)
+            .or_insert_with(|| vec![u32::MAX; cp.consts.len()]);
         let mut konst = |k: u32, consts: &mut Vec<Const>| -> u32 {
-            *const_map.entry((cp.addr, k)).or_insert_with(|| {
+            let e = &mut cmap[k as usize];
+            if *e == u32::MAX {
                 consts.push(cp.consts[k as usize].clone());
-                consts.len() as u32 - 1
-            })
+                *e = consts.len() as u32 - 1;
+            }
+            *e
         };
         for cpc in 0..n {
             at[cpc] = body.len() as u32;
@@ -1465,6 +1538,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         reg.inline_pos = inline_pos.into_boxed_slice();
         return;
     }
+    unit.made.insert(me, first_site..inlines.len() as u32);
     splice(reg, sites, &mut switches, &targeted);
     reg.switches = switches.into_boxed_slice();
     reg.num_regs = num_regs;
