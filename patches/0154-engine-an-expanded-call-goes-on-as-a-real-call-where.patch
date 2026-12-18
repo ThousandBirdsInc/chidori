@@ -1,0 +1,924 @@
+From 3f3a3a5529c1adb47aa82ed6a61ebdca923ec723 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 00:51:10 +0000
+Subject: [PATCH] engine: an expanded call goes on as a real call where its
+ copy stops
+
+A copy could only give up where nothing it had done was observable: a
+guard clause's throw jumped back to the original call, which ran the
+whole call again. Any other op the copy could not hold (a cell, a
+closure, `arguments`, a for-in) kept the callee from being copied at all.
+
+Now such an op, and a block that throws after the copy did something,
+become `InlineExit` in the copy. There the copy turns into the call it
+stands for: `Vm::inline_exit` makes the frame the call would have made
+(function, `this`, cells, and the arguments when the code past the exit
+may read them), moves the copy's registers into it, and the register
+loop runs it from that op of the callee's own code, with the caller
+waiting under it at the op after the original call, as under any call
+the loop enters. The call level is the one the guard entered.
+
+- Throws and stack traces after an exit are the frame's own; before it
+  they are the copy's, as before.
+- A closure made past an exit captures the frame's cells; a copy touches
+  no cell of its callee's, so fresh cells at the exit are the ones the
+  call would have had.
+- Budgeted runs never enter a copy, so budgets are as they were; the
+  frame can be suspended or imaged like any other.
+- `fix_exits` maps each exit's op to where it went in the callee's final
+  code (the rounds rewrite callees too; argument moves and a callee load
+  a guard took in resume at the guard). A copy with exits keeps the
+  callee in its register for the frame, so its guard does not load it
+  itself, and keeps the arguments in place when the frame may read them.
+- Exits go only where the callee has no handler pushed; a `new` copies
+  none; a callee whose every path exits is not copied.
+
+coerceRef (`vc`, 155K calls) is now expanded: its hot path returns a
+null ref, and its closure and throws are exits, which run 223 times in
+the bench.
+
+full.js callgrind: Ir 10,496.7M -> 10,395.5M (-0.96%), D1mr 74.17M ->
+73.03M (-1.5%). run_reg_frame_impl -37M, lean_entry_work -26M, the
+cell pool (release_lean_cells, recycle_cell, take_cell) -32M,
+recycle_lean_frame -8M; the pass +23M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    |  68 ++++++++
+ crates/chidori-js/src/inline.rs  | 259 +++++++++++++++++++++++++++----
+ crates/chidori-js/src/reg.rs     |  36 +++++
+ crates/chidori-js/tests/smoke.rs | 223 ++++++++++++++++++++++++++
+ 4 files changed, 554 insertions(+), 32 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 79dd356..5ecddd5 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -7481,6 +7481,20 @@ impl Vm {
+                         self.call_depth -= 1;
+                         ops = code[*target as usize..].iter();
+                     }
++                    ROp::InlineExit { site, pc, target } => {
++                        // The copy becomes the call: its callee's frame
++                        // runs on from here, at the call level the guard
++                        // entered, and the caller waits under it.
++                        let callee = self.inline_exit(&mut frame, reg, *site, *pc);
++                        frame.ip = *target as usize;
++                        let caller = std::mem::replace(&mut frame, callee);
++                        std::mem::forget(frame.caller.replace(caller));
++                        resumed = false;
++                        if self.gc_due.get() && self.gc_block == 0 {
++                            self.gc_safepoint(&frame);
++                        }
++                        continue 'frame;
++                    }
+                     ROp::InlineNew {
+                         func,
+                         this,
+@@ -7785,6 +7799,60 @@ impl Vm {
+         Some(p)
+     }
+ 
++    /// The frame an [`crate::reg::ROp::InlineExit`] of the copy expanded at
++    /// `site` goes on in: a frame of the callee the guard let through, as
++    /// its call would have made it, holding the copy's registers and set to
++    /// run from `pc`. The caller's `ret_dst` is set to the call's.
++    #[cold]
++    #[inline(never)]
++    fn inline_exit(
++        &mut self,
++        frame: &mut Frame,
++        reg: &crate::reg::RegProto,
++        site: u32,
++        pc: u32,
++    ) -> Box<Frame> {
++        let x = reg.inlines[site as usize]
++            .exit
++            .as_deref()
++            .expect("an exit's site says how to leave");
++        let func_v = frame.locals[x.func as usize].clone();
++        let Some(bf) = peek_plain_bytecode(&func_v) else {
++            unreachable!("the guard let through a plain function")
++        };
++        let this = match x.this {
++            Some(r) => frame.locals[r as usize].clone(),
++            None => Value::Undefined,
++        };
++        let mut callee = self.take_frame(true);
++        self.init_frame(&mut callee, bf, this, Value::Undefined);
++        if callee.locals.len() < REG_WINDOW {
++            callee.locals.resize(REG_WINDOW, Value::Undefined);
++        }
++        for (r, &src) in x.regs.iter().enumerate() {
++            let i = (src & !crate::reg::TAKE) as usize;
++            let v = if src & crate::reg::TAKE != 0 {
++                std::mem::replace(&mut frame.locals[i], Value::Undefined)
++            } else {
++                frame.locals[i].clone()
++            };
++            Value::put(&mut callee.locals[r], v);
++        }
++        if let Some(args) = &x.args {
++            for &a in args.iter() {
++                callee.args.push(frame.locals[a as usize].clone());
++            }
++        }
++        if x.func_obj {
++            if let Value::Object(o) = func_v {
++                callee.func_obj = Some(o);
++            }
++        }
++        callee.ip = pc as usize;
++        frame.ret_dst = x.dst;
++        callee
++    }
++
+     /// The guard of an expanded `new` ([`crate::reg::ROp::InlineNew`]) of
+     /// constructor `ctor` (that of [`crate::reg::ROp::InlineCall`]), and
+     /// its `this`: a fresh object inheriting from `ctor`'s own `prototype`
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 111664a..b31736e 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -43,8 +43,9 @@
+ //! * `this` and the arguments: `This` reads the call's `this` register (or
+ //!   `undefined`), `Arg i` the call's `i`th argument register (or
+ //!   `undefined`); a sloppy callee still binds `this` with its own
+-//!   `BindThisSloppy`. Callees that use `arguments`, rest parameters,
+-//!   cells, closures, `finally`, loop kernels or suspension are not copied.
++//!   `BindThisSloppy`. Callees with `finally`, loop kernels or suspension
++//!   are not copied; what else a copy cannot do, it leaves to the call
++//!   (exits, below).
+ //! * `new`: a `new c(…)` of a plain function `c` is expanded the same way
+ //!   behind [`ROp::InlineNew`], which also makes the fresh `this` (from
+ //!   `c`'s own `prototype` data property, which must be an object, or the
+@@ -72,6 +73,24 @@
+ //!   clause's error path) is not copied: its first op becomes a jump to the
+ //!   original call, which then runs the whole call from the start — nothing
+ //!   done so far was observable.
++//! * Exits: an op a copy cannot hold (one that needs the callee's own
++//!   frame: its cells, a closure over them, its arguments as an object or
++//!   by index, a for-in, …), and a block that throws after the copy did
++//!   something, become [`ROp::InlineExit`] in the copy: there the copy
++//!   becomes the call it stands for. `Vm::inline_exit` makes the frame the
++//!   call would have made (function, `this`, cells, the arguments when the
++//!   code past an exit may read them) and moves the copy's registers into
++//!   it ([`crate::reg::InlineExitInfo`]); the frame runs on from that op of
++//!   the callee's own code (`fix_exits` finds where it went once every
++//!   round has rewritten it), and the caller waits under it as under a
++//!   call, at the op after the original call, at the call level the guard
++//!   entered. From there on it is the call: its throws and stack traces
++//!   are a frame's, the closures it makes capture its own cells (a copy
++//!   touches no cell of its callee's), and it may be suspended or imaged as
++//!   any frame. Nothing before an exit is run twice. An exit is placed
++//!   only where the callee has no handler pushed, a `new` copies no exit,
++//!   and a callee with no path to a return that does not exit is not
++//!   copied.
+ //! * A call inside a copy is expanded in turn by the next round (three in
+ //!   all): its copy goes above the enclosing copy's registers, and its
+ //!   site's call position is the enclosing copy's mark, so a throw there
+@@ -90,8 +109,8 @@ type HashMap<K, V> = StdHashMap<K, V, std::hash::BuildHasherDefault<crate::fxhas
+ 
+ use crate::bytecode::{CmpOp, Const, FuncKind, FuncProto, Op, UpvalueSource};
+ use crate::reg::{
+-    rop_target_mut, InlineSite, ROp, RUnary, RegProto, SwitchTable, INLINE_POS, NO_POS, REG_WINDOW,
+-    TAKE,
++    rop_target_mut, InlineExitInfo, InlineSite, ROp, RUnary, RegProto, SwitchTable, INLINE_POS,
++    NO_POS, REG_WINDOW, TAKE,
+ };
+ 
+ /// The most register ops a copied body may have.
+@@ -124,8 +143,12 @@ struct Callee {
+     obj_tpls: Vec<Rc<crate::bytecode::ObjTemplate>>,
+     upvalues: Vec<UpvalueSource>,
+     is_strict: bool,
++    uses_arguments: bool,
+     kind: FuncKind,
+-    plan: Copyable,
++    /// How a call copies it, and how a `new` does (a `new`'s copy has no
++    /// exits).
++    plan: Option<Copyable>,
++    plan_new: Option<Copyable>,
+ }
+ 
+ /// What a function enclosing the one being rewritten (or that function
+@@ -162,6 +185,9 @@ struct Unit {
+     tops: HashMap<(usize, u32), u16>,
+     /// Which round of expansion is running (the first is 0).
+     round: usize,
++    /// Per function whose code a round rewrote: where each op of its own
++    /// code went.
++    pcmaps: HashMap<usize, Vec<u32>>,
+     /// Each function's declarations worth copying, found in the first round.
+     decls: HashMap<usize, Rc<Decls>>,
+     /// Per function, the sites the last round expanded in it: only calls in
+@@ -197,6 +223,7 @@ pub fn inline_tree(root: &mut FuncProto) {
+         edges: HashMap::default(),
+         tops: HashMap::default(),
+         round: 0,
++        pcmaps: HashMap::default(),
+         decls: HashMap::default(),
+         fresh: HashMap::default(),
+         made: HashMap::default(),
+@@ -216,6 +243,8 @@ pub fn inline_tree(root: &mut FuncProto) {
+             break;
+         }
+     }
++    // An exit resumes its callee where the op it stands for is now.
++    fix_exits(root, &unit.pcmaps);
+     // Each expanded call's guard compares against its function, which the
+     // site now keeps alive.
+     let mut protos: HashMap<usize, Rc<FuncProto>> = HashMap::default();
+@@ -254,6 +283,29 @@ fn snapshot(f: &FuncProto, unit: &mut Unit) {
+     }
+ }
+ 
++fn fix_exits(f: &mut FuncProto, pcmaps: &HashMap<usize, Vec<u32>>) {
++    if let Some(reg) = f.reg.as_mut().and_then(Rc::get_mut) {
++        let RegProto { code, inlines, .. } = reg;
++        for op in code.iter_mut() {
++            if let ROp::InlineExit { site, pc, .. } = op {
++                if let Some(m) = inlines
++                    .get(*site as usize)
++                    .and_then(|s| pcmaps.get(&s.addr))
++                {
++                    *pc = m[*pc as usize];
++                }
++            }
++        }
++    }
++    for k in f.consts.iter_mut() {
++        if let Const::Func(child) = k {
++            if let Some(c) = child.get_mut() {
++                fix_exits(c, pcmaps);
++            }
++        }
++    }
++}
++
+ fn collect(f: &FuncProto, out: &mut HashMap<usize, Rc<FuncProto>>) {
+     for c in children(f) {
+         out.insert(Rc::as_ptr(c) as usize, c.clone());
+@@ -774,16 +826,35 @@ fn succs(code: &[ROp], switches: &[SwitchTable], pc: usize, out: &mut Vec<usize>
+ /// call (`cut[pc]` at the block's first op), which ops are not copied
+ /// (`dropped`: the rest of a cut block, and what nothing reaches), and the
+ /// upvalues the copy reads.
++#[derive(Clone)]
+ struct Copyable {
+     /// How many try-handlers the function has pushed at each op.
+     handlers: Vec<u16>,
+     cut: Vec<bool>,
++    /// Ops a copy does not run: it becomes a real call there
++    /// ([`ROp::InlineExit`]).
++    exit: Vec<bool>,
+     dropped: Vec<bool>,
+     used_ups: Vec<u32>,
++    /// Whether some exit is copied.
++    has_exit: bool,
++    /// Whether the code past an exit may read the call's arguments as
++    /// arguments (so the copy leaves them where they are).
++    needs_args: bool,
+ }
+ 
+ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
+-    let plan = copyable(p)?;
++    let plan = copyable(p);
++    // A plan without exits is the one a `new` would make.
++    let plan_new = match &plan {
++        Some(c) if !c.has_exit && p.cells_live == 0 && !p.uses_arguments && !p.has_rest => {
++            Some(c.clone())
++        }
++        _ => copyable0(p, false),
++    };
++    if plan.is_none() && plan_new.is_none() {
++        return None;
++    }
+     let reg = p.reg.as_deref()?;
+     Some(Callee {
+         addr,
+@@ -809,17 +880,23 @@ fn callee_of(p: &FuncProto, addr: usize) -> Option<Callee> {
+             .collect(),
+         upvalues: p.upvalues.clone(),
+         is_strict: p.is_strict,
++        uses_arguments: p.uses_arguments,
+         kind: p.kind,
+         plan,
++        plan_new,
+     })
+ }
+ 
+ fn copyable(p: &FuncProto) -> Option<Copyable> {
++    copyable0(p, true)
++}
++
++fn copyable0(p: &FuncProto, exits: bool) -> Option<Copyable> {
+     let reg = p.reg.as_deref()?;
+-    if p.cells_live != 0
+-        || p.uses_arguments
+-        || p.has_rest
+-        || !matches!(p.kind, FuncKind::Normal | FuncKind::Arrow)
++    if !exits && (p.cells_live != 0 || p.uses_arguments || p.has_rest) {
++        return None;
++    }
++    if !matches!(p.kind, FuncKind::Normal | FuncKind::Arrow)
+         || reg.code.len() > BODY_MAX
+         || !reg.kernel_resume.is_empty()
+         || reg.pos.len() != reg.code.len()
+@@ -828,18 +905,13 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
+     }
+     let code = &reg.code;
+     let n = code.len();
+-    let mut used_ups = Vec::new();
+-    for op in code {
+-        regs_mut(&mut op.clone(), &mut |_| {})?;
+-        if let ROp::LoadUpvalue { idx, .. }
+-        | ROp::StoreUpvalue { idx, .. }
+-        | ROp::StoreUpvalueChecked { idx, .. } = op
+-        {
+-            if !used_ups.contains(idx) {
+-                used_ups.push(*idx);
+-            }
+-        }
+-    }
++    // An op a copy cannot hold (it touches the callee's own frame: its
++    // cells, its arguments, a for-in, a closure over its variables…) is
++    // where the copy becomes a real call.
++    let nocopy: Vec<bool> = code
++        .iter()
++        .map(|op| regs_mut(&mut op.clone(), &mut |_| {}).is_none())
++        .collect();
+     let mut s = Vec::new();
+     // The try-handlers pushed at each op (the same on every path, or the
+     // function is not copied): a return pops them, as the call's return
+@@ -908,36 +980,99 @@ fn copyable(p: &FuncProto) -> Option<Copyable> {
+         }
+     }
+     // A block that throws, reached only through ops without an effect,
+-    // need not be copied: it becomes a jump to the original call.
++    // need not be copied: it becomes a jump to the original call. One
++    // reached after an effect becomes a real call where it starts (outside
++    // any handler the callee pushed: a handler of the copy's is the
++    // caller's frame's).
+     let mut cut = vec![false; n];
++    let mut exit = vec![false; n];
+     for x in 0..n {
+-        if !leaves_copy(&code[x]) || !(seen[x][0] || seen[x][1]) {
++        let reached = seen[x][0] || seen[x][1];
++        if nocopy[x] && reached {
++            if handlers[x] != 0 || !exits {
++                return None;
++            }
++            exit[x] = true;
++        }
++        if !leaves_copy(&code[x]) || !reached {
+             continue;
+         }
+         let b = (0..=x).rev().find(|&i| start[i]).unwrap_or(0);
+         if b != 0 && !seen[b][1] {
+             cut[b] = true;
++        } else if exits && b != 0 && handlers[b] == 0 {
++            exit[b] = true;
+         }
+     }
+-    // What still runs once the cuts jump away: everything else is dropped.
++    // What still runs once the cuts and exits leave: everything else is
++    // dropped.
+     let mut live = vec![false; n];
+     let mut work = vec![0usize];
++    let mut returns = false;
+     while let Some(pc) = work.pop() {
+         if pc >= n || live[pc] {
+             continue;
+         }
+         live[pc] = true;
+-        if cut[pc] {
++        if cut[pc] || exit[pc] {
+             continue;
+         }
++        returns |= matches!(
++            code[pc],
++            ROp::Ret { .. } | ROp::RetUndef | ROp::RetCompletion
++        );
+         succs(code, &reg.switches, pc, &mut s);
+         work.extend_from_slice(&s);
+     }
++    // A copy that cannot return without becoming a call is no copy.
++    let has_exit = (0..n).any(|pc| live[pc] && exit[pc]);
++    if has_exit && !returns {
++        return None;
++    }
++    let mut used_ups = Vec::new();
++    for (pc, op) in code.iter().enumerate() {
++        if !live[pc] || cut[pc] || exit[pc] {
++            continue;
++        }
++        if let ROp::LoadUpvalue { idx, .. }
++        | ROp::StoreUpvalue { idx, .. }
++        | ROp::StoreUpvalueChecked { idx, .. } = op
++        {
++            if !used_ups.contains(idx) {
++                used_ups.push(*idx);
++            }
++        }
++    }
++    // Whether the code an exit runs may read an argument as one.
++    let mut needs_args = has_exit && (p.uses_arguments || p.has_rest);
++    if has_exit && !needs_args {
++        let mut past = vec![false; n];
++        let mut work: Vec<usize> = (0..n).filter(|&pc| live[pc] && exit[pc]).collect();
++        while let Some(pc) = work.pop() {
++            if pc >= n || past[pc] {
++                continue;
++            }
++            past[pc] = true;
++            if !matches!(
++                code[pc],
++                ROp::Arg { .. } | ROp::ArgsLength { .. } | ROp::ArgsGet { .. }
++            ) {
++                succs(code, &reg.switches, pc, &mut s);
++                work.extend_from_slice(&s);
++            } else {
++                needs_args = true;
++                break;
++            }
++        }
++    }
+     Some(Copyable {
+         handlers,
+         cut,
++        exit,
+         dropped: live.iter().map(|l| !l).collect(),
+         used_ups,
++        has_exit,
++        needs_args,
+     })
+ }
+ 
+@@ -959,6 +1094,9 @@ struct Site {
+     /// How many argument `Mov`s just before the call move behind the
+     /// copy, in front of the call (the copy reads their sources).
+     moved: usize,
++    /// Whether the copy has an exit (it reads the callee from the call's
++    /// callee register, so the guard does not load it itself).
++    has_exit: bool,
+ }
+ 
+ /// Rewrite `f`'s call sites (`chain.last()` is `f`'s own level).
+@@ -1177,6 +1315,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         if is_new && cp.kind != FuncKind::Normal {
+             continue;
+         }
++        let Some(plan) = (if is_new { &cp.plan_new } else { &cp.plan }) else {
++            continue;
++        };
+         // An expanded `new` keeps its `this` just above the callee's
+         // registers.
+         let new_this = cbase + cp.num_regs;
+@@ -1192,7 +1333,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         // its upvalues; one it lacks is added (with what each enclosing
+         // function needs to hand it on).
+         let mut ws: Vec<(u32, (usize, u32))> = Vec::new();
+-        for &i in &cp.plan.used_ups {
++        for &i in &plan.used_ups {
+             match cp
+                 .upvalues
+                 .get(i as usize)
+@@ -1202,7 +1343,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                 _ => break,
+             }
+         }
+-        if ws.len() != cp.plan.used_ups.len() {
++        if ws.len() != plan.used_ups.len() {
+             continue;
+         }
+         for (i, w) in ws {
+@@ -1271,12 +1412,11 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         // Nothing reads the call's result: a return only leaves the call.
+         let unread = !has_try && unread_after(&reg.code, &switches, pc + 1, dst);
+         let site = inlines.len() as u32;
+-        let plan = &cp.plan;
+         let has_cut = plan.cut.iter().any(|&c| c);
+         // An argument moves out of a dying temp only when the copy reads it
+         // once (a leading argument load) and no cut may re-run the call.
+         let arg_reg = |i: usize| -> Option<u16> {
+-            let take = !has_cut && i < cp.direct_args.len();
++            let take = !has_cut && !plan.needs_args && i < cp.direct_args.len();
+             args.get(i).map(|&a| if take { a } else { a & !TAKE })
+         };
+         // A parameter the callee only reads is the argument's register
+@@ -1345,6 +1485,17 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+                 bpos.push(p);
+                 continue;
+             }
++            if plan.exit[cpc] {
++                // The callee's pc in its own code (once that is final,
++                // `fix_exits` maps it there).
++                body.push(ROp::InlineExit {
++                    site,
++                    pc: cpc as u32,
++                    target: CONT,
++                });
++                bpos.push(p);
++                continue;
++            }
+             let mut op = code[cpc].clone();
+             let mut emit = |body: &mut Vec<ROp>, op: ROp| {
+                 body.push(op);
+@@ -1511,6 +1662,23 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         unit.tops.insert((me, site), top as u16);
+         // The caller's own cells first (see `InlineSite::cell_ups`).
+         ups.sort_by_key(|u| u.1 & UP_CELL == 0);
++        let exit = plan.has_exit.then(|| {
++            Box::new(InlineExitInfo {
++                regs: (0..cp.num_regs)
++                    .map(|r| match renamed.get(r as usize) {
++                        Some(&Some(a)) => a,
++                        _ => (cbase + r) | TAKE,
++                    })
++                    .collect(),
++                args: plan
++                    .needs_args
++                    .then(|| args.iter().map(|&a| a & !TAKE).collect()),
++                func: func & !TAKE,
++                this: this_reg,
++                dst,
++                func_obj: cp.uses_arguments,
++            })
++        });
+         inlines.push(InlineSite {
+             addr: cp.addr,
+             proto: std::cell::OnceCell::new(),
+@@ -1520,6 +1688,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             seen: Default::default(),
+             seen_at: Default::default(),
+             seen_obj: Default::default(),
++            exit,
+         });
+         sites.push(Site {
+             pc,
+@@ -1530,6 +1699,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+             pos: bpos,
+             tables: first_table..switches.len(),
+             moved,
++            has_exit: plan.has_exit,
+         });
+     }
+     if sites.is_empty() {
+@@ -1539,7 +1709,16 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         return;
+     }
+     unit.made.insert(me, first_site..inlines.len() as u32);
+-    splice(reg, sites, &mut switches, &targeted);
++    let map = splice(reg, sites, &mut switches, &targeted);
++    // Where each op of the function's own code is now (an exit of a copy of
++    // it resumes there).
++    let pm = unit
++        .pcmaps
++        .entry(me)
++        .or_insert_with(|| (0..map.len() as u32).collect());
++    for p in pm.iter_mut() {
++        *p = map[*p as usize];
++    }
+     reg.switches = switches.into_boxed_slice();
+     reg.num_regs = num_regs;
+     reg.ic = (0..ic_len)
+@@ -1599,7 +1778,15 @@ fn targeted(code: &[ROp], switches: &[SwitchTable], resume: &[(u32, u32)]) -> Ve
+ 
+ /// Put each site's guard and body in front of its call op, and move every
+ /// original target to where its op went.
+-fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], targeted: &[bool]) {
++///
++/// Returns where each op of the old code went (an argument move or callee
++/// load the guard took in, to the guard).
++fn splice(
++    reg: &mut RegProto,
++    sites: Vec<Site>,
++    switches: &mut [SwitchTable],
++    targeted: &[bool],
++) -> Vec<u32> {
+     let old = std::mem::take(&mut reg.code);
+     let old_costs = std::mem::take(&mut reg.costs);
+     let old_pos = std::mem::take(&mut reg.pos);
+@@ -1632,6 +1819,7 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], ta
+             let fused = match (out.last(), orig.last()) {
+                 (Some(&ROp::LoadUpvalue { dst, idx }), Some(true))
+                     if s.new_this.is_none()
++                        && !s.has_exit
+                         && s.func & TAKE != 0
+                         && dst == s.func & !TAKE
+                         && !targeted[pc - s.moved] =>
+@@ -1649,6 +1837,12 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], ta
+                 }
+                 None => (0, old_pos[pc]),
+             };
++            // The ops the guard went in front of (or took in) resume at it.
++            let guard = out.len() as u32;
++            let first = pc - s.moved - usize::from(fused.is_some());
++            for m in &mut map[first..pc] {
++                *m = guard;
++            }
+             let start = out.len() as u32 + 1;
+             let fallback = start + s.body.len() as u32;
+             let call = fallback + s.moved as u32;
+@@ -1734,4 +1928,5 @@ fn splice(reg: &mut RegProto, sites: Vec<Site>, switches: &mut [SwitchTable], ta
+     reg.code = out;
+     reg.costs = costs.into_boxed_slice();
+     reg.pos = pos.into_boxed_slice();
++    map
+ }
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 4ecd913..7229989 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -260,6 +260,29 @@ pub struct InlineSite {
+     /// slots are freed the slot holds that same function, so a callee in
+     /// it passes without a look inside (but for the caller's own cells).
+     pub seen_obj: std::cell::Cell<(usize, usize, u64)>,
++    /// What an [`ROp::InlineExit`] in the copy needs to make the callee's
++    /// frame (`None` when the copy has none).
++    pub exit: Option<Box<InlineExitInfo>>,
++}
++
++/// How a copy's state becomes a frame of its callee ([`ROp::InlineExit`]).
++#[derive(Debug)]
++pub struct InlineExitInfo {
++    /// Per callee register: the caller register holding it, tagged
++    /// [`TAKE`] when it is the copy's own (it moves into the frame) and
++    /// not when it is an argument the copy reads in place (it is copied).
++    pub regs: Box<[u16]>,
++    /// The registers of the call's arguments, when the frame's code after
++    /// an exit may read them as arguments (`Frame::args`).
++    pub args: Option<Box<[u16]>>,
++    /// The call's callee register (it holds the closure the guard let
++    /// through), and its `this` register (`None`: `undefined`).
++    pub func: u16,
++    pub this: Option<u16>,
++    /// The call's destination register.
++    pub dst: u16,
++    /// Whether the frame keeps its function object (`arguments.callee`).
++    pub func_obj: bool,
+ }
+ 
+ /// Marks a [`RegProto::pos`] entry of an expanded body's op.
+@@ -936,6 +959,18 @@ pub enum ROp {
+     InlineLeave {
+         target: u32,
+     },
++    /// A point in a copied body past which the copy does not go (an op it
++    /// cannot hold, or a block that throws after the copy did something):
++    /// the call goes on as a real call. A frame of the callee is made from
++    /// the copy's registers ([`InlineSite::exit`]) and run from op `pc` of
++    /// the callee's own code; the caller waits under it, as under a call,
++    /// to go on at `target`, the op after the original call, with the
++    /// result in the call's destination.
++    InlineExit {
++        site: u32,
++        pc: u32,
++        target: u32,
++    },
+     Ret {
+         src: u16,
+     },
+@@ -2253,6 +2288,7 @@ pub(crate) fn rop_target_mut(op: &mut ROp) -> Option<&mut u32> {
+         | ROp::InlineRet { target, .. }
+         | ROp::InlineRetUndef { target, .. }
+         | ROp::InlineLeave { target }
++        | ROp::InlineExit { target, .. }
+         | ROp::InlineRetNew { target, .. }
+         | ROp::CompletionJump { target, .. } => Some(target),
+         _ => None,
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index a538974..fe117cf 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -3188,3 +3188,226 @@ fn has_own_property_probe_needs_no_activation() {
+         .join()
+         .unwrap();
+ }
++
++/// A copy goes as far as it can and then becomes the call it stands for
++/// (`ROp::InlineExit`): after a getter has run, at a closure over the
++/// callee's variables, at a block that throws after an effect, and at an
++/// argument read by index. The callee's frame takes over the copy's
++/// registers and goes on where the copy stopped, so a getter runs once,
++/// closures capture cells of their own call, a throw names the callee's
++/// frame (then the caller's) and recursion through the frame runs as
++/// calls. Both tiers agree, under every op budget too.
++#[test]
++fn inlined_calls_become_calls_where_the_copy_stops() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var log = [];
++            function ref(o, k) {
++                var a = o.ref;
++                if (a !== null && typeof a !== "function") {
++                    var e = a, f = "" + k;
++                    if (k > 100) throw new Error("big " + k);
++                    var g = function (z) { return e + f + z; };
++                    g.tag = f;
++                    return g;
++                }
++                return a;
++            }
++            function rec(n, o) {
++                var t = o.p;
++                if (n <= 0) return t;
++                var f = function () { return n; };
++                return rec(n - 1, o) + f();
++            }
++            function late(o, x) {
++                var t = o.v;
++                if (t > 0) { log.push("late" + t); throw new Error("late " + x); }
++                return x;
++            }
++            function frames(e) {
++                return e.stack.split("\n").slice(1).map(function (l) {
++                    return l.trim().split(" ")[1];
++                }).join(">");
++            }
++            var made = [];
++            function user(i) {
++                var o = { ref: i % 3 ? null : "r" + i }, s = "";
++                var r = ref(o, i);
++                if (r !== null) { made.push(r); s += r("z") + r.tag; }
++                s += "/" + rec(i % 4, { p: i });
++                return s + "/" + late({ v: i % 5 - 3 }, i);
++            }
++            for (var i = 0; i < 12; i++) {
++                try { out.push(user(i)); } catch (e) { out.push(e.message + "@" + frames(e)); }
++            }
++            out.push(made.map(function (g) { return g(1); }).join(","));
++            var g = { get ref() { log.push("get"); return "G"; } };
++            out.push(ref(g, 3)("y"), log.join(","));
++            var bad = { get ref() { log.push("bad"); throw new Error("getter"); } };
++            function viaBad(k) { return ref(bad, k); }
++            function viaBig(k) { return ref({ ref: "x" }, k); }
++            try { viaBad(1); } catch (e) { out.push(e.message + "@" + frames(e)); }
++            try { viaBig(200); } catch (e) { out.push(e.message + "@" + frames(e)); }
++            (function () {
++                "use strict";
++                function count(a, b) {
++                    var t = a.v;
++                    if (t > 0) return arguments.length + ":" + arguments[arguments.length - 1] + ":" + arguments[1];
++                    return t;
++                }
++                for (var i = 0; i < 6; i++) out.push(count({ v: i % 3 - 1 }, i, "x", i * 2), count({ v: i - 2 }));
++            })();
++        })();
++        console.log(out.join(" "));
++    "#;
++    assert!(
++        reg_ops(src)
++            .iter()
++            .filter(|op| matches!(op, chidori_js::reg::ROp::InlineExit { .. }))
++            .count()
++            >= 4,
++        "too few exits"
++    );
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    assert_eq!(
++        base.0,
++        ["r00z0/0/0 /2/1 /5/2 r33z3/9/3 late 4@late>user /6/5 r66z6/9/6 /13/7 /8/8 late 9@late>user /13/10 /17/11 r001,r331,r661,r991 G3y late1,late1,get getter@get>ref>viaBad big 200@ref>viaBig -1 -2 0 -1 4:4:2 0 -1 1:[object Object]:undefined 0 1:[object Object]:undefined 4:10:5 1:[object Object]:undefined"],
++        "{base:?}"
++    );
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(13).chain(total - 3..=total + 2) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
++
++/// Recursion whose every level leaves its copy for a real call reaches the
++/// call-depth limit at the depth it does on the stack tier, and the copy's
++/// state stays exact when a level returns into a copy that was itself left
++/// from: a deep chain through exits unwinds to the same values.
++#[test]
++fn inlined_call_exits_count_toward_the_depth_limit() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var depth = 0, o = { p: 1 };
++            function deep(n) {
++                var t = o.p;
++                depth = n;
++                if (n < 0) return t;
++                var f = function () { return n; };
++                return deep(n + 1) + f();
++            }
++            function sum(n) {
++                var t = o.p;
++                if (n <= 0) return t;
++                var f = function () { return n; };
++                return sum(n - 1) + f();
++            }
++            function go(k) { return deep(k); }
++            function add(k) { return sum(k); }
++            try { go(0); } catch (e) { out.push(e instanceof RangeError, depth); }
++            out.push(add(300));
++        })();
++        console.log(out.join(" "));
++    "#;
++    let src = src.to_string();
++    let got = std::thread::Builder::new()
++        .stack_size(256 << 20)
++        .spawn(move || {
++            let [stack, reg] = both_tiers(&src);
++            (run_budgeted(&stack, None), run_budgeted(&reg, None))
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++    assert_eq!(got.0, got.1);
++    assert!(got.0 .0[0].starts_with("true "), "{got:?}");
++    assert!(got.0 .0[0].ends_with(" 45151"), "{got:?}");
++}
++
++/// An async function whose calls are expanded in place, with exits, keeps
++/// its state across awaits, and when it is suspended at a host effect and
++/// imaged, the restored program finishes as the uninterrupted one does.
++#[test]
++fn inlined_call_exits_across_suspension_and_images() {
++    use chidori_js::replay::{DriveOutcome, ReplayRuntime};
++    use serde_json::{json, Value as Json};
++    const BUNDLE: &str = r#"
++        var made = [];
++        function ref(o, k) {
++            var a = o.ref;
++            if (a !== null && typeof a !== "function") {
++                var e = a, f = "" + k;
++                var g = function (z) { return e + f + z; };
++                return g;
++            }
++            return a;
++        }
++        async function main() {
++            var s = "";
++            for (var i = 0; i < 4; i++) {
++                var r = ref({ ref: i % 2 ? null : "r" + i }, i);
++                if (r !== null) made.push(r);
++                var v = await fetchValue("k" + i);
++                s += v + (r === null ? "-" : r(v)) + ";";
++            }
++            report(s + made.map(function (g) { return g("!"); }).join(","));
++        }
++        main();
++    "#;
++    let effects = ["fetchValue", "report"];
++    let finish = |mut rt: ReplayRuntime, mut op: u64, first: u64| -> Vec<Json> {
++        let mut reported = Vec::new();
++        let mut value = first;
++        loop {
++            let mut handler = |name: &str, args: &Json| -> Option<Result<Json, String>> {
++                match name {
++                    "report" => {
++                        reported.push(args[0].clone());
++                        Some(Ok(json!(null)))
++                    }
++                    _ => None,
++                }
++            };
++            match rt
++                .provide_and_drive(op, Ok(json!(value)), &mut handler)
++                .unwrap()
++            {
++                DriveOutcome::Suspended { op_id, .. } => op = op_id,
++                DriveOutcome::Completed => break,
++            }
++            value += 1;
++        }
++        reported
++    };
++    let start = || {
++        let mut rt = ReplayRuntime::record(BUNDLE, &effects);
++        rt.enable_imaging();
++        let mut handler = |name: &str, _: &Json| -> Option<Result<Json, String>> {
++            (name != "fetchValue").then_some(Ok(json!(null)))
++        };
++        match rt.drive(&mut handler).unwrap() {
++            DriveOutcome::Suspended { op_id, .. } => (rt, op_id),
++            DriveOutcome::Completed => panic!("completed without suspending"),
++        }
++    };
++    let (rt, op) = start();
++    let straight = finish(rt, op, 10);
++    assert_eq!(straight, vec![json!("10r0010;11-;12r2212;13-;r00!,r22!")]);
++    let (rt, op) = start();
++    let journal = rt.journal_bytes();
++    let image = rt.to_image().expect("imageable at a host suspension");
++    drop(rt);
++    let rt = ReplayRuntime::from_image(&image, BUNDLE, &journal, &effects).expect("restores");
++    assert_eq!(finish(rt, op, 10), straight);
++}
+-- 
+2.43.0
+

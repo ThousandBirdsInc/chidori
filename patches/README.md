@@ -157,6 +157,10 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0148 | An expanded call's argument moves run only for the original call | Instructions −0.6%, D1 read misses −0.5% |
 | 0149 | An inline guard knows its callee by the object's heap slot | Instructions −0.4%, D1 read misses −4.0% |
 | 0150 | An expanded call whose result nothing reads only leaves the call | Instructions −0.6%, D1 read misses −0.2% |
+| 0151 | Run hasOwnProperty and Function.prototype.call in place at call sites | Instructions −0.5%, D1 read misses unchanged |
+| 0152 | Answer hasOwnProperty probes without entering the builtin | Instructions −0.5%, D1 read misses unchanged |
+| 0153 | Inline a third round of calls, and look only at what the last round copied | Instructions −0.6%, D1 read misses −4.5% |
+| 0154 | An expanded call goes on as a real call where its copy stops | Instructions −1.0%, D1 read misses −1.5% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

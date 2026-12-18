@@ -1,0 +1,208 @@
+From 9eb958b95e35ae90b77485640dcc77acca86505f Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 00:26:55 +0000
+Subject: [PATCH] engine: answer hasOwnProperty probes without entering the
+ builtin
+
+A plain-object, string-key hasOwnProperty call, whether direct or through
+Function.prototype.call, calls nothing and allocates nothing the collector
+owns, so the call site now answers it before the builtin's activation is
+set up: no depth or collection-block bookkeeping, no dispatch into the
+call path, just the depth-limit checks the activation would have made (one
+level for a direct call, two through call) and the release of the argument
+registers. Anything else takes the builtin as before.
+
+The argument-register release is shared as scrub_args.
+
+Console benchmark: Ir 10,504.1M -> 10,449.5M (-0.52%), D1mr 76.90M ->
+76.83M.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 65 ++++++++++++++++++++++------
+ crates/chidori-js/tests/smoke.rs | 74 ++++++++++++++++++++++++++++++++
+ 2 files changed, 125 insertions(+), 14 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index b78f29c..79dd356 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -197,6 +197,17 @@ fn peek_native(v: &Value) -> Option<(NativeFn, NativeKind)> {
+     None
+ }
+ 
++/// The builtin `v` is, when it is a native function.
++#[inline]
++fn native_kind(v: &Value) -> NativeKind {
++    if let Value::Object(o) = v {
++        if let Internal::Function(FunctionInner::Native(nf)) = &o.borrow().internal {
++            return nf.kind;
++        }
++    }
++    NativeKind::Other
++}
++
+ /// Outcome of one array-HOF batch run ([`Vm::hof_batch`], `jit` feature):
+ /// the whole loop completed natively, or it bailed at `index` and the
+ /// caller's generic loop resumes there, or the cooperative interrupt
+@@ -8239,27 +8250,39 @@ impl Vm {
+         if self.call_depth >= self.max_call_depth {
+             return self.native_call_too_deep(args);
+         }
+-        self.call_depth += 1;
+-        self.gc_block += 1;
+-        let r = match kind {
++        // The probe calls nothing and allocates nothing the collector
++        // owns: it needs neither the depth nor the collection block.
++        let probe = match kind {
+             NativeKind::HasOwnProperty => {
+-                match crate::builtins::fundamental::has_own_plain(self, &this, args) {
+-                    Some(b) => Ok(Value::Bool(b)),
+-                    None => native(self, this, args),
++                crate::builtins::fundamental::has_own_plain(self, &this, args)
++            }
++            // `hasOwnProperty.call(o, k)`: the call of the target takes one
++            // level more, under [`Vm::call`]'s guard.
++            NativeKind::FunctionCall
++                if self.call_depth + 1 < self.max_call_depth
++                    && native_kind(&this) == NativeKind::HasOwnProperty =>
++            {
++                match args.split_first() {
++                    Some((o, rest)) => crate::builtins::fundamental::has_own_plain(self, o, rest),
++                    None => None,
+                 }
+             }
++            _ => None,
++        };
++        if let Some(b) = probe {
++            scrub_args(args);
++            drop(crate::value::Taken::new(this));
++            return Ok(Value::Bool(b));
++        }
++        self.call_depth += 1;
++        self.gc_block += 1;
++        let r = match kind {
+             NativeKind::FunctionCall => self.function_call_at(native, this, args),
+-            NativeKind::Other => native(self, this, args),
++            _ => native(self, this, args),
+         };
+         self.gc_block -= 1;
+         self.call_depth -= 1;
+-        for slot in args.iter_mut() {
+-            if slot.may_be_counted() {
+-                Value::clear(slot);
+-            } else {
+-                std::mem::forget(std::mem::replace(slot, Value::Undefined));
+-            }
+-        }
++        scrub_args(args);
+         r
+     }
+ 
+@@ -11942,6 +11965,20 @@ fn set_value_slot(slot: &mut Value, v: Value) {
+     }
+ }
+ 
++/// Release a native call's argument registers (see
++/// [`Vm::call_native_at`]): a call has a few arguments at most, so one at a
++/// time, without the four-at-a-time walk of [`scrub_registers`].
++#[inline(always)]
++fn scrub_args(args: &mut [Value]) {
++    for slot in args.iter_mut() {
++        if slot.may_be_counted() {
++            Value::clear(slot);
++        } else {
++            std::mem::forget(std::mem::replace(slot, Value::Undefined));
++        }
++    }
++}
++
+ /// Reset every register to `undefined`. A string, symbol or bigint is
+ /// released, out of line (if it owns anything: a string stored inline does
+ /// not); anything else (objects are traced, not counted) is overwritten
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index b452af6..a538974 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -3114,3 +3114,77 @@ fn builtin_calls_check(src: &str) {
+         );
+     }
+ }
++
++/// `hasOwnProperty`, called directly or through `Function.prototype.call`,
++/// answers a plain object's string key without entering the builtin: the
++/// answer, the errors and the depth at which the call stops fitting stay
++/// those of the builtin itself. Accessors are reported, never run; a key
++/// that must be converted, a receiver that is not plain and a missing key
++/// take the builtin. Both tiers agree, under every op budget too.
++#[test]
++fn has_own_property_probe_needs_no_activation() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var hop = Object.prototype.hasOwnProperty;
++            var runs = 0;
++            var o = { get g() { runs++; return 1; }, set s(v) { runs++; } };
++            o.plain = 0;
++            var keys = ["g", "s", "plain", "nope", "0"];
++            var seen = [];
++            for (var i = 0; i < 20; i++) {
++                var k = keys[i % keys.length];
++                seen.push(+o.hasOwnProperty(k) + +hop.call(o, k) + +hop.call([1], k)
++                    + +hop.call("abc", k) + +hop.call(Object.create(o), k));
++            }
++            out.push(seen.join(""), runs, hop.call(o), o.hasOwnProperty(undefined));
++            var e1 = "none";
++            try { hop.call(null, "x"); } catch (e) { e1 = e.constructor.name + ":" + (e.stack.split("\n")[0]); }
++            out.push(e1);
++            // At each of the last levels before the limit: the direct call,
++            // the call through `call`, and through `call` of `call`.
++            var at = [], top = 0;
++            function probe() {
++                var r = [];
++                try { r.push(o.hasOwnProperty("plain")); } catch (e) { r.push(e.name); }
++                try { r.push(hop.call(o, "plain")); } catch (e) { r.push(e.name); }
++                try { r.push(hop.call.call(hop, o, "plain")); } catch (e) { r.push(e.name); }
++                return r.join("/");
++            }
++            function down(d) {
++                top = d;
++                try { down(d + 1); } catch (e) { if (top - d < 3) at.push(probe()); throw e; }
++            }
++            try { down(0); } catch (e) { out.push(e.name, at.join(";")); }
++        })();
++        console.log(out.join(" | "));
++    "#;
++    std::thread::Builder::new()
++        .stack_size(256 << 20)
++        .spawn(move || {
++            let [stack, reg] = both_tiers(src);
++            let base = run_budgeted(&stack, None);
++            assert_eq!(
++                base.0,
++                ["22202222022220222202 | 0 | false | false \
++                  | TypeError:TypeError: Cannot convert undefined or null to object \
++                  | RangeError | true/RangeError/RangeError"],
++                "{base:?}"
++            );
++            assert_eq!(run_budgeted(&reg, None), base);
++            let total = 1_000_000
++                - run_budgeted(&stack, Some(1_000_000))
++                    .2
++                    .expect("budget installed");
++            for k in (0..=total + 2).step_by(101) {
++                assert_eq!(
++                    run_budgeted(&stack, Some(k)),
++                    run_budgeted(&reg, Some(k)),
++                    "budget {k} diverged"
++                );
++            }
++        })
++        .unwrap()
++        .join()
++        .unwrap();
++}
+-- 
+2.43.0
+

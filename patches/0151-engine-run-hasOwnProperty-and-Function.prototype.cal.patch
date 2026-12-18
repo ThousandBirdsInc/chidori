@@ -1,0 +1,535 @@
+From 1bba3624b55e880346076916e45910c65c449d0b Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Fri, 18 Dec 2026 00:04:56 +0000
+Subject: [PATCH] engine: run hasOwnProperty and Function.prototype.call in
+ place at call sites
+
+A native function now carries the builtin it is (NativeKind), set only on
+the realm's own hasOwnProperty and Function.prototype.call when the realm
+is built. A register-tier call whose callee is still exactly one of those
+objects goes to call_builtin_at instead of the generic native call:
+
+- hasOwnProperty on a plain object with a string key is answered with one
+  probe of the object's own keys, without calling the closure;
+- call on a native or bytecode target calls the target directly with the
+  first argument as receiver and the rest read from the caller's
+  registers, without the closure, its argument clone or the extra
+  Vm::call dispatch; a hasOwnProperty target takes the plain-object probe
+  too.
+
+Depth accounting, the collection block, errors for non-callable receivers
+and the depth limit, and every fallback stay as the closures do them, and a
+replaced builtin is a different object, so it takes the ordinary path.
+
+Console benchmark: Ir 10,553.6M -> 10,501.5M (-0.49%), D1mr unchanged
+within run-to-run noise.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs |  35 +++--
+ crates/chidori-js/src/builtins/mod.rs         |   1 +
+ crates/chidori-js/src/exec.rs                 | 132 +++++++++++++++-
+ crates/chidori-js/src/gc.rs                   |   1 +
+ crates/chidori-js/src/value.rs                |  21 +++
+ crates/chidori-js/src/vm.rs                   |  21 +++
+ crates/chidori-js/tests/smoke.rs              | 141 ++++++++++++++++++
+ 7 files changed, 336 insertions(+), 16 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index e1a09e8..0e176f4 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -804,21 +804,31 @@ fn store_property(
+     Ok(())
+ }
+ 
++/// `Object.prototype.hasOwnProperty` for a plain object asked about a
++/// string key — the guard of every `for (k in o)` copy loop — which has
++/// nothing to convert and no exotic own property to consider: the answer
++/// is one probe of its own keys. `None` for any other receiver or key,
++/// which the full algorithm answers.
++#[inline(always)]
++pub(crate) fn has_own_plain(vm: &mut Vm, this: &Value, args: &[Value]) -> Option<bool> {
++    if let (Value::Object(o), Some(Value::String(s))) = (this, args.first()) {
++        let b = o.borrow();
++        if matches!(b.internal, Internal::Ordinary) {
++            return Some(match b.own_shape() {
++                Some(shape) => vm.find_str(shape, s).is_some(),
++                None => b.own_contains_key(&crate::value::StrKey(s)),
++            });
++        }
++    }
++    None
++}
++
+ fn install_object(vm: &mut Vm) {
+     let proto = vm.realm.object_proto;
+ 
+     vm.define_method(&proto, "hasOwnProperty", 1, |vm, this, args| {
+-        // A plain object asked about a string key — the guard of every
+-        // `for (k in o)` copy loop — has nothing to convert and no exotic
+-        // own property to consider: the answer is one probe of its own keys.
+-        if let (Value::Object(o), Some(Value::String(s))) = (&this, args.first()) {
+-            let b = o.borrow();
+-            if matches!(b.internal, Internal::Ordinary) {
+-                return Ok(Value::Bool(match b.own_shape() {
+-                    Some(shape) => vm.find_str(shape, s).is_some(),
+-                    None => b.own_contains_key(&crate::value::StrKey(s)),
+-                }));
+-            }
++        if let Some(has) = has_own_plain(vm, &this, args) {
++            return Ok(Value::Bool(has));
+         }
+         let key = vm.to_property_key(&arg(args, 0))?;
+         let o = this_object(vm, &this)?;
+@@ -832,6 +842,7 @@ fn install_object(vm: &mut Vm) {
+         let has = own_property_exists(&o, &key);
+         Ok(Value::Bool(has))
+     });
++    vm.set_native_kind(&proto, "hasOwnProperty", NativeKind::HasOwnProperty);
+ 
+     vm.define_method(&proto, "isPrototypeOf", 1, |vm, this, args| {
+         // A non-object argument returns false BEFORE ToObject(this) (so a
+@@ -2133,6 +2144,7 @@ fn install_function(vm: &mut Vm) {
+         let rest = if args.len() > 1 { &args[1..] } else { &[] };
+         vm.call(this, this_arg, rest)
+     });
++    vm.set_native_kind(&proto, "call", NativeKind::FunctionCall);
+     vm.define_method(&proto, "apply", 2, |vm, this, args| {
+         if !vm.is_callable(&this) {
+             return Err(vm.throw_type("Function.prototype.apply called on non-callable"));
+@@ -2258,6 +2270,7 @@ fn install_function(vm: &mut Vm) {
+             length: 0,
+             func: std::rc::Rc::new(|_vm, _t, _a| Ok(Value::Undefined)),
+             construct: None,
++            kind: crate::value::NativeKind::Other,
+         })));
+ 
+     let has_instance = vm.realm.symbol_has_instance.clone();
+diff --git a/crates/chidori-js/src/builtins/mod.rs b/crates/chidori-js/src/builtins/mod.rs
+index 6bde68a..8b99ef9 100644
+--- a/crates/chidori-js/src/builtins/mod.rs
++++ b/crates/chidori-js/src/builtins/mod.rs
+@@ -245,6 +245,7 @@ fn install_restricted_properties(vm: &mut Vm) {
+             ))
+         }),
+         construct: None,
++        kind: crate::value::NativeKind::Other,
+     };
+     let tte = vm.alloc(ObjectData::new(
+         Some(vm.realm.function_proto),
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 12fe550..b78f29c 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -185,12 +185,13 @@ fn inline_pos_within(reg: &crate::reg::RegProto, mut p: Option<u32>, site: u32)
+     false
+ }
+ 
+-/// Peek a call op's callee: the Rust closure when it is a native function.
++/// Peek a call op's callee: the Rust closure when it is a native function,
++/// with the builtin it is (see [`NativeKind`]).
+ #[inline]
+-fn peek_native(v: &Value) -> Option<NativeFn> {
++fn peek_native(v: &Value) -> Option<(NativeFn, NativeKind)> {
+     if let Value::Object(o) = v {
+         if let Internal::Function(FunctionInner::Native(nf)) = &o.borrow().internal {
+-            return Some(nf.func.clone());
++            return Some((nf.func.clone(), nf.kind));
+         }
+     }
+     None
+@@ -6680,13 +6681,30 @@ impl Vm {
+                                     continue 'frame;
+                                 }
+                             }
+-                        } else if let Some(native) = peek_native(&func_v) {
++                        } else if let Some((native, kind)) = peek_native(&func_v) {
+                             // A native function reads its arguments where
+                             // they lie, in the canonical registers, which
+                             // are cleared once it is back.
+                             $settle!();
+                             drop(crate::value::Taken::new(func_v));
+-                            self.call_native_at(native, this_v, regs, $at as usize, $argc as usize)
++                            if kind == NativeKind::Other {
++                                self.call_native_at(
++                                    native,
++                                    this_v,
++                                    regs,
++                                    $at as usize,
++                                    $argc as usize,
++                                )
++                            } else {
++                                self.call_builtin_at(
++                                    native,
++                                    kind,
++                                    this_v,
++                                    regs,
++                                    $at as usize,
++                                    $argc as usize,
++                                )
++                            }
+                         } else {
+                             // Arguments MOVE out of their (dead) canonical slots
+                             // into the pooled buffer — same ownership shape as the
+@@ -8195,6 +8213,110 @@ impl Vm {
+         r
+     }
+ 
++    /// [`Vm::call_native_at`] for a builtin with a [`NativeKind`] (its
++    /// closure is `native`), whose common case runs here without the
++    /// closure:
++    ///
++    /// - `hasOwnProperty` on a plain object with a string key: one probe of
++    ///   its own keys;
++    /// - `call`: see [`Vm::function_call_at`].
++    #[inline(never)]
++    fn call_builtin_at(
++        &mut self,
++        native: NativeFn,
++        kind: NativeKind,
++        this: Value,
++        regs: &mut [Value; REG_WINDOW],
++        at: usize,
++        argc: usize,
++    ) -> Result<Value, Value> {
++        // A zero-argument window's `at` may sit one past the register file.
++        let args: &mut [Value] = if argc == 0 {
++            &mut []
++        } else {
++            &mut regs[at..at + argc]
++        };
++        if self.call_depth >= self.max_call_depth {
++            return self.native_call_too_deep(args);
++        }
++        self.call_depth += 1;
++        self.gc_block += 1;
++        let r = match kind {
++            NativeKind::HasOwnProperty => {
++                match crate::builtins::fundamental::has_own_plain(self, &this, args) {
++                    Some(b) => Ok(Value::Bool(b)),
++                    None => native(self, this, args),
++                }
++            }
++            NativeKind::FunctionCall => self.function_call_at(native, this, args),
++            NativeKind::Other => native(self, this, args),
++        };
++        self.gc_block -= 1;
++        self.call_depth -= 1;
++        for slot in args.iter_mut() {
++            if slot.may_be_counted() {
++                Value::clear(slot);
++            } else {
++                std::mem::forget(std::mem::replace(slot, Value::Undefined));
++            }
++        }
++        r
++    }
++
++    /// `Function.prototype.call` (the closure `native`) with `this` and
++    /// `args`, entered as its own activation is. A native or bytecode
++    /// target is called here with the first argument as its receiver and
++    /// the rest as its arguments, read where they lie: a native one under
++    /// the depth guard [`Vm::call`] applies (`hasOwnProperty`'s common case
++    /// answered without its closure), a bytecode one through [`Vm::call`]
++    /// itself. Any other receiver is the closure's to handle.
++    #[inline]
++    fn function_call_at(
++        &mut self,
++        native: NativeFn,
++        this: Value,
++        args: &[Value],
++    ) -> Result<Value, Value> {
++        // `Some(None)`: a bytecode target.
++        let target = match &this {
++            Value::Object(t) => match &t.borrow().internal {
++                Internal::Function(FunctionInner::Native(nf)) => {
++                    Some(Some((nf.func.clone(), nf.kind)))
++                }
++                Internal::Function(FunctionInner::Bytecode(_)) => Some(None),
++                _ => None,
++            },
++            _ => None,
++        };
++        let Some(target) = target else {
++            return native(self, this, args);
++        };
++        let (this_arg, rest) = match args.split_first() {
++            Some((first, rest)) => (first, rest),
++            None => (&Value::Undefined, &[][..]),
++        };
++        match target {
++            // [`Vm::call`]'s guard: past the limit, it throws.
++            Some((f, k)) if self.call_depth < self.max_call_depth => {
++                self.call_depth += 1;
++                self.gc_block += 1;
++                let r = match k {
++                    NativeKind::HasOwnProperty => {
++                        match crate::builtins::fundamental::has_own_plain(self, this_arg, rest) {
++                            Some(b) => Ok(Value::Bool(b)),
++                            None => f(self, this_arg.clone(), rest),
++                        }
++                    }
++                    _ => f(self, this_arg.clone(), rest),
++                };
++                self.gc_block -= 1;
++                self.call_depth -= 1;
++                r
++            }
++            _ => self.call(this, this_arg.clone(), rest),
++        }
++    }
++
+     /// [`Vm::call_native_at`] at the call-depth limit: the RangeError, made
+     /// at the depth the call would have run at, with the argument registers
+     /// scrubbed all the same.
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 6401857..b3a6439 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1364,6 +1364,7 @@ impl Trace for Internal {
+                         length: _,
+                         func: _,
+                         construct: _,
++                        kind: _,
+                     } = &**nf;
+                 }
+             },
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 3795a51..954a60f 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -3779,6 +3779,26 @@ pub struct NativeFunction {
+     pub func: NativeFn,
+     /// Native constructor (e.g. `new Map()`), if this is constructable.
+     pub construct: Option<NativeFn>,
++    /// Which builtin this is, for the few a call site runs without calling
++    /// `func` (see [`NativeKind`]).
++    pub kind: NativeKind,
++}
++
++/// The identity of a builtin whose call the interpreter may run in place.
++/// Only the realm's own builtin object carries a kind other than `Other`,
++/// set when the realm is built, so a call through a value that is still
++/// that object is a call of exactly that builtin: replacing the property
++/// (`Object.prototype.hasOwnProperty = …`) leaves the site holding some
++/// other function, which takes the ordinary path. A kind only chooses a
++/// faster way to compute what `func` itself computes.
++#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
++pub enum NativeKind {
++    #[default]
++    Other,
++    /// `Object.prototype.hasOwnProperty`.
++    HasOwnProperty,
++    /// `Function.prototype.call`.
++    FunctionCall,
+ }
+ 
+ #[derive(Clone)]
+@@ -3884,6 +3904,7 @@ mod kind_fast_path_tests {
+                 length: 0,
+                 func: Rc::new(|_, _, _| Ok(Value::Undefined)),
+                 construct: None,
++                kind: NativeKind::Other,
+             }))),
+         ));
+         let obj = JsObject::ordinary(None);
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 1b9e713..cbf49b1 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -954,6 +954,7 @@ impl Vm {
+             length,
+             func: Rc::new(func),
+             construct: None,
++            kind: crate::value::NativeKind::Other,
+         };
+         let obj = self.alloc(ObjectData::new(
+             Some(self.realm.function_proto),
+@@ -1004,6 +1005,7 @@ impl Vm {
+             length,
+             func: Rc::new(call),
+             construct: Some(Rc::new(construct)),
++            kind: crate::value::NativeKind::Other,
+         };
+         let obj = self.alloc(ObjectData::new(
+             Some(self.realm.function_proto),
+@@ -1074,6 +1076,25 @@ impl Vm {
+             .own_insert(PropertyKey::str(name), Property::builtin(Value::Object(f)));
+     }
+ 
++    /// Mark the native function at `target[name]` (an own data property,
++    /// just defined by the realm's setup) as the builtin `kind`.
++    pub(crate) fn set_native_kind(
++        &self,
++        target: &JsObject,
++        name: &str,
++        kind: crate::value::NativeKind,
++    ) {
++        let f = target
++            .borrow()
++            .own_get(&crate::value::StrKeyRef(name))
++            .and_then(|p| p.value().cloned());
++        if let Some(Value::Object(f)) = f {
++            if let Internal::Function(FunctionInner::Native(nf)) = &mut f.borrow_mut().internal {
++                nf.kind = kind;
++            }
++        }
++    }
++
+     pub fn define_value(&self, target: &JsObject, name: &str, value: Value) {
+         target
+             .borrow_mut()
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index fa799ca..b452af6 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -2973,3 +2973,144 @@ fn inlined_calls_whose_result_is_unread_only_leave() {
+         );
+     }
+ }
++
++/// `hasOwnProperty` and `Function.prototype.call`, which a register-tier
++/// call site runs without their closures when the callee is still exactly
++/// that builtin (`NativeKind`): plain and exotic receivers, keys of every
++/// kind, a key whose conversion runs code, getters (never run), missing
++/// arguments, thrown errors with their stack text, `call` on native,
++/// bytecode, bound and non-callable targets, recursion through `call` to
++/// the depth limit, and both builtins replaced by user functions. Both
++/// tiers agree, under every op budget too.
++#[test]
++fn builtin_calls_run_in_place_keep_their_semantics() {
++    let src = r#"
++        var out = [];
++        (function () {
++            var log = [];
++            var hop = Object.prototype.hasOwnProperty;
++            var o = { a: 1, get g() { log.push("get"); return 2; } };
++            var sym = Symbol("s");
++            o[sym] = 3;
++            o[7] = 4;
++            var dict = {};
++            for (var i = 0; i < 40; i++) dict["k" + i] = i;
++            delete dict.k3;
++            var arr = [1, 2];
++            var prox = new Proxy({ p: 1 }, {
++                getOwnPropertyDescriptor: function (t, k) {
++                    log.push("gopd:" + String(k));
++                    return Object.getOwnPropertyDescriptor(t, k);
++                }
++            });
++            var key = { toString: function () { log.push("ts"); return "a"; } };
++            var res = [];
++            for (var r = 0; r < 3; r++) {
++                res.push(
++                    o.hasOwnProperty("a"), o.hasOwnProperty("b"), o.hasOwnProperty("g"),
++                    o.hasOwnProperty(sym), o.hasOwnProperty(7), o.hasOwnProperty("7"),
++                    o.hasOwnProperty(key), o.hasOwnProperty(),
++                    dict.hasOwnProperty("k2"), dict.hasOwnProperty("k3"),
++                    arr.hasOwnProperty("length"), arr.hasOwnProperty(1), arr.hasOwnProperty("2"),
++                    prox.hasOwnProperty("p"), "x".hasOwnProperty("length"),
++                    hop.call(o, "a"), hop.call(o, "zz"), hop.call(o, sym), hop.call(o),
++                    hop.call(dict, "k5"), hop.call(arr, 0), hop.call(prox, "q"), hop.call(o, key),
++                    hop.call(o, "a", "extra")
++                );
++            }
++            out.push(res.join(","), log.join(","));
++            var errs = [];
++            try { hop.call(null, "a"); } catch (e) { errs.push(e.name); }
++            try { hop.call(); } catch (e) { errs.push(e.name); }
++            try { hop.call(undefined, { toString: function () { throw new Error("key!"); } }); }
++            catch (e) { errs.push(e.message); }
++            try { Function.prototype.call.call({}); } catch (e) { errs.push(e.name); }
++            out.push(errs.join(","));
++            function f(a, b) { return [this === undefined ? "u" : this.n, a, b].join("/"); }
++            var bound = f.bind({ n: "B" }, "x");
++            var calls = [];
++            for (var r = 0; r < 3; r++) {
++                calls.push(
++                    f.call({ n: 1 }, 2, 3), f.call(), f.call({ n: 4 }), bound.call({ n: 5 }, "y"),
++                    Array.prototype.push.call(arr, r), Object.prototype.toString.call([]),
++                    Function.prototype.call.call(f, { n: 6 }, 7), String.prototype.slice.call("abc", 1)
++                );
++            }
++            out.push(calls.join(","), arr.length);
++            function thrower(x) { if (x > 1) throw new Error("boom" + x); return x; }
++            function viaCall(x) { return thrower.call(null, x); }
++            try { viaCall(1); viaCall(2); } catch (e) {
++                out.push(e.message, e.stack.split("\n").map(function (l) { return l.trim().split(" ")[1]; }).join(">"));
++            }
++            var depth = 0;
++            function rec() { depth++; return rec.call(null); }
++            try { rec(); } catch (e) { out.push(e.name, depth > 100); }
++            var depth2 = 0;
++            function rec2() { depth2++; return hop.call(o, "a") && rec2(); }
++            try { rec2(); } catch (e) { out.push(e.name, depth2 > 100); }
++            Object.prototype.hasOwnProperty = function (k) { return "own:" + k; };
++            out.push(o.hasOwnProperty("a"), hop.call(o, "a"), Object.prototype.hasOwnProperty.call(o, "q"));
++            Object.prototype.hasOwnProperty = hop;
++            var realCall = Function.prototype.call;
++            Function.prototype.call = function (t, k) { return "call:" + k; };
++            out.push(hop.call(o, "a"), f.call(null, 1));
++            Function.prototype.call = realCall;
++            out.push(hop.call(o, "a"), o.hasOwnProperty("a"));
++            // Each builtin call at the last few depths before the limit.
++            var near = [], deepest = 0;
++            function probe(d) {
++                var r = [d > deepest - 4];
++                try { r.push(hop.call(o, "a")); } catch (e) { r.push(e.name); }
++                try { r.push(o.hasOwnProperty("a")); } catch (e) { r.push(e.name); }
++                try { r.push(Object.prototype.toString.call(o)); } catch (e) { r.push(e.name); }
++                try { r.push(f.call(null, 1)); } catch (e) { r.push(e.name); }
++                try { r.push(Function.prototype.call.call(hop, o, "a")); } catch (e) { r.push(e.name); }
++                near.push(r.join(","));
++            }
++            function down(d) {
++                deepest = d;
++                try { down(d + 1); } catch (e) { if (deepest - d < 4) probe(d); throw e; }
++            }
++            try { down(0); } catch (e) { out.push(e.name, near.join(";")); }
++        })();
++        console.log(out.join(" | "));
++    "#;
++    // The recursions go to the call-depth limit, which is set for a main
++    // thread's stack (as in `native_calls_read_arguments_in_place`).
++    std::thread::Builder::new()
++        .stack_size(256 << 20)
++        .spawn(move || builtin_calls_check(src))
++        .unwrap()
++        .join()
++        .unwrap();
++}
++
++fn builtin_calls_check(src: &str) {
++    let [stack, reg] = both_tiers(src);
++    let base = run_budgeted(&stack, None);
++    let row = "true,false,true,true,true,true,true,false,true,false,true,true,false,true,true,\
++               true,false,true,false,true,true,false,true,true";
++    let want = format!(
++        "{row},{row},{row} | ts,gopd:p,gopd:q,ts,ts,gopd:p,gopd:q,ts,ts,gopd:p,gopd:q,ts \
++         | TypeError,TypeError,key!,TypeError \
++         | 1/2/3,//,4//,B/x/y,3,[object Array],6/7/,bc,1/2/3,//,4//,B/x/y,4,[object Array],6/7/,bc,\
++         1/2/3,//,4//,B/x/y,5,[object Array],6/7/,bc | 5 \
++         | boom2 | boom2>thrower>viaCall \
++         | RangeError | true | RangeError | true \
++         | own:a | true | own:q | call:a | call:1 | true | true | RangeError \
++         | true,RangeError,true,RangeError,RangeError,RangeError;true,true,true,[object Object],RangeError,RangeError"
++    );
++    assert_eq!(base.0, [want], "{base:?}");
++    assert_eq!(run_budgeted(&reg, None), base);
++    let total = 1_000_000
++        - run_budgeted(&stack, Some(1_000_000))
++            .2
++            .expect("budget installed");
++    for k in (0..=total + 2).step_by(97) {
++        assert_eq!(
++            run_budgeted(&stack, Some(k)),
++            run_budgeted(&reg, Some(k)),
++            "budget {k} diverged"
++        );
++    }
++}
+-- 
+2.43.0
+
