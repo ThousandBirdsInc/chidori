@@ -1933,6 +1933,20 @@ pub enum PropertyKind {
     Accessor(Box<AccessorPair>),
 }
 
+/// The value held by the `prototype` data property of an ordinary function
+/// whose prototype object has not been made yet (see
+/// `Vm::materialize_prototype`). `Uninitialized` (the TDZ marker) is never
+/// otherwise stored in a property, and it is never handed to script: every
+/// reader that could see a function's `prototype` slot makes the object
+/// first, and the inline caches never answer from that slot unchecked.
+pub const PENDING_PROTOTYPE: Value = Value::Uninitialized;
+
+/// Whether a data property's value is [`PENDING_PROTOTYPE`].
+#[inline(always)]
+pub fn is_pending_prototype(v: &Value) -> bool {
+    matches!(v, Value::Uninitialized)
+}
+
 /// An accessor property's functions. Each is a callable object or absent,
 /// so it is held as an object reference and not as a general value.
 #[derive(Clone, Copy, Default)]
@@ -1988,10 +2002,11 @@ impl Property {
             configurable: false,
         }
     }
+    /// The data value; `None` for an accessor or a pending prototype.
     pub fn value(&self) -> Option<&Value> {
         match &self.kind {
-            PropertyKind::Data { value, .. } => Some(value),
-            PropertyKind::Accessor(_) => None,
+            PropertyKind::Data { value, .. } if !is_pending_prototype(value) => Some(value),
+            _ => None,
         }
     }
     /// The attributes as shape bits (`crate::shape::ATTR_*`).
@@ -2059,10 +2074,11 @@ impl<'a> PropRef<'a> {
         }
     }
     #[inline]
+    /// The data value; `None` for an accessor or a pending prototype.
     pub fn value(&self) -> Option<&'a Value> {
         match self.kind {
-            PropertyKind::Data { value, .. } => Some(value),
-            PropertyKind::Accessor(_) => None,
+            PropertyKind::Data { value, .. } if !is_pending_prototype(value) => Some(value),
+            _ => None,
         }
     }
     /// An owned copy of the property.

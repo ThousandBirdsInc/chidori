@@ -10806,7 +10806,19 @@ impl Vm {
         // an object whose [[Prototype]] is %Generator%/%AsyncGenerator% with
         // no `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
         // written once the function object exists.
-        let proto_obj = if ctor_like {
+        // An ORDINARY function's prototype object is made on first
+        // observation instead ([`Vm::materialize_prototype`]): its slot holds
+        // [`crate::value::PENDING_PROTOTYPE`] until then. Nothing distinguishes an object
+        // made now from one made later — a fresh ordinary object whose
+        // [[Prototype]] is this realm's %Object.prototype% and whose one
+        // property is `constructor` → F — so the delay is unobservable,
+        // and most closures are never constructed nor have `.prototype`
+        // read. Class constructors stay eager (their prototype object
+        // carries the methods, made by the class definition right away).
+        let lazy = kind == FuncKind::Normal;
+        let proto_obj = if lazy {
+            None
+        } else if ctor_like {
             Some(self.alloc(ObjectData::new_shaped_one(
                 Some(self.realm.object_proto),
                 shapes.prototype_object.clone(),
@@ -10825,6 +10837,8 @@ impl Vm {
         };
         if let Some(p) = &proto_obj {
             slots.push(hidden(Value::Object(*p)));
+        } else if lazy {
+            slots.push(hidden(crate::value::PENDING_PROTOTYPE));
         }
         let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
         data.internal = Internal::Function(FunctionInner::Bytecode(bf));
@@ -10841,6 +10855,51 @@ impl Vm {
             }
         }
         obj
+    }
+
+    /// Make the `prototype` object of `f` if it is still pending
+    /// ([`crate::value::PENDING_PROTOTYPE`], see [`Vm::make_closure`]):
+    /// exactly the object
+    /// `make_closure` would have made eagerly — [[Prototype]]
+    /// %Object.prototype%, extensible, one property `constructor` → `f`
+    /// (writable, non-enumerable, configurable) — written into the slot in
+    /// place, so the property's position and attributes are unchanged.
+    /// A no-op for anything else. Callable at any time: the slot is written
+    /// whatever its attributes (a frozen function's pending prototype is
+    /// still the same unobserved object).
+    pub fn materialize_prototype(&self, f: &JsObject) {
+        let key = crate::value::StrKeyRef("prototype");
+        {
+            let b = f.borrow();
+            let pending = matches!(b.internal, Internal::Function(FunctionInner::Bytecode(_)))
+                && matches!(
+                    b.own_get(&key),
+                    Some(PropRef {
+                        kind: PropertyKind::Data { value },
+                        ..
+                    }) if crate::value::is_pending_prototype(value)
+                );
+            if !pending {
+                return;
+            }
+        }
+        let shapes = self
+            .realm
+            .fn_shapes
+            .get_or_init(|| crate::realm::FnShapes::new(&self.realm.shape_root));
+        let p = self.alloc(ObjectData::new_shaped_one(
+            Some(self.realm.object_proto),
+            shapes.prototype_object.clone(),
+            PropertyKind::Data {
+                value: Value::Object(*f),
+            },
+            false,
+        ));
+        if let Some(slot) = f.borrow_mut().own_get_mut(&key) {
+            *slot.kind = PropertyKind::Data {
+                value: Value::Object(p),
+            };
+        }
     }
 
     // =====================================================================

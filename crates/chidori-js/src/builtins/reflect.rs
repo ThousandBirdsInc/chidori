@@ -133,7 +133,7 @@ pub fn install(vm: &mut Vm) {
             }
             super::materialize_lazy_for_key(vm, &target, &key);
             crate::builtins::fundamental::ns_tdz_check(vm, &target, &key)?;
-            let prop = own_property_descriptor(&target, &key);
+            let prop = own_property_descriptor(vm, &target, &key);
             match prop {
                 None => Ok(Value::Undefined),
                 Some(p) => Ok(descriptor_to_object(vm, &p)),
@@ -289,6 +289,11 @@ fn reflect_get(
         };
         match found {
             Some(prop) => match prop.kind {
+                // A pending function `prototype`: make it, then read again.
+                PropertyKind::Data { value, .. } if is_pending_prototype(&value) => {
+                    vm.materialize_prototype(&cur);
+                    continue;
+                }
                 PropertyKind::Data { value, .. } => return Ok(value),
                 PropertyKind::Accessor(acc) => {
                     return match acc.get {
@@ -444,7 +449,7 @@ pub(crate) fn reflect_set(
     // Receiver.[[GetOwnProperty]]: a module-namespace receiver reads the
     // export's live binding, throwing on an uninitialized (TDZ) one.
     crate::builtins::fundamental::ns_tdz_check(vm, &robj, key)?;
-    match own_property_descriptor(&robj, key) {
+    match own_property_descriptor(vm, &robj, key) {
         Some(p) => match &p.kind {
             PropertyKind::Accessor(_) => Ok(false),
             PropertyKind::Data { .. } => {

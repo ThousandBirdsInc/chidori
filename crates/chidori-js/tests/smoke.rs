@@ -4625,3 +4625,522 @@ fn upvalue_writes_in_the_register_loop() {
         "5/a string long enough to live on the heap:12345|true:7|true:7|6|object,null,s1"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Lazily made function `prototype` objects: an ordinary function's prototype
+// object is only made when something can observe it. Every way of observing
+// it must see exactly what an eager engine shows.
+// ---------------------------------------------------------------------------
+
+/// Runs `body` (which calls `check(name, cond)`) and returns "ok" or the
+/// names of the failed checks.
+fn lazy_proto_checks(body: &str) -> String {
+    let src = format!(
+        r#"
+        var failed = [];
+        function check(name, cond) {{ if (cond !== true) failed.push(name); }}
+        function isFreshProto(F, p) {{
+            return typeof p === "object" && p !== null
+                && Object.getPrototypeOf(p) === Object.prototype
+                && Object.isExtensible(p)
+                && JSON.stringify(Object.getOwnPropertyNames(p)) === '["constructor"]'
+                && p.constructor === F
+                && JSON.stringify(Object.getOwnPropertyDescriptor(p, "constructor"))
+                    === JSON.stringify({{ value: undefined, writable: true, enumerable: false, configurable: true }})
+                        .replace('"value":undefined,', '')
+                        .replace('{{"writable"', '{{"writable"');
+        }}
+        {body}
+        failed.length ? "FAILED: " + failed.join(",") : "ok"
+    "#
+    );
+    run(&src)
+}
+
+#[test]
+fn lazy_prototype_get_paths() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F() {}; }
+        // [[Get]]: stable identity, constructor back-link, fresh object.
+        var A = mk();
+        var p1 = A.prototype, p2 = A.prototype;
+        check("identity", p1 === p2);
+        check("ctor", p1.constructor === A);
+        check("fresh-proto", Object.getPrototypeOf(p1) === Object.prototype);
+        check("own-names", JSON.stringify(Object.getOwnPropertyNames(p1)) === '["constructor"]');
+        var cd = Object.getOwnPropertyDescriptor(p1, "constructor");
+        check("ctor-attrs", cd.value === A && cd.writable && !cd.enumerable && cd.configurable);
+        check("distinct", mk().prototype !== mk().prototype);
+        check("tostring", String(mk().prototype) === "[object Object]");
+        // Reflect.get, with and without a receiver.
+        var B = mk();
+        check("reflect-get", Reflect.get(B, "prototype").constructor === B);
+        var C = mk();
+        check("reflect-get-recv", Reflect.get(C, "prototype", {}) === C.prototype);
+        // Inherited read: the function as a prototype-chain level.
+        var D = mk();
+        var o = Object.create(D);
+        check("inherited", o.prototype === D.prototype && o.prototype.constructor === D);
+        var D2 = mk();
+        var o2 = {}; Object.setPrototypeOf(o2, D2);
+        check("inherited-setproto", o2.prototype.constructor === D2);
+        // Computed key read.
+        var E = mk(); var k = "proto" + "type";
+        check("computed", E[k] === E.prototype && E[k].constructor === E);
+        // `with` scope lookup.
+        var W = mk();
+        var viaWith; with (W) { viaWith = prototype; }
+        check("with", viaWith === W.prototype && viaWith.constructor === W);
+        // Destructuring.
+        var X = mk(); var { prototype: dp } = X;
+        check("destructure", dp === X.prototype && dp.constructor === X);
+        // Proxy wrapping a function (no traps, and a forwarding get trap).
+        var P = mk();
+        var px = new Proxy(P, {});
+        check("proxy-get", px.prototype === P.prototype && px.prototype.constructor === P);
+        var P2 = mk();
+        var px2 = new Proxy(P2, { get(t, k, r) { return Reflect.get(t, k, r); } });
+        check("proxy-trap-get", px2.prototype.constructor === P2);
+        // __lookupGetter__ sees a data property.
+        check("lookupGetter", mk().__lookupGetter__("prototype") === undefined);
+        // isPrototypeOf / Symbol.hasInstance.
+        var H = mk();
+        check("hasInstance", Function.prototype[Symbol.hasInstance].call(H, new H()));
+        var H2 = mk();
+        check("hasInstance-neg", !Function.prototype[Symbol.hasInstance].call(H2, {}));
+        // Function forms without / with their own prototype rules.
+        check("arrow", !(() => 1).hasOwnProperty("prototype"));
+        check("method", !({ m() {} }).m.hasOwnProperty("prototype"));
+        check("async", !(async function () {}).hasOwnProperty("prototype"));
+        var gen = function* () {};
+        check("generator", Object.getPrototypeOf(gen.prototype)
+            === Object.getPrototypeOf(function* () {}).prototype
+            && !gen.prototype.hasOwnProperty("constructor"));
+        var agen = async function* () {};
+        check("async-generator", Object.getPrototypeOf(agen.prototype)
+            === Object.getPrototypeOf(async function* () {}).prototype);
+        class K {}
+        var kd = Object.getOwnPropertyDescriptor(K, "prototype");
+        check("class", !kd.writable && !kd.enumerable && !kd.configurable && K.prototype.constructor === K);
+        var bound = mk().bind(null);
+        check("bound", !bound.hasOwnProperty("prototype") && bound.prototype === undefined);
+        // Declarations, expressions and nested closures all count.
+        function decl() {}
+        check("decl", decl.prototype.constructor === decl);
+        check("nested", isFreshProto(mk(), mk.call(null).prototype) === false);
+        var nf = mk(); check("fresh-helper", isFreshProto(nf, nf.prototype));
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn lazy_prototype_descriptor_and_key_paths() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F(a, b) {}; }
+        // [[GetOwnProperty]].
+        var A = mk();
+        var d = Object.getOwnPropertyDescriptor(A, "prototype");
+        check("gopd-attrs", d.writable === true && d.enumerable === false && d.configurable === false);
+        check("gopd-value", d.value === A.prototype && d.value.constructor === A);
+        var B = mk();
+        var rd = Reflect.getOwnPropertyDescriptor(B, "prototype");
+        check("reflect-gopd", rd.value.constructor === B && rd.value === B.prototype);
+        var C = mk();
+        var ds = Object.getOwnPropertyDescriptors(C);
+        check("gopds", ds.prototype.value === C.prototype && ds.prototype.value.constructor === C);
+        check("gopds-keys", JSON.stringify(Object.keys(ds)) === '["length","name","prototype"]');
+        // [[HasProperty]] / hasOwnProperty / propertyIsEnumerable.
+        var D = mk();
+        check("in", "prototype" in D);
+        check("has-own", D.hasOwnProperty("prototype") && Object.hasOwn(D, "prototype"));
+        check("reflect-has", Reflect.has(mk(), "prototype"));
+        check("not-enumerable", !Object.prototype.propertyIsEnumerable.call(mk(), "prototype"));
+        // [[OwnPropertyKeys]] and the enumeration order.
+        check("names", JSON.stringify(Object.getOwnPropertyNames(mk())) === '["length","name","prototype"]');
+        check("ownKeys", JSON.stringify(Reflect.ownKeys(mk())) === '["length","name","prototype"]');
+        check("keys", Object.keys(mk()).length === 0);
+        check("entries", Object.entries(mk()).length === 0 && Object.values(mk()).length === 0);
+        var fi = []; for (var k in mk()) fi.push(k);
+        check("for-in", fi.length === 0);
+        var E = mk(); E.x = 1; E[0] = 2;
+        check("names-added", JSON.stringify(Object.getOwnPropertyNames(E)) === '["0","length","name","prototype","x"]');
+        check("added-proto", E.prototype.constructor === E);
+        var fi2 = []; for (var k2 in E) fi2.push(k2);
+        check("for-in-added", JSON.stringify(fi2) === '["0","x"]');
+        var F2 = mk(); delete F2.name;
+        check("names-deleted", JSON.stringify(Object.getOwnPropertyNames(F2)) === '["length","prototype"]');
+        check("deleted-proto", F2.prototype.constructor === F2);
+        var G = mk(); for (var i = 0; i < 20; i++) G["p" + i] = i; delete G.p3;
+        check("dict-mode", G.prototype.constructor === G
+            && Object.getOwnPropertyNames(G).indexOf("prototype") === 2);
+        // Copying and serialising.
+        var H = mk(); H.y = 3;
+        check("assign", JSON.stringify(Object.assign({}, H)) === '{"y":3}');
+        check("spread", JSON.stringify({ ...H }) === '{"y":3}');
+        check("json-fn", JSON.stringify(mk()) === undefined && JSON.stringify({ f: mk() }) === "{}");
+        var J = mk();
+        check("json-proto", JSON.stringify(J.prototype) === "{}");
+        check("json-replacer", JSON.stringify({ a: 1 }, function (k, v) { return v; }) === '{"a":1}');
+        // Proxy traps that consult the target's descriptor (invariants).
+        var P = mk();
+        var px = new Proxy(P, {
+            getOwnPropertyDescriptor(t, k) { return Reflect.getOwnPropertyDescriptor(t, k); },
+        });
+        var pd = Object.getOwnPropertyDescriptor(px, "prototype");
+        check("proxy-gopd", pd.value === P.prototype && pd.value.constructor === P && !pd.configurable);
+        var P2 = mk();
+        var px2 = new Proxy(P2, { ownKeys(t) { return Reflect.ownKeys(t); } });
+        check("proxy-ownKeys", JSON.stringify(Object.getOwnPropertyNames(px2)) === '["length","name","prototype"]');
+        var P3 = mk();
+        var px3 = new Proxy(P3, { has(t, k) { return k in t; } });
+        check("proxy-has", "prototype" in px3);
+        var P4 = mk();
+        var px4 = new Proxy(P4, {});
+        check("proxy-gopd-plain", Object.getOwnPropertyDescriptor(px4, "prototype").value.constructor === P4);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn lazy_prototype_write_define_delete_paths() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F() {}; }
+        // [[Set]] before any read: the replaced object is never made.
+        var A = mk(); var X = { tag: 1 };
+        A.prototype = X;
+        check("set", A.prototype === X && Object.getPrototypeOf(new A()) === X);
+        var B = mk();
+        check("reflect-set", Reflect.set(B, "prototype", 5) && B.prototype === 5);
+        var B2 = mk(); B2["proto" + "type"] = 7;
+        check("computed-set", B2.prototype === 7);
+        var B3 = mk(); var px = new Proxy(B3, {}); px.prototype = 9;
+        check("proxy-set", B3.prototype === 9);
+        // Set through a receiver that inherits from the function.
+        var C = mk(); var o = Object.create(C); o.prototype = 4;
+        check("inherited-set", o.prototype === 4 && o.hasOwnProperty("prototype")
+            && C.prototype.constructor === C);
+        // [[DefineOwnProperty]].
+        var D = mk();
+        Object.defineProperty(D, "prototype", { value: X });
+        check("define-value", D.prototype === X);
+        var E = mk();
+        Object.defineProperty(E, "prototype", { writable: false });
+        var ed = Object.getOwnPropertyDescriptor(E, "prototype");
+        check("define-ro", !ed.writable && ed.value.constructor === E && E.prototype === ed.value);
+        var threw = false;
+        try { Object.defineProperty(E, "prototype", { value: {} }); } catch (e) { threw = e instanceof TypeError; }
+        check("define-ro-other-throws", threw);
+        var same = true;
+        try { Object.defineProperty(E, "prototype", { value: E.prototype }); } catch (e) { same = false; }
+        check("define-ro-same-ok", same);
+        var F = mk();
+        var F_ro_first = mk();
+        Object.defineProperty(F_ro_first, "prototype", { writable: false });
+        var t2 = false;
+        try { Object.defineProperty(F_ro_first, "prototype", { value: undefined }); } catch (e) { t2 = true; }
+        check("define-ro-undefined-throws", t2 && typeof F_ro_first.prototype === "object");
+        var t3 = false;
+        try { Object.defineProperty(F, "prototype", { enumerable: true }); } catch (e) { t3 = e instanceof TypeError; }
+        check("define-nonconfig", t3 && F.prototype.constructor === F);
+        var G = mk();
+        check("reflect-define", Reflect.defineProperty(G, "prototype", { value: 1 }) && G.prototype === 1);
+        var G2 = mk();
+        Object.defineProperties(G2, { prototype: { value: 2 } });
+        check("define-properties", G2.prototype === 2);
+        var G3 = mk();
+        var px3 = new Proxy(G3, { defineProperty(t, k, d) { return Reflect.defineProperty(t, k, d); } });
+        Object.defineProperty(px3, "prototype", { writable: false });
+        check("proxy-define", G3.prototype.constructor === G3
+            && !Object.getOwnPropertyDescriptor(G3, "prototype").writable);
+        // [[Delete]] (non-configurable).
+        var H = mk();
+        check("delete", (delete H.prototype) === false && H.prototype.constructor === H);
+        var H2 = mk();
+        check("reflect-delete", Reflect.deleteProperty(H2, "prototype") === false);
+        var H3 = mk(), t4 = false;
+        (function () { "use strict"; try { delete H3.prototype; } catch (e) { t4 = e instanceof TypeError; } })();
+        check("strict-delete", t4);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn lazy_prototype_integrity_level_paths() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F() {}; }
+        var A = mk(); Object.freeze(A);
+        var ad = Object.getOwnPropertyDescriptor(A, "prototype");
+        check("freeze", Object.isFrozen(A) && !ad.writable && !ad.configurable
+            && ad.value.constructor === A && A.prototype === ad.value);
+        check("freeze-proto-unfrozen", !Object.isFrozen(A.prototype) && Object.isExtensible(A.prototype));
+        var t = false;
+        (function () { "use strict"; try { A.prototype = 1; } catch (e) { t = e instanceof TypeError; } })();
+        check("frozen-strict-set", t && typeof A.prototype === "object");
+        A.prototype = 2;
+        check("frozen-sloppy-set", typeof A.prototype === "object");
+        var B = mk(); Object.seal(B);
+        check("seal", Object.isSealed(B) && !Object.isFrozen(B)
+            && Object.getOwnPropertyDescriptor(B, "prototype").writable && B.prototype.constructor === B);
+        var C = mk(); Object.preventExtensions(C);
+        check("prevent", !Object.isExtensible(C) && C.prototype.constructor === C);
+        var C2 = mk(); Object.preventExtensions(C2); C2.prototype = 3;
+        check("prevent-set", C2.prototype === 3);
+        check("isFrozen-fresh", !Object.isFrozen(mk()) && !Object.isSealed(mk()));
+        var D = mk(); Reflect.preventExtensions(D);
+        check("reflect-prevent", D.prototype.constructor === D);
+        var E = mk(); var ep = new Proxy(E, {}); Object.freeze(ep);
+        check("proxy-freeze", Object.isFrozen(E) && E.prototype.constructor === E);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn lazy_prototype_construct_paths() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F(v) { this.v = v; }; }
+        // `new F` makes the object and links instances to it.
+        var A = mk(); var a = new A(1);
+        check("new", Object.getPrototypeOf(a) === A.prototype && a.constructor === A && a.v === 1);
+        check("new-instanceof", a instanceof A);
+        var A2 = mk(); var a2 = new A2(); var a3 = new A2();
+        check("new-shared", Object.getPrototypeOf(a2) === Object.getPrototypeOf(a3));
+        // Reflect.construct, including another new.target.
+        var B = mk(); var b = Reflect.construct(B, [2]);
+        check("construct", Object.getPrototypeOf(b) === B.prototype && b.v === 2);
+        var B2 = mk(); var b2 = Reflect.construct(Object, [], B2);
+        check("construct-newtarget", Object.getPrototypeOf(b2) === B2.prototype);
+        var B3 = mk(); var b3 = Reflect.construct(Array, [], B3);
+        check("construct-builtin-newtarget", Array.isArray(b3) && Object.getPrototypeOf(b3) === B3.prototype);
+        var B4 = mk(); var b4 = Reflect.construct(function () {}, [], B4);
+        check("construct-fn-newtarget", Object.getPrototypeOf(b4) === B4.prototype);
+        // Class `extends` reads the parent's prototype.
+        var C = mk();
+        class Sub extends C { constructor() { super(5); } }
+        var s = new Sub();
+        check("extends", Object.getPrototypeOf(Sub.prototype) === C.prototype
+            && s instanceof C && s.v === 5 && C.prototype.constructor === C);
+        var C2 = mk();
+        var Sub2 = class extends C2 {};
+        check("extends-expr", Object.getPrototypeOf(Sub2.prototype) === C2.prototype);
+        // `instanceof` (OrdinaryHasInstance).
+        var D = mk();
+        check("instanceof-neg", !({} instanceof D));
+        var D2 = mk();
+        check("instanceof-create", Object.create(D2.prototype) instanceof D2);
+        var D3 = mk();
+        check("instanceof-primitive", !(1 instanceof D3));
+        // A proxy as constructor and as new.target.
+        var P = mk(); var pp = new Proxy(P, {});
+        var pi = new pp(3);
+        check("proxy-new", Object.getPrototypeOf(pi) === P.prototype && pi.v === 3);
+        var P2 = mk(); var pp2 = new Proxy(P2, {});
+        check("proxy-instanceof", new P2() instanceof pp2);
+        // Bound constructors use the target's prototype.
+        var Q = mk(); var BQ = Q.bind(null, 8);
+        var q = new BQ();
+        check("bound-new", Object.getPrototypeOf(q) === Q.prototype && q.v === 8 && q instanceof BQ);
+        // A non-object prototype falls back to %Object.prototype%.
+        var R = mk(); R.prototype = 1;
+        check("non-object-proto", Object.getPrototypeOf(new R()) === Object.prototype);
+        // Hot constructor sites (inline caches, the inliner's `InlineNew`):
+        // a fresh function per iteration, and one function many times.
+        var ok = true;
+        function build(F) { return new F(1); }
+        for (var i = 0; i < 300; i++) {
+            var G = mk();
+            var g = build(G);
+            if (Object.getPrototypeOf(g) !== G.prototype || G.prototype.constructor !== G) ok = false;
+        }
+        check("hot-fresh-new", ok);
+        var H = mk(); var first = new H(0); var ok2 = true;
+        for (var j = 0; j < 300; j++) {
+            if (Object.getPrototypeOf(build(H)) !== Object.getPrototypeOf(first)) ok2 = false;
+        }
+        check("hot-same-new", ok2);
+        function Point(x) { this.x = x; }
+        var sum = 0;
+        for (var n = 0; n < 500; n++) { sum += new Point(n).x; }
+        check("hot-decl-new", sum === 124750 && new Point(1) instanceof Point);
+        // Generators read their own prototype on every call.
+        var gen = function* () { yield 1; };
+        var it = gen();
+        check("generator-instance", Object.getPrototypeOf(it) === gen.prototype);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn lazy_prototype_inline_cache_paths() {
+    // One read site sees many functions of the same shape, some with the
+    // prototype pending and some with it made; the site must never hand out
+    // a pending slot.
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F() {}; }
+        function readProto(f) { return f.prototype; }
+        function readName(f) { return f.name; }
+        function readKey(f, k) { return f[k]; }
+        var ok = true;
+        for (var i = 0; i < 400; i++) {
+            var f = mk();
+            if (i % 3 === 0) { var early = f.prototype; if (early.constructor !== f) ok = false; }
+            if (readName(f) !== "F") ok = false;
+            var p = readProto(f);
+            if (typeof p !== "object" || p.constructor !== f || readProto(f) !== p) ok = false;
+            var g = mk();
+            var q = readKey(g, "prototype");
+            if (typeof q !== "object" || q.constructor !== g || g.prototype !== q) ok = false;
+            var h = mk(); h.extra = i;
+            if (readProto(h).constructor !== h) ok = false;
+            // An object inheriting from a function, through the chain cache.
+            var o = Object.create(mk());
+            if (readProto(o).constructor !== Object.getPrototypeOf(o)) ok = false;
+        }
+        check("ic-mixed", ok);
+        // A site that writes `prototype` on fresh functions.
+        function writeProto(f, v) { f.prototype = v; }
+        var ok2 = true;
+        for (var j = 0; j < 300; j++) {
+            var w = mk(); var v = { j: j };
+            if (j % 2) { var seen = w.prototype; if (seen.constructor !== w) ok2 = false; }
+            writeProto(w, v);
+            if (w.prototype !== v || Object.getPrototypeOf(new w()) !== v) ok2 = false;
+        }
+        check("ic-write", ok2);
+        // `in`/hasOwnProperty sites before the first read.
+        var ok3 = true;
+        for (var k = 0; k < 200; k++) {
+            var z = mk();
+            if (!("prototype" in z) || !z.hasOwnProperty("prototype")) ok3 = false;
+            if (z.prototype.constructor !== z) ok3 = false;
+        }
+        check("ic-has", ok3);
+        // `.prototype.method = ...` idiom (ES5 classes) over many functions.
+        var ok4 = true;
+        for (var m = 0; m < 200; m++) {
+            var C = mk();
+            C.prototype.greet = function () { return "hi" + m; };
+            var inst = new C();
+            if (inst.greet() !== "hi" + m || inst.constructor !== C) ok4 = false;
+        }
+        check("es5-class", ok4);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn lazy_prototype_survives_collection() {
+    // Functions whose prototype is still pending live through collections,
+    // and objects made after a collection are wired correctly.
+    let mut e = Engine::new();
+    e.eval(
+        r#"
+        var keep = [];
+        for (var i = 0; i < 2000; i++) {
+            var f = function F() {};
+            if (i % 10 === 0) keep.push(f);
+            var junk = { a: [i], b: function () {} };
+        }
+    "#,
+    )
+    .unwrap();
+    e.vm.collect_garbage();
+    let out = e
+        .eval(
+            r#"
+        var ok = true;
+        for (var j = 0; j < keep.length; j++) {
+            var p = keep[j].prototype;
+            if (p.constructor !== keep[j] || Object.getPrototypeOf(p) !== Object.prototype) ok = false;
+        }
+        ok
+    "#,
+        )
+        .unwrap();
+    assert_eq!(e.vm.to_string_lossy(&out), "true");
+    e.vm.collect_garbage();
+    let out = e
+        .eval("keep.every(function (f) { return f.prototype.constructor === f && new f() instanceof f; })")
+        .unwrap();
+    assert_eq!(e.vm.to_string_lossy(&out), "true");
+}
+
+#[test]
+fn lazy_prototype_vm_image_round_trip() {
+    use chidori_js::replay::{DriveOutcome, ReplayRuntime};
+    use serde_json::{json, Value as Json};
+    // Functions made before the image: one whose prototype was never read,
+    // one whose prototype was read and tagged, one with it overwritten.
+    let bundle = r#"
+        function Pending() {}
+        function Read() {}
+        Read.prototype.tag = "kept";
+        function Replaced() {}
+        Replaced.prototype = { tag: "other" };
+        const made = [];
+        for (let i = 0; i < 3; i++) made.push(function Inner() {});
+        async function main() {
+            await fetchValue("x");
+            const p1 = Pending.prototype;
+            report({
+                pending: p1 === Pending.prototype && p1.constructor === Pending
+                    && Object.getPrototypeOf(p1) === Object.prototype,
+                names: Object.getOwnPropertyNames(Pending),
+                read: Read.prototype.tag + ":" + (Read.prototype.constructor === Read),
+                replaced: Replaced.prototype.tag,
+                inner: made.every(f => f.prototype.constructor === f && new f() instanceof f),
+            });
+        }
+        main();
+    "#;
+    let effects = ["fetchValue", "report"];
+    let mut rt = ReplayRuntime::record(bundle, &effects);
+    rt.enable_imaging();
+    let mut first = |name: &str, _a: &Json| -> Option<Result<Json, String>> {
+        if name == "fetchValue" {
+            None
+        } else {
+            Some(Ok(json!(null)))
+        }
+    };
+    let op_id = match rt.drive(&mut first).unwrap() {
+        DriveOutcome::Suspended { op_id, .. } => op_id,
+        DriveOutcome::Completed => panic!("did not suspend"),
+    };
+    let journal = rt.journal_bytes();
+    let image = rt.to_image().expect("imageable");
+    drop(rt);
+    let mut rt2 = ReplayRuntime::from_image(&image, bundle, &journal, &effects).expect("restores");
+    let mut reported = Vec::new();
+    let mut second = |name: &str, args: &Json| -> Option<Result<Json, String>> {
+        if name == "report" {
+            reported.push(args[0].clone());
+        }
+        Some(Ok(json!(null)))
+    };
+    let outcome = rt2
+        .provide_and_drive(op_id, Ok(json!(1)), &mut second)
+        .unwrap();
+    assert!(matches!(outcome, DriveOutcome::Completed));
+    assert_eq!(
+        reported,
+        vec![json!({
+            "pending": true,
+            "names": ["length", "name", "prototype"],
+            "read": "kept:true",
+            "replaced": "other",
+            "inner": true,
+        })]
+    );
+}

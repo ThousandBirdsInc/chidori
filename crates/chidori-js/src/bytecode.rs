@@ -599,6 +599,13 @@ pub enum ChainRest {
 
 impl ChainIc {
     pub const ABSENT: u32 = u32::MAX;
+    /// Set in [`ChainIc::slot`] (never with [`ChainIc::ABSENT`]) when the
+    /// slot is a bytecode function's `prototype`, which another function of
+    /// the same shape may hold as [`crate::value::PENDING_PROTOTYPE`]. The
+    /// flagged number is out of every object's range, so the plain read of
+    /// a hit misses, and only that miss path checks the value (see
+    /// `crate::ic::read_slot`): no other entry pays for the check.
+    pub const GUARDED: u32 = 1 << 30;
 
     /// An entry for the walked `levels` (at least one).
     pub fn new(levels: Vec<ChainLevel>, slot: u32, epoch: u64, has_dict: bool) -> ChainIc {

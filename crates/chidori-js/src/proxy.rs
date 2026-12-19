@@ -119,7 +119,7 @@ impl Vm {
                 // Invariant: a non-configurable, non-writable own data property
                 // must report its exact value; a non-configurable accessor with no
                 // getter must report undefined.
-                if let Some(p) = own_property_descriptor(&target, key) {
+                if let Some(p) = own_property_descriptor(self, &target, key) {
                     if !p.configurable {
                         match &p.kind {
                             PropertyKind::Data { value } if !p.writable => {
@@ -175,7 +175,7 @@ impl Vm {
                 // Invariant (10.5.9): a non-configurable, non-writable target data
                 // property can't be reported as set to a different value; a
                 // non-configurable accessor with no setter can't be written.
-                if let Some(p) = own_property_descriptor(&target, key) {
+                if let Some(p) = own_property_descriptor(self, &target, key) {
                     if !p.configurable {
                         match &p.kind {
                             PropertyKind::Data { value: tv } if !p.writable => {
@@ -213,7 +213,7 @@ impl Vm {
                 if !b {
                     // Invariant: cannot hide a non-configurable own key, nor any
                     // own key of a non-extensible target.
-                    if let Some(p) = own_property_descriptor(&target, key) {
+                    if let Some(p) = own_property_descriptor(self, &target, key) {
                         let extensible = target.borrow().extensible;
                         if !p.configurable {
                             return Err(self.throw_type(
@@ -244,7 +244,7 @@ impl Vm {
                 )?;
                 let b = self.to_boolean(&r);
                 if b {
-                    if let Some(p) = own_property_descriptor(&target, key) {
+                    if let Some(p) = own_property_descriptor(self, &target, key) {
                         if !p.configurable {
                             return Err(self.throw_type(
                                 "proxy deleteProperty trap cannot delete a non-configurable property",
@@ -312,7 +312,7 @@ impl Vm {
                 let mut nonconfig: Vec<PropertyKey> = Vec::new();
                 let mut config: Vec<PropertyKey> = Vec::new();
                 for tk in &target_keys {
-                    let is_config = own_property_descriptor(&target, tk)
+                    let is_config = own_property_descriptor(self, &target, tk)
                         .map(|p| p.configurable)
                         .unwrap_or(true);
                     if is_config {
@@ -552,7 +552,7 @@ impl Vm {
                 // [[GetOwnProperty]] — same transparency rule as the direct
                 // reflection paths.
                 crate::builtins::materialize_lazy_for_key(self, &target, key);
-                Ok(match own_property_descriptor(&target, key) {
+                Ok(match own_property_descriptor(self, &target, key) {
                     Some(p) => descriptor_to_object(self, &p),
                     None => Value::Undefined,
                 })
@@ -569,7 +569,7 @@ impl Vm {
                     ));
                 }
                 // [[GetOwnProperty]] invariants (10.5.5).
-                let target_desc = own_property_descriptor(&target, key);
+                let target_desc = own_property_descriptor(self, &target, key);
                 let extensible = target.borrow().extensible;
                 if r.is_undefined() {
                     return match &target_desc {
@@ -759,7 +759,7 @@ impl Vm {
             if matches!(cur.borrow().internal, Internal::Proxy(_)) {
                 return self.proxy_set(&cur, key, value, receiver);
             }
-            let own = own_property_descriptor(&cur, key);
+            let own = own_property_descriptor(self, &cur, key);
             match own {
                 Some(p) => match p.kind {
                     PropertyKind::Accessor(acc) => {
@@ -819,7 +819,7 @@ impl Vm {
                     }
                     return self.proxy_define_property(r, key, Value::Object(d));
                 }
-                if !r.borrow().extensible && own_property_descriptor(r, key).is_none() {
+                if !r.borrow().extensible && own_property_descriptor(self, r, key).is_none() {
                     return Ok(false);
                 }
                 // Reuse the engine's ordinary (sloppy) set, which honours
@@ -858,7 +858,7 @@ impl Vm {
                     return Ok(false);
                 }
                 // [[DefineOwnProperty]] invariants (10.5.6).
-                let target_desc = own_property_descriptor(&target, key);
+                let target_desc = own_property_descriptor(self, &target, key);
                 let extensible = target.borrow().extensible;
                 let setting_config_false = {
                     if self.has_prop(&desc, &PropertyKey::str("configurable"))? {

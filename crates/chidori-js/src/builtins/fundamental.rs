@@ -374,6 +374,11 @@ fn define_own_property_inner(
     } else {
         d
     };
+    // A pending function `prototype` is made before it is validated
+    // against (a non-writable one compares by SameValue) or merged into.
+    if key.is_str("prototype") {
+        vm.materialize_prototype(obj);
+    }
     // Snapshot current state without holding the borrow across vm.* calls.
     let (current, extensible, is_array) = {
         let b = obj.borrow();
@@ -1277,7 +1282,7 @@ fn install_object(vm: &mut Vm) {
         }
         super::materialize_lazy_for_key(vm, &o, &key);
         ns_tdz_check(vm, &o, &key)?;
-        let prop = own_property_descriptor(&o, &key);
+        let prop = own_property_descriptor(vm, &o, &key);
         match prop {
             None => Ok(Value::Undefined),
             Some(p) => Ok(descriptor_to_object(vm, &p)),
@@ -1350,7 +1355,7 @@ fn install_object_extra(vm: &mut Vm) {
                 vm.proxy_get_own_descriptor(&o, &key)?
             } else {
                 ns_tdz_check(vm, &o, &key)?;
-                match own_property_descriptor(&o, &key) {
+                match own_property_descriptor(vm, &o, &key) {
                     Some(p) => descriptor_to_object(vm, &p),
                     None => Value::Undefined,
                 }
@@ -1451,7 +1456,7 @@ pub(crate) fn set_integrity_level(vm: &mut Vm, o: &JsObject, frozen: bool) -> Re
             let st = vm.get_prop(&desc, &PropertyKey::str("set"))?;
             !g.is_undefined() || !st.is_undefined()
         } else {
-            match own_property_descriptor(o, &k) {
+            match own_property_descriptor(vm, o, &k) {
                 None => continue,
                 Some(p) => {
                     // Skip keys already at the target level — notably the
@@ -1560,7 +1565,7 @@ fn test_integrity_level(vm: &mut Vm, o: &JsObject, frozen: bool) -> Result<bool,
                     }
                 }
             }
-        } else if let Some(p) = own_property_descriptor(o, &k) {
+        } else if let Some(p) = own_property_descriptor(vm, o, &k) {
             if p.configurable {
                 return Ok(false);
             }
@@ -1940,9 +1945,22 @@ pub(crate) fn own_property_exists(o: &JsObject, key: &PropertyKey) -> bool {
 
 /// The own property descriptor for `key`, including array/string exotic
 /// index/length slots reified into `Property` values.
-pub(crate) fn own_property_descriptor(o: &JsObject, key: &PropertyKey) -> Option<Property> {
+///
+/// A pending function `prototype` ([`crate::value::PENDING_PROTOTYPE`]) is
+/// made first, so every caller sees the real value.
+pub(crate) fn own_property_descriptor(
+    vm: &Vm,
+    o: &JsObject,
+    key: &PropertyKey,
+) -> Option<Property> {
     let b = o.borrow();
     if let Some(p) = b.own_get(key) {
+        if matches!(&p.kind, PropertyKind::Data { value } if crate::value::is_pending_prototype(value))
+        {
+            drop(b);
+            vm.materialize_prototype(o);
+            return own_property_descriptor(vm, o, key);
+        }
         let mut p = p.to_property();
         // Mapped arguments: the descriptor's value reads the parameter cell.
         if let Internal::Arguments(map) = &b.internal {
@@ -2186,17 +2204,18 @@ fn install_function(vm: &mut Vm) {
         // L = 0 unless the target has an OWN "length" (a deleted length means
         // 0 even when the prototype provides one); the Get is observable and
         // may throw. Infinity is preserved; -Infinity clamps to 0.
-        let bound_len = if own_property_descriptor(&target, &PropertyKey::str("length")).is_some() {
-            match vm.get_prop(&this, &PropertyKey::str("length"))? {
-                Value::Number(n) if n.is_nan() => 0.0,
-                Value::Number(n) if n == f64::INFINITY => f64::INFINITY,
-                Value::Number(n) if n == f64::NEG_INFINITY => 0.0,
-                Value::Number(n) => (n.trunc() - bound_args.len() as f64).max(0.0),
-                _ => 0.0,
-            }
-        } else {
-            0.0
-        };
+        let bound_len =
+            if own_property_descriptor(vm, &target, &PropertyKey::str("length")).is_some() {
+                match vm.get_prop(&this, &PropertyKey::str("length"))? {
+                    Value::Number(n) if n.is_nan() => 0.0,
+                    Value::Number(n) if n == f64::INFINITY => f64::INFINITY,
+                    Value::Number(n) if n == f64::NEG_INFINITY => 0.0,
+                    Value::Number(n) => (n.trunc() - bound_args.len() as f64).max(0.0),
+                    _ => 0.0,
+                }
+            } else {
+                0.0
+            };
         // name = "bound " + target.name; the Get may throw, a non-string is "".
         let target_name = match vm.get_prop(&this, &PropertyKey::str("name"))? {
             Value::String(s) => s.as_str().to_string(),

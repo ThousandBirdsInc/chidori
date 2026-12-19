@@ -37,7 +37,8 @@ use crate::bytecode::{
     IC_MAX_DEPTH, IC_MAX_FILLS, IC_WAYS,
 };
 use crate::value::{
-    dict_epoch, Internal, JsObject, JsString, ObjectData, PropertyKey, PropertyKind, Value,
+    dict_epoch, is_pending_prototype, FunctionInner, Internal, JsObject, JsString, ObjectData,
+    PropertyKey, PropertyKind, Value,
 };
 use crate::vm::Vm;
 
@@ -138,7 +139,44 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
             Some(g) => ChainHit::Getter(Value::Object(g)),
             None => ChainHit::Value(Value::Undefined),
         },
-        None => ChainHit::Miss,
+        None => guarded_read(b, slot),
+    }
+}
+
+/// [`read_slot`] for a [`ChainIc::GUARDED`] slot (anything else misses): a
+/// function's `prototype`, answered unless it is still pending.
+#[cold]
+#[inline(never)]
+fn guarded_read(b: &ObjectData, slot: u32) -> ChainHit {
+    if slot & ChainIc::GUARDED == 0 {
+        return ChainHit::Miss;
+    }
+    match b.own_kind_at((slot & !ChainIc::GUARDED) as usize) {
+        Some(PropertyKind::Data { value, .. }) if !is_pending_prototype(value) => {
+            ChainHit::Value(value.clone())
+        }
+        Some(PropertyKind::Accessor(acc)) => match acc.get {
+            Some(g) => ChainHit::Getter(Value::Object(g)),
+            None => ChainHit::Value(Value::Undefined),
+        },
+        // Pending: the miss path makes it.
+        _ => ChainHit::Miss,
+    }
+}
+
+/// [`slot_put`] for a [`ChainIc::GUARDED`] slot (anything else misses).
+#[cold]
+#[inline(never)]
+fn guarded_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
+    if slot & ChainIc::GUARDED == 0 {
+        return false;
+    }
+    match b.own_kind_at((slot & !ChainIc::GUARDED) as usize) {
+        Some(PropertyKind::Data { value, .. }) if !is_pending_prototype(value) => {
+            Value::put_clone(out, value);
+            true
+        }
+        _ => false,
     }
 }
 
@@ -390,7 +428,7 @@ fn slot_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
     } else {
         match b.own_kind_at_inline(slot as usize) {
             Some(PropertyKind::Data { value, .. }) => Value::put_clone(out, value),
-            _ => return false,
+            _ => return guarded_put(b, slot, out),
         }
     }
     true
@@ -903,13 +941,30 @@ impl Vm {
                 record_level(&cur, &b, &mut levels, &mut dicts);
                 if let Some((idx, _, prop)) = b.own_get_full(&key) {
                     let hit = match &prop.kind {
+                        // A pending function `prototype`: make it and take
+                        // the ordinary path, caching nothing this time (the
+                        // next miss here sees the made object and caches).
+                        PropertyKind::Data { value, .. } if is_pending_prototype(value) => {
+                            drop(b);
+                            self.materialize_prototype(&cur);
+                            return self.get_prop(receiver, &key);
+                        }
                         PropertyKind::Data { value, .. } => ChainHit::Value(value.clone()),
                         PropertyKind::Accessor(acc) => match acc.get {
                             Some(g) => ChainHit::Getter(Value::Object(g)),
                             None => ChainHit::Value(Value::Undefined),
                         },
                     };
-                    break (idx as u32, hit);
+                    // A bytecode function's `prototype` may be pending in
+                    // another function of this shape: the entry checks.
+                    let guarded = name.as_str() == "prototype"
+                        && matches!(b.internal, Internal::Function(FunctionInner::Bytecode(_)));
+                    let slot = if guarded {
+                        idx as u32 | ChainIc::GUARDED
+                    } else {
+                        idx as u32
+                    };
+                    break (slot, hit);
                 }
                 match &b.proto {
                     Some(p) => *p,

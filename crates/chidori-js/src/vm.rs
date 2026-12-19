@@ -1607,13 +1607,22 @@ impl Vm {
             /// Not an own property here — continue to this `[[Prototype]]`
             /// (`None` ends the chain with `undefined`).
             Climb(Option<JsObject>),
+            /// A pending function `prototype` at this level: make it and
+            /// look again.
+            Lazy,
         }
         // Ordinary own-property resolution shared by every (non-exotic) level.
         // A reified `props` entry shadows any dense array/string element.
         let ordinary = |b: &ObjectData| -> Step {
             match b.own_get(key) {
                 Some(prop) => match &prop.kind {
-                    PropertyKind::Data { value, .. } => Step::Value(value.clone()),
+                    PropertyKind::Data { value, .. } => {
+                        if crate::value::is_pending_prototype(value) {
+                            Step::Lazy
+                        } else {
+                            Step::Value(value.clone())
+                        }
+                    }
                     PropertyKind::Accessor(acc) => match acc.get {
                         Some(g) => Step::Getter(Value::Object(g)),
                         None => Step::Value(Value::Undefined),
@@ -1701,6 +1710,7 @@ impl Vm {
                 }
                 Step::Climb(Some(p)) => cur = p,
                 Step::Climb(None) => return Ok(Value::Undefined),
+                Step::Lazy => self.materialize_prototype(&cur),
             }
         }
     }
@@ -1865,6 +1875,10 @@ impl Vm {
                         kind: PropertyKind::Accessor(acc),
                         ..
                     }) => Some(acc.set.map(Value::Object)),
+                    // (A pending function `prototype` is a data property
+                    // like any other here: only its attributes matter. An
+                    // own write replaces it unseen; an inherited one is
+                    // shadowed or refused.)
                     Some(PropRef {
                         kind: PropertyKind::Data { .. },
                         writable,
@@ -2098,6 +2112,8 @@ impl Vm {
         let mut ok = true;
         match b.own_get_mut(key) {
             Some(p) => match p.kind {
+                // (A pending function `prototype` overwritten here was never
+                // seen: the object it stood for is never made.)
                 PropertyKind::Data { value: slot } => {
                     if p.writable {
                         *slot = value;
