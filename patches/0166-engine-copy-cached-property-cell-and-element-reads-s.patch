@@ -1,0 +1,251 @@
+From cc8ce669c43bd3ccc76eb0bdb5cf533854c03f31 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 09:48:37 +0000
+Subject: [PATCH] engine: copy cached property, cell and element reads straight
+ into the register
+
+A cached property read (the register loop's guard and the polymorphic
+entries), a cell or upvalue load and a dense element read all ended in
+`Value::put(&mut reg, value.clone())`. For `null` that built the copy in a
+stack temporary with a one-byte store, and for `undefined` by the
+out-of-line `clone_counted` call; the register write then read the
+temporary back with one 16-byte load, which cannot be served from the
+narrower store still in flight and waits for it to reach the cache. Wall
+time sampling put a stall on exactly those reloads (about 2% of the
+register loop's samples at the shared store after a cached read). Null and
+undefined are the usual values of the DOM and fiber link fields the console
+benchmark reads.
+
+`Value::put_clone(slot, src)` makes the same copy without the round trip:
+objects, numbers and booleans are the same 16-byte copy as before, and
+`null`/`undefined` are written as the tag straight into the register;
+everything else goes through `clone` as before. The old register value is
+released exactly as `Value::put` releases it (the same call does it), so
+reference counts are unchanged, and the value stored is the clone it
+replaces. The `jit` layout keeps `put(slot, src.clone())`.
+
+Console benchmark, interleaved processor time (min/q1/median, ms), four
+rounds alternating order: base 1453/1615/1650 vs 1422/1548/1606;
+1437/1562/1626 vs 1342/1561/1612; 1371/1575/1637 vs 1352/1567/1628;
+1368/1575/1634 vs 1376/1541/1602. A cached read of `undefined` in a
+tight loop: median 499 -> 463 ms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 10 ++---
+ crates/chidori-js/src/ic.rs      |  9 ++--
+ crates/chidori-js/src/value.rs   | 35 +++++++++++++++
+ crates/chidori-js/tests/smoke.rs | 77 ++++++++++++++++++++++++++++++++
+ 4 files changed, 121 insertions(+), 10 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index a50d5b4..39c8157 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6939,7 +6939,7 @@ impl Vm {
+                             drop(slot);
+                             tdz_throw!();
+                         }
+-                        Value::put(&mut regs[*dst as usize & RM], slot.clone());
++                        Value::put_clone(&mut regs[*dst as usize & RM], &slot);
+                     }
+                     ROp::StoreCell { cell, src } => {
+                         let v = rd!(*src);
+@@ -6952,7 +6952,7 @@ impl Vm {
+                             drop(slot);
+                             tdz_throw!();
+                         }
+-                        Value::put(&mut regs[*dst as usize & RM], slot.clone());
++                        Value::put_clone(&mut regs[*dst as usize & RM], &slot);
+                     }
+                     ROp::LoadGlobal { dst, name, ic } => {
+                         let name = Self::const_name_proto(proto, *name);
+@@ -7315,7 +7315,7 @@ impl Vm {
+                                         if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
+                                             Value::put(&mut regs[oi & RM], Value::Undefined);
+                                         }
+-                                        Value::put(&mut regs[d], value.clone());
++                                        Value::put_clone(&mut regs[d], value);
+                                         hit = true;
+                                     }
+                                 }
+@@ -7458,7 +7458,7 @@ impl Vm {
+                                                             Value::Undefined,
+                                                         );
+                                                     }
+-                                                    Value::put(&mut regs[d], v.clone());
++                                                    Value::put_clone(&mut regs[d], v);
+                                                     hit = true;
+                                                 }
+                                             }
+@@ -7633,7 +7633,7 @@ impl Vm {
+                                 drop(slot);
+                                 tdz_throw!();
+                             }
+-                            Value::put(&mut regs[*func as usize & RM], slot.clone());
++                            Value::put_clone(&mut regs[*func as usize & RM], &slot);
+                             ops = code[*fail as usize..].iter();
+                         }
+                     }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 6549b67..ac249af 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -382,18 +382,17 @@ fn entry_put(e: &ChainIc, o: &JsObject, b: &ObjectData, out: &mut Value) -> bool
+ /// last level, or `undefined` for a recorded absence, stored into `out`.
+ #[inline(always)]
+ fn slot_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
+-    let v = if slot == ChainIc::ABSENT {
++    if slot == ChainIc::ABSENT {
+         if b.proto.is_some() {
+             return false;
+         }
+-        Value::Undefined
++        Value::put(out, Value::Undefined);
+     } else {
+         match b.own_kind_at_inline(slot as usize) {
+-            Some(PropertyKind::Data { value, .. }) => value.clone(),
++            Some(PropertyKind::Data { value, .. }) => Value::put_clone(out, value),
+             _ => return false,
+         }
+-    };
+-    Value::put(out, v);
++    }
+     true
+ }
+ 
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 72b1743..1037af4 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -1384,6 +1384,41 @@ impl Value {
+         }
+     }
+ 
++    /// `Value::put(slot, src.clone())`, with the copy made straight into
++    /// `slot`. A copy of `null` or `undefined` is a store of the tag byte
++    /// alone; made through [`Value::clone`], it would be built in a
++    /// temporary (for `undefined`, by the out-of-line call) that the
++    /// register write then reads back as one 16-byte load, which has to
++    /// wait for the narrow store before it to reach the cache.
++    #[cfg(not(feature = "jit"))]
++    #[cfg_attr(not(debug_assertions), inline(always))]
++    pub fn put_clone(slot: &mut Value, src: &Value) {
++        let hint = src.kind_hint();
++        if hint < 3 {
++            let v = match src {
++                Value::Object(o) => Value::Object(*o),
++                Value::Number(n) => Value::Number(*n),
++                Value::Bool(b) => Value::Bool(*b),
++                _ => src.clone_counted(),
++            };
++            Value::put(slot, v);
++        } else if let Value::Null = src {
++            Value::put(slot, Value::Null);
++        } else if let Value::Undefined = src {
++            Value::put(slot, Value::Undefined);
++        } else {
++            Value::put(slot, src.clone());
++        }
++    }
++
++    /// [`Value::put`] of a clone (the `jit` layout has no tag hint to
++    /// branch on).
++    #[cfg(feature = "jit")]
++    #[inline]
++    pub fn put_clone(slot: &mut Value, src: &Value) {
++        Value::put(slot, src.clone());
++    }
++
+     /// `*slot = v` without the out-of-line drop call when the old value
+     /// owns nothing.
+     #[cfg_attr(not(debug_assertions), inline(always))]
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 56ea512..885a826 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -4500,3 +4500,80 @@ fn batched_marking_keeps_every_reachable_object() {
+     let v = e.eval("out.length").unwrap();
+     assert_eq!(e.vm.to_string_lossy(&v), "0");
+ }
++
++/// Cached property reads, polymorphic reads, cell and upvalue loads and
++/// dense element reads copy each kind of value straight into a register
++/// that may hold anything (a heap string included) beforehand.
++#[test]
++fn cached_reads_copy_every_kind_into_any_register() {
++    let src = r#"
++        var long = "a string long enough to live on the heap " + [1, 2, 3].join("-");
++        var kinds = [{}, 1.5, true, null, undefined, "s", long, Symbol("y"), 10n];
++        function show(v) {
++            return typeof v === "symbol" ? v.description : typeof v === "object" && v !== null ? "obj" : String(v);
++        }
++        var out = [];
++        // Monomorphic site, the register first holding a heap string.
++        function mono(o) { var r = long + "!"; r = o.p; return r; }
++        // A polymorphic site: the receivers have different shapes.
++        function poly(o) { var r = long + "?"; r = o.p; return r; }
++        var shapes = [function (v) { return { p: v }; },
++                      function (v) { return { q: 0, p: v }; },
++                      function (v) { return { q: 0, z: 1, p: v }; }];
++        for (var round = 0; round < 3; round++) {
++            for (var i = 0; i < kinds.length; i++) {
++                var o = { p: kinds[i] };
++                out.push(show(mono(o)));
++                out.push(show(poly(shapes[(i + round) % 3](kinds[i]))));
++            }
++        }
++        // A read the polymorphic entries answer from the prototype chain,
++        // absent everywhere: undefined.
++        function absent(o) { var r = long; r = o.nope; return r; }
++        out.push(show(absent(Object.create(null))), show(absent({ a: 1 })));
++        // Cells and upvalues.
++        function cells() {
++            var res = [];
++            for (var i = 0; i < kinds.length; i++) {
++                let c = kinds[i];
++                var f = function () { var r = long; r = c; return r; };
++                res.push(show(f()), show(c));
++            }
++            return res.join(",");
++        }
++        out.push(cells());
++        // Dense element reads.
++        var arr = kinds.slice();
++        var el = [];
++        for (var i = 0; i < arr.length; i++) { var r = long; r = arr[i]; el.push(show(r)); }
++        out.push(el.join(","));
++        // The heap string keeps its value after every overwrite above.
++        out.push(long.length);
++        out.join("|")
++    "#;
++    let row = "obj|obj|1.5|1.5|true|true|null|null|undefined|undefined|s|s|a string long enough to live on the heap 1-2-3|a string long enough to live on the heap 1-2-3|y|y|10|10";
++    let mut want = [row; 3].join("|");
++    want.push_str("|undefined|undefined|");
++    let cells = [
++        "obj",
++        "1.5",
++        "true",
++        "null",
++        "undefined",
++        "s",
++        "a string long enough to live on the heap 1-2-3",
++        "y",
++        "10",
++    ];
++    want.push_str(
++        &cells
++            .iter()
++            .flat_map(|c| [*c, *c])
++            .collect::<Vec<_>>()
++            .join(","),
++    );
++    want.push('|');
++    want.push_str(&cells.join(","));
++    want.push_str("|46");
++    assert_eq!(run(src), want);
++}
+-- 
+2.43.0
+
