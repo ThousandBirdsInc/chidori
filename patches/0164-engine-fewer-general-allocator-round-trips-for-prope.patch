@@ -1,0 +1,314 @@
+From 14482439c559019b3969455efbf85a200acbee82 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 00:21:57 +0000
+Subject: [PATCH] engine: fewer general-allocator round trips for property
+ buffers, closure names and regexp reads
+
+Three places sent memory through malloc/free that they did not need to:
+
+- Spare property buffers: the per-capacity store of dead objects' property
+  buffers held 256 per capacity, one teardown batch. Objects torn down in
+  one stretch of allocation are often of other shapes than the ones being
+  made, so most buffers overflowed back to the allocator and the objects
+  made later asked it for new ones. The store now holds 4096 per capacity,
+  grown as buffers come in (reserving the full depth up front is a request
+  large enough to make glibc consolidate its free lists). Sound as before:
+  only emptied buffers of exactly the requested capacity are handed out,
+  nothing in the store is traced or reachable, and the store is per thread.
+- Closure names: make_closure copied the function's name into a `String`
+  and then built the name value from it; it now builds the value from the
+  borrowed name (short names are stored inline: no allocation at all).
+- RegExp source/flags: every exec, replace and accessor copied both
+  internal slots into new `String`s. regexp_source_flags now returns the
+  stored `JsString`s (a reference-count bump, or an inline copy), read
+  through `as_str` exactly as the strings were before (lossy view for
+  ill-formed text, "" when absent); the copy constructor and the string
+  accessors still make the owned strings they need.
+
+Console benchmark (callgrind): Ir 10,003.0M -> 9,969.5M (-33.5M, -0.33%),
+D1mr 70.44M -> 70.24M; peak RSS 104.5 MB -> 102.4 MB; CPU time neutral.
+Of this, the deeper buffer store is -26.5M and the other two -6.9M.
+
+Tests: reused property buffers hold only the new object's properties
+across collections (every buffer size, literal and add-built), closure
+names short and long; regexp source/flags across exec/replace/copy
+constructor/accessors.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ .../chidori-js/src/builtins/regexp_builtin.rs | 21 +++--
+ crates/chidori-js/src/exec.rs                 |  6 +-
+ crates/chidori-js/src/regexp.rs               | 22 ++---
+ crates/chidori-js/src/value.rs                | 15 ++--
+ crates/chidori-js/tests/smoke.rs              | 89 +++++++++++++++++++
+ 5 files changed, 125 insertions(+), 28 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/regexp_builtin.rs b/crates/chidori-js/src/builtins/regexp_builtin.rs
+index 5439330..3754d04 100644
+--- a/crates/chidori-js/src/builtins/regexp_builtin.rs
++++ b/crates/chidori-js/src/builtins/regexp_builtin.rs
+@@ -306,11 +306,12 @@ pub fn replace_pristine(
+     };
+     let last_index = pristine_last_index(vm, rx)?;
+     let (source, flags) = regexp_source_flags(rx);
+-    if !regexp_group_names(&source, &flags).is_empty() {
++    let (source, flags) = (source.as_str(), flags.as_str());
++    if !regexp_group_names(source, flags).is_empty() {
+         return None;
+     }
+     Some(replace_pristine_run(
+-        vm, rx, s, repl, functional, last_index, &source, &flags,
++        vm, rx, s, repl, functional, last_index, source, flags,
+     ))
+ }
+ 
+@@ -602,8 +603,9 @@ fn construct_regexp(vm: &mut Vm, args: &[Value], pattern_is_regexp: bool) -> Res
+             Value::Object(o) => regexp_source_flags(o),
+             _ => unreachable!("is_regexp implies object"),
+         };
++        let source = source.as_str().to_string();
+         let flags = if flags_arg.is_undefined() {
+-            existing_flags
++            existing_flags.as_str().to_string()
+         } else {
+             vm.to_js_string(&flags_arg)?.as_str().to_string()
+         };
+@@ -771,6 +773,7 @@ fn regexp_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
+ /// `undefined` since named groups are not supported), or `null`.
+ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<Value, Value> {
+     let (source, flags) = regexp_source_flags(re);
++    let (source, flags) = (source.as_str(), flags.as_str());
+     let global = flags.contains('g');
+     let sticky = flags.contains('y');
+ 
+@@ -799,7 +802,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
+     // For a sticky regexp the matcher itself enforces a match exactly at
+     // `start`; for plain/global it scans forward from `start`. A blown match
+     // budget is a catchable error — never a silent "no match".
+-    let m = regex_exec(&source, &flags, &units, start).map_err(|e| vm.throw_range(e.message()))?;
++    let m = regex_exec(source, flags, &units, start).map_err(|e| vm.throw_range(e.message()))?;
+     match m {
+         None => {
+             if global || sticky {
+@@ -819,7 +822,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
+                     Value::Number(mat.end as f64),
+                 )?;
+             }
+-            let names = regexp_group_names(&source, &flags);
++            let names = regexp_group_names(source, flags);
+             let has_indices = flags.contains('d');
+             Ok(build_match_array(
+                 vm,
+@@ -1461,7 +1464,11 @@ fn define_string_getter(
+             _ => return Err(vm.throw_type("RegExp getter called on incompatible receiver")),
+         };
+         let (source, flags) = regexp_source_flags(&o);
+-        Ok(f(vm, source, flags))
++        Ok(f(
++            vm,
++            source.as_str().to_string(),
++            flags.as_str().to_string(),
++        ))
+     });
+     install_accessor(proto, name, getter);
+ }
+@@ -1480,7 +1487,7 @@ fn define_flag_getter(vm: &mut Vm, proto: &JsObject, name: &str, flag: char) {
+             _ => return Err(vm.throw_type("RegExp getter called on incompatible receiver")),
+         };
+         let (_source, flags) = regexp_source_flags(&o);
+-        Ok(Value::Bool(flags.contains(flag)))
++        Ok(Value::Bool(flags.as_str().contains(flag)))
+     });
+     install_accessor(proto, name, getter);
+ }
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 10235b5..a50d5b4 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -10739,7 +10739,9 @@ impl Vm {
+         // `num_params` already holds ExpectedArgumentCount (leading params before
+         // the first default/rest), so it is the function's `length` directly.
+         let length = proto.num_params();
+-        let name = proto.name().to_string();
++        // Built from the borrowed name: a short one is stored inline, so
++        // most closures make no string allocation for it.
++        let name = Value::str(proto.name());
+         let kind = proto.kind();
+         let bf = Rc::new(BytecodeFunction {
+             proto: proto.into(),
+@@ -10786,7 +10788,7 @@ impl Vm {
+         let has_prototype = ctor_like || generator_like;
+         let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
+         slots.push(hidden(Value::Number(length as f64)));
+-        slots.push(hidden(Value::str(&name)));
++        slots.push(hidden(name));
+         // A CLASS constructor's `prototype` is read-only (spec
+         // ClassDefinitionEvaluation); other functions' are writable.
+         let shape = if !has_prototype {
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index 614bf91..8e470e8 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -2664,19 +2664,13 @@ pub fn is_regexp(v: &Value) -> bool {
+ }
+ 
+ /// Read the stored source/flags strings off a RegExp object.
+-pub fn regexp_source_flags(o: &JsObject) -> (String, String) {
++pub fn regexp_source_flags(o: &JsObject) -> (JsString, JsString) {
++    // The stored strings themselves (a reference count each, or an inline
++    // copy), not new `String`s: every exec and replace reads both.
+     let b = o.borrow();
+-    let source = b
+-        .own_get(&PropertyKey::str("[[Source]]"))
+-        .and_then(|p| p.value())
+-        .and_then(|v| v.as_str())
+-        .unwrap_or("")
+-        .to_string();
+-    let flags = b
+-        .own_get(&PropertyKey::str("[[Flags]]"))
+-        .and_then(|p| p.value())
+-        .and_then(|v| v.as_str())
+-        .unwrap_or("")
+-        .to_string();
+-    (source, flags)
++    let slot = |name: &str| match b.own_get(&PropertyKey::str(name)).and_then(|p| p.value()) {
++        Some(Value::String(s)) => s.clone(),
++        _ => JsString::new(""),
++    };
++    (slot("[[Source]]"), slot("[[Flags]]"))
+ }
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 129e482..17c3cb0 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -2135,8 +2135,13 @@ struct SpareSlots {
+ /// The capacities of the property buffers that are passed on.
+ const SPARE_SLOTS_MIN: usize = 2;
+ const SPARE_SLOTS_MAX: usize = 32;
+-/// How many buffers of one capacity are held.
+-const SPARE_SLOTS_DEPTH: usize = 256;
++/// How many buffers of one capacity are held. Many batches deep: the
++/// objects torn down in one stretch of allocation are often of other
++/// shapes than the ones being made, and their buffers are wanted only
++/// later, when those shapes are made again. With room for one batch the
++/// rest went back to the general allocator, and the objects made later
++/// asked it for new ones.
++const SPARE_SLOTS_DEPTH: usize = 4096;
+ 
+ thread_local! {
+     static SPARE_SLOTS: RefCell<SpareSlots> = const {
+@@ -2169,10 +2174,10 @@ fn keep_spare_slots(buf: Vec<PropertyKind>) {
+     let _ = SPARE_SLOTS.try_with(|p| {
+         if let Ok(mut p) = p.try_borrow_mut() {
+             let held = &mut p.by_cap[cap];
++            // Grown as buffers come in, not reserved at full depth up front:
++            // a request that large makes the general allocator consolidate
++            // its free lists.
+             if held.len() < SPARE_SLOTS_DEPTH {
+-                if held.capacity() == 0 {
+-                    held.reserve_exact(SPARE_SLOTS_DEPTH);
+-                }
+                 held.push(buf);
+             }
+         }
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 5ae8122..ae2fa3c 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -4340,3 +4340,92 @@ fn shape_numbered_caches_answer_by_identity() {
+     "#;
+     assert_eq!(console(src), "180300 300 7020");
+ }
++
++/// A RegExp's stored source and flags are read in place by exec, replace,
++/// the copy constructor and the accessors (no copies): each still sees its
++/// own regexp's pattern and flags, long sources included, and a flags
++/// override in the copy constructor wins over the copied flags.
++#[test]
++fn regexp_source_and_flags_read_in_place() {
++    let src = r#"
++        var out = [];
++        var long = /(alpha|beta|gamma|delta|epsilon|zeta)-(\d+)-(?:[a-z]+)/g;
++        var s = "alpha-1-x beta-22-yy zeta-333-zzz";
++        var m, seen = [];
++        while ((m = long.exec(s)) !== null) seen.push(m[1] + m[2] + "@" + long.lastIndex);
++        out.push(seen.join(","));
++        out.push(s.replace(/-(\d+)-/g, function (_, d) { return "<" + d + ">"; }));
++        out.push("a.b.c".replace(/\./, "/"));
++        var copy = new RegExp(long), over = new RegExp(long, "iy");
++        out.push(copy.source === long.source, copy.flags, over.flags, over.global, over.sticky);
++        var sticky = /b/y; sticky.lastIndex = 1;
++        out.push(sticky.test("abc"), sticky.lastIndex, sticky.test("abc"));
++        var d = /(?<n>x+)/d.exec("aaxx");
++        out.push(d.indices[0].join("-"), d.groups.n);
++        out.push(/a/gimsuy.flags, /x/.source, RegExp.prototype.source, String(RegExp.prototype.global));
++        console.log(out.join(" | "));
++    "#;
++    assert_eq!(
++        console(src),
++        "alpha1@9,beta22@20,zeta333@33 | alpha<1>x beta<22>yy zeta<333>zzz | a/b.c | true | g | iy | false | true | true | 2 | false | 2-4 | xx | gimsuy | x | (?:) | undefined"
++    );
++}
++
++/// Property buffers of dead objects are handed to objects made after a
++/// collection, many batches' worth of them (`value::SPARE_SLOTS_DEPTH`):
++/// objects of every buffer size, built by literal and by adds, read back
++/// exactly their own properties, never a dead object's, and closures made
++/// meanwhile carry their own names, short (stored inline) and long.
++#[test]
++fn reused_property_buffers_hold_only_new_properties() {
++    let mut e = Engine::new();
++    let v = e
++        .eval(
++            r#"
++            function build(round, n) {
++                var o = { a: round, b: n };
++                for (var i = 0; i < n; i++) o["p" + i] = round * 100 + i;
++                return o;
++            }
++            function churn(round) {
++                var keep = [];
++                for (var i = 0; i < 6000; i++) {
++                    var o = build(round, i % 30);
++                    if (i % 97 == 0) keep.push(o);
++                }
++                return keep;
++            }
++            var kept1 = churn(1);
++            kept1.length
++            "#,
++        )
++        .unwrap();
++    assert_eq!(e.vm.to_string_lossy(&v), "62");
++    e.vm.release_host_roots();
++    e.vm.collect_garbage();
++    let v = e
++        .eval(
++            r#"
++            var bad = 0;
++            var kept2 = churn(2);
++            function check(list, round) {
++                for (var j = 0; j < list.length; j++) {
++                    var o = list[j], keys = Object.keys(o);
++                    if (o.a !== round || keys.length !== o.b + 2) bad++;
++                    for (var i = 0; i < o.b; i++) if (o["p" + i] !== round * 100 + i) bad++;
++                }
++            }
++            check(kept1, 1);
++            check(kept2, 2);
++            var fresh = {};
++            var short = function s() {}, longer = function aRatherLongFunctionNameForTheTest() {};
++            var anon = [function () {}][0];
++            [bad, Object.keys(fresh).length, short.name, longer.name, JSON.stringify(anon.name), longer.length].join(" ")
++            "#,
++        )
++        .unwrap();
++    assert_eq!(
++        e.vm.to_string_lossy(&v),
++        "0 0 s aRatherLongFunctionNameForTheTest \"\" 0"
++    );
++}
+-- 
+2.43.0
+
