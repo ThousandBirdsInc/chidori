@@ -306,11 +306,12 @@ pub fn replace_pristine(
     };
     let last_index = pristine_last_index(vm, rx)?;
     let (source, flags) = regexp_source_flags(rx);
-    if !regexp_group_names(&source, &flags).is_empty() {
+    let (source, flags) = (source.as_str(), flags.as_str());
+    if !regexp_group_names(source, flags).is_empty() {
         return None;
     }
     Some(replace_pristine_run(
-        vm, rx, s, repl, functional, last_index, &source, &flags,
+        vm, rx, s, repl, functional, last_index, source, flags,
     ))
 }
 
@@ -602,8 +603,9 @@ fn construct_regexp(vm: &mut Vm, args: &[Value], pattern_is_regexp: bool) -> Res
             Value::Object(o) => regexp_source_flags(o),
             _ => unreachable!("is_regexp implies object"),
         };
+        let source = source.as_str().to_string();
         let flags = if flags_arg.is_undefined() {
-            existing_flags
+            existing_flags.as_str().to_string()
         } else {
             vm.to_js_string(&flags_arg)?.as_str().to_string()
         };
@@ -771,6 +773,7 @@ fn regexp_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
 /// `undefined` since named groups are not supported), or `null`.
 pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<Value, Value> {
     let (source, flags) = regexp_source_flags(re);
+    let (source, flags) = (source.as_str(), flags.as_str());
     let global = flags.contains('g');
     let sticky = flags.contains('y');
 
@@ -799,7 +802,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
     // For a sticky regexp the matcher itself enforces a match exactly at
     // `start`; for plain/global it scans forward from `start`. A blown match
     // budget is a catchable error — never a silent "no match".
-    let m = regex_exec(&source, &flags, &units, start).map_err(|e| vm.throw_range(e.message()))?;
+    let m = regex_exec(source, flags, &units, start).map_err(|e| vm.throw_range(e.message()))?;
     match m {
         None => {
             if global || sticky {
@@ -819,7 +822,7 @@ pub fn regexp_exec_impl(vm: &mut Vm, re: &JsObject, input: &JsString) -> Result<
                     Value::Number(mat.end as f64),
                 )?;
             }
-            let names = regexp_group_names(&source, &flags);
+            let names = regexp_group_names(source, flags);
             let has_indices = flags.contains('d');
             Ok(build_match_array(
                 vm,
@@ -1461,7 +1464,11 @@ fn define_string_getter(
             _ => return Err(vm.throw_type("RegExp getter called on incompatible receiver")),
         };
         let (source, flags) = regexp_source_flags(&o);
-        Ok(f(vm, source, flags))
+        Ok(f(
+            vm,
+            source.as_str().to_string(),
+            flags.as_str().to_string(),
+        ))
     });
     install_accessor(proto, name, getter);
 }
@@ -1480,7 +1487,7 @@ fn define_flag_getter(vm: &mut Vm, proto: &JsObject, name: &str, flag: char) {
             _ => return Err(vm.throw_type("RegExp getter called on incompatible receiver")),
         };
         let (_source, flags) = regexp_source_flags(&o);
-        Ok(Value::Bool(flags.contains(flag)))
+        Ok(Value::Bool(flags.as_str().contains(flag)))
     });
     install_accessor(proto, name, getter);
 }

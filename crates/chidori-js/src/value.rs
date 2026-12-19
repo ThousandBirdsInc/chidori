@@ -2135,8 +2135,13 @@ struct SpareSlots {
 /// The capacities of the property buffers that are passed on.
 const SPARE_SLOTS_MIN: usize = 2;
 const SPARE_SLOTS_MAX: usize = 32;
-/// How many buffers of one capacity are held.
-const SPARE_SLOTS_DEPTH: usize = 256;
+/// How many buffers of one capacity are held. Many batches deep: the
+/// objects torn down in one stretch of allocation are often of other
+/// shapes than the ones being made, and their buffers are wanted only
+/// later, when those shapes are made again. With room for one batch the
+/// rest went back to the general allocator, and the objects made later
+/// asked it for new ones.
+const SPARE_SLOTS_DEPTH: usize = 4096;
 
 thread_local! {
     static SPARE_SLOTS: RefCell<SpareSlots> = const {
@@ -2169,10 +2174,10 @@ fn keep_spare_slots(buf: Vec<PropertyKind>) {
     let _ = SPARE_SLOTS.try_with(|p| {
         if let Ok(mut p) = p.try_borrow_mut() {
             let held = &mut p.by_cap[cap];
+            // Grown as buffers come in, not reserved at full depth up front:
+            // a request that large makes the general allocator consolidate
+            // its free lists.
             if held.len() < SPARE_SLOTS_DEPTH {
-                if held.capacity() == 0 {
-                    held.reserve_exact(SPARE_SLOTS_DEPTH);
-                }
                 held.push(buf);
             }
         }

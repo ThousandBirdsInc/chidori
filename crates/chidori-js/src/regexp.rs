@@ -2664,19 +2664,13 @@ pub fn is_regexp(v: &Value) -> bool {
 }
 
 /// Read the stored source/flags strings off a RegExp object.
-pub fn regexp_source_flags(o: &JsObject) -> (String, String) {
+pub fn regexp_source_flags(o: &JsObject) -> (JsString, JsString) {
+    // The stored strings themselves (a reference count each, or an inline
+    // copy), not new `String`s: every exec and replace reads both.
     let b = o.borrow();
-    let source = b
-        .own_get(&PropertyKey::str("[[Source]]"))
-        .and_then(|p| p.value())
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    let flags = b
-        .own_get(&PropertyKey::str("[[Flags]]"))
-        .and_then(|p| p.value())
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .to_string();
-    (source, flags)
+    let slot = |name: &str| match b.own_get(&PropertyKey::str(name)).and_then(|p| p.value()) {
+        Some(Value::String(s)) => s.clone(),
+        _ => JsString::new(""),
+    };
+    (slot("[[Source]]"), slot("[[Flags]]"))
 }

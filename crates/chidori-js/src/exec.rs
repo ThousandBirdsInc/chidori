@@ -10739,7 +10739,9 @@ impl Vm {
         // `num_params` already holds ExpectedArgumentCount (leading params before
         // the first default/rest), so it is the function's `length` directly.
         let length = proto.num_params();
-        let name = proto.name().to_string();
+        // Built from the borrowed name: a short one is stored inline, so
+        // most closures make no string allocation for it.
+        let name = Value::str(proto.name());
         let kind = proto.kind();
         let bf = Rc::new(BytecodeFunction {
             proto: proto.into(),
@@ -10786,7 +10788,7 @@ impl Vm {
         let has_prototype = ctor_like || generator_like;
         let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
         slots.push(hidden(Value::Number(length as f64)));
-        slots.push(hidden(Value::str(&name)));
+        slots.push(hidden(name));
         // A CLASS constructor's `prototype` is read-only (spec
         // ClassDefinitionEvaluation); other functions' are writable.
         let shape = if !has_prototype {

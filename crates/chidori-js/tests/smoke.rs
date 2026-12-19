@@ -4340,3 +4340,92 @@ fn shape_numbered_caches_answer_by_identity() {
     "#;
     assert_eq!(console(src), "180300 300 7020");
 }
+
+/// A RegExp's stored source and flags are read in place by exec, replace,
+/// the copy constructor and the accessors (no copies): each still sees its
+/// own regexp's pattern and flags, long sources included, and a flags
+/// override in the copy constructor wins over the copied flags.
+#[test]
+fn regexp_source_and_flags_read_in_place() {
+    let src = r#"
+        var out = [];
+        var long = /(alpha|beta|gamma|delta|epsilon|zeta)-(\d+)-(?:[a-z]+)/g;
+        var s = "alpha-1-x beta-22-yy zeta-333-zzz";
+        var m, seen = [];
+        while ((m = long.exec(s)) !== null) seen.push(m[1] + m[2] + "@" + long.lastIndex);
+        out.push(seen.join(","));
+        out.push(s.replace(/-(\d+)-/g, function (_, d) { return "<" + d + ">"; }));
+        out.push("a.b.c".replace(/\./, "/"));
+        var copy = new RegExp(long), over = new RegExp(long, "iy");
+        out.push(copy.source === long.source, copy.flags, over.flags, over.global, over.sticky);
+        var sticky = /b/y; sticky.lastIndex = 1;
+        out.push(sticky.test("abc"), sticky.lastIndex, sticky.test("abc"));
+        var d = /(?<n>x+)/d.exec("aaxx");
+        out.push(d.indices[0].join("-"), d.groups.n);
+        out.push(/a/gimsuy.flags, /x/.source, RegExp.prototype.source, String(RegExp.prototype.global));
+        console.log(out.join(" | "));
+    "#;
+    assert_eq!(
+        console(src),
+        "alpha1@9,beta22@20,zeta333@33 | alpha<1>x beta<22>yy zeta<333>zzz | a/b.c | true | g | iy | false | true | true | 2 | false | 2-4 | xx | gimsuy | x | (?:) | undefined"
+    );
+}
+
+/// Property buffers of dead objects are handed to objects made after a
+/// collection, many batches' worth of them (`value::SPARE_SLOTS_DEPTH`):
+/// objects of every buffer size, built by literal and by adds, read back
+/// exactly their own properties, never a dead object's, and closures made
+/// meanwhile carry their own names, short (stored inline) and long.
+#[test]
+fn reused_property_buffers_hold_only_new_properties() {
+    let mut e = Engine::new();
+    let v = e
+        .eval(
+            r#"
+            function build(round, n) {
+                var o = { a: round, b: n };
+                for (var i = 0; i < n; i++) o["p" + i] = round * 100 + i;
+                return o;
+            }
+            function churn(round) {
+                var keep = [];
+                for (var i = 0; i < 6000; i++) {
+                    var o = build(round, i % 30);
+                    if (i % 97 == 0) keep.push(o);
+                }
+                return keep;
+            }
+            var kept1 = churn(1);
+            kept1.length
+            "#,
+        )
+        .unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "62");
+    e.vm.release_host_roots();
+    e.vm.collect_garbage();
+    let v = e
+        .eval(
+            r#"
+            var bad = 0;
+            var kept2 = churn(2);
+            function check(list, round) {
+                for (var j = 0; j < list.length; j++) {
+                    var o = list[j], keys = Object.keys(o);
+                    if (o.a !== round || keys.length !== o.b + 2) bad++;
+                    for (var i = 0; i < o.b; i++) if (o["p" + i] !== round * 100 + i) bad++;
+                }
+            }
+            check(kept1, 1);
+            check(kept2, 2);
+            var fresh = {};
+            var short = function s() {}, longer = function aRatherLongFunctionNameForTheTest() {};
+            var anon = [function () {}][0];
+            [bad, Object.keys(fresh).length, short.name, longer.name, JSON.stringify(anon.name), longer.length].join(" ")
+            "#,
+        )
+        .unwrap();
+    assert_eq!(
+        e.vm.to_string_lossy(&v),
+        "0 0 s aRatherLongFunctionNameForTheTest \"\" 0"
+    );
+}
