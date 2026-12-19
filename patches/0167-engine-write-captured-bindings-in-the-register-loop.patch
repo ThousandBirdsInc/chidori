@@ -1,0 +1,150 @@
+From e16768d3c7c52af5003d5da8b8635b77945e11a2 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sat, 19 Dec 2026 12:42:00 +0000
+Subject: [PATCH] engine: write captured bindings in the register loop
+
+`StoreUpvalue` and `StoreUpvalueChecked` (a closure assigning a variable
+it captured: a module's `let` counters and flags, a factory's private
+state) ran in `rstep_cold`, the out-of-line handler for rare ops, and
+paid its call and the re-derivation of the register window on every
+write. On the console benchmark the checked form alone runs about a
+million times, as often as the commonest arithmetic op. Both are now arms
+of the loop.
+
+Soundness: the arms are the bodies `rstep_cold` had, moved. The source is
+read (and a consumed temp cleared) before the cell is borrowed, the TDZ
+test is the same, and its ReferenceError (same message) goes through
+`tdz_throw!`, i.e. the same handler dispatch and throw position the
+`tryv!` around `rstep_cold` gave. The cell borrow is dropped before the
+throw, and the window borrow is of `frame.locals` only, disjoint from
+`frame.func`, as `LoadUpvalue` already relies on. The two variants are
+removed from the cold set and from `rstep_cold`, so the dispatch stays
+exhaustive with no unreachable arm.
+
+Timing (cpu.py 31, interleaved, 14 rounds vs the parent): median lower
+in 12/14 rounds, q1 lower in 8/14; about 1% on the median.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/exec.rs    | 33 ++++++++++++----------
+ crates/chidori-js/tests/smoke.rs | 48 ++++++++++++++++++++++++++++++++
+ 2 files changed, 66 insertions(+), 15 deletions(-)
+
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 39c8157..0bc3d0e 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6954,6 +6954,24 @@ impl Vm {
+                         }
+                         Value::put_clone(&mut regs[*dst as usize & RM], &slot);
+                     }
++                    // Upvalue writes are as frequent as the closures that
++                    // keep their state in a captured binding (a module's
++                    // `let` counters and flags): done here rather than in
++                    // `rstep_cold`, whose call costs more than the write.
++                    ROp::StoreUpvalue { idx, src } => {
++                        let v = rd!(*src);
++                        Value::put(&mut frame.func.upvalues[*idx as usize].borrow_mut(), v);
++                    }
++                    ROp::StoreUpvalueChecked { idx, src } => {
++                        let v = rd!(*src);
++                        let mut slot = frame.func.upvalues[*idx as usize].borrow_mut();
++                        if matches!(*slot, Value::Uninitialized) {
++                            drop(slot);
++                            drop(crate::value::Taken::new(v));
++                            tdz_throw!();
++                        }
++                        Value::put(&mut slot, v);
++                    }
+                     ROp::LoadGlobal { dst, name, ic } => {
+                         let name = Self::const_name_proto(proto, *name);
+                         let v = tryv!(self.ic_load_global(name, reg.ic.get(*ic as usize)));
+@@ -7830,8 +7848,6 @@ impl Vm {
+                     | ROp::InitCellTdz { .. }
+                     | ROp::IncCell { .. }
+                     | ROp::LoadCellInit { .. }
+-                    | ROp::StoreUpvalue { .. }
+-                    | ROp::StoreUpvalueChecked { .. }
+                     | ROp::StoreGlobal { .. }
+                     | ROp::LoadGlobalTypeof { .. }
+                     | ROp::DeclareGlobal { .. }
+@@ -8178,19 +8194,6 @@ impl Vm {
+                     self.recycle_cell(old);
+                 }
+             }
+-            ROp::StoreUpvalue { idx, src } => {
+-                let v = rd!(*src);
+-                Value::put(&mut frame.func.upvalues[*idx as usize].borrow_mut(), v);
+-            }
+-            ROp::StoreUpvalueChecked { idx, src } => {
+-                let v = rd!(*src);
+-                let mut slot = frame.func.upvalues[*idx as usize].borrow_mut();
+-                if matches!(*slot, Value::Uninitialized) {
+-                    drop(slot);
+-                    return Err(self.throw_reference("Cannot access binding before initialization"));
+-                }
+-                Value::put(&mut slot, v);
+-            }
+             ROp::StoreGlobal { name, src } => {
+                 let v = rd!(*src);
+                 let name = Self::const_name_proto(proto, *name);
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index 885a826..f84f706 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -4577,3 +4577,51 @@ fn cached_reads_copy_every_kind_into_any_register() {
+     want.push_str("|46");
+     assert_eq!(run(src), want);
+ }
++
++/// Writes to captured bindings from inside closures: `var` and `let`
++/// upvalues, values that own a reference count (heap strings) replacing one
++/// another, and the TDZ check of a `let` written before its declaration ran
++/// (a ReferenceError the closure's caller can catch, leaving the binding
++/// uninitialised until the declaration).
++#[test]
++fn upvalue_writes_in_the_register_loop() {
++    let src = r#"
++        var out = [];
++        function mk() {
++            let n = 0;
++            let s = "a string long enough to live on the heap:";
++            function inc() { n = n + 1; s = s + n; return n; }
++            return [inc, function () { return n + "/" + s; }];
++        }
++        var p = mk();
++        for (var i = 0; i < 5; i++) p[0]();
++        out.push(p[1]());
++        function tdz() {
++            function w(x) { v = x; }
++            var caught = "none";
++            try { w(1); } catch (e) { caught = e instanceof ReferenceError; }
++            let v = 0;
++            w(7);
++            return caught + ":" + v;
++        }
++        out.push(tdz(), tdz());
++        function counter() { var c = 0; return function () { c += 2; return c; }; }
++        var f = counter();
++        f(); f();
++        out.push(f());
++        function shared() {
++            var x = "first";
++            var set = function (v) { x = v; };
++            var get = function () { return x; };
++            set({ k: 1 }); var a = typeof get();
++            set(null); var b = get();
++            set("s" + 1); return a + "," + b + "," + get();
++        }
++        out.push(shared());
++        out.join("|")
++    "#;
++    assert_eq!(
++        run(src),
++        "5/a string long enough to live on the heap:12345|true:7|true:7|6|object,null,s1"
++    );
++}
+-- 
+2.43.0
+
