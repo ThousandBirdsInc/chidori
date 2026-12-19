@@ -4577,3 +4577,51 @@ fn cached_reads_copy_every_kind_into_any_register() {
     want.push_str("|46");
     assert_eq!(run(src), want);
 }
+
+/// Writes to captured bindings from inside closures: `var` and `let`
+/// upvalues, values that own a reference count (heap strings) replacing one
+/// another, and the TDZ check of a `let` written before its declaration ran
+/// (a ReferenceError the closure's caller can catch, leaving the binding
+/// uninitialised until the declaration).
+#[test]
+fn upvalue_writes_in_the_register_loop() {
+    let src = r#"
+        var out = [];
+        function mk() {
+            let n = 0;
+            let s = "a string long enough to live on the heap:";
+            function inc() { n = n + 1; s = s + n; return n; }
+            return [inc, function () { return n + "/" + s; }];
+        }
+        var p = mk();
+        for (var i = 0; i < 5; i++) p[0]();
+        out.push(p[1]());
+        function tdz() {
+            function w(x) { v = x; }
+            var caught = "none";
+            try { w(1); } catch (e) { caught = e instanceof ReferenceError; }
+            let v = 0;
+            w(7);
+            return caught + ":" + v;
+        }
+        out.push(tdz(), tdz());
+        function counter() { var c = 0; return function () { c += 2; return c; }; }
+        var f = counter();
+        f(); f();
+        out.push(f());
+        function shared() {
+            var x = "first";
+            var set = function (v) { x = v; };
+            var get = function () { return x; };
+            set({ k: 1 }); var a = typeof get();
+            set(null); var b = get();
+            set("s" + 1); return a + "," + b + "," + get();
+        }
+        out.push(shared());
+        out.join("|")
+    "#;
+    assert_eq!(
+        run(src),
+        "5/a string long enough to live on the heap:12345|true:7|true:7|6|object,null,s1"
+    );
+}

@@ -6954,6 +6954,24 @@ impl Vm {
                         }
                         Value::put_clone(&mut regs[*dst as usize & RM], &slot);
                     }
+                    // Upvalue writes are as frequent as the closures that
+                    // keep their state in a captured binding (a module's
+                    // `let` counters and flags): done here rather than in
+                    // `rstep_cold`, whose call costs more than the write.
+                    ROp::StoreUpvalue { idx, src } => {
+                        let v = rd!(*src);
+                        Value::put(&mut frame.func.upvalues[*idx as usize].borrow_mut(), v);
+                    }
+                    ROp::StoreUpvalueChecked { idx, src } => {
+                        let v = rd!(*src);
+                        let mut slot = frame.func.upvalues[*idx as usize].borrow_mut();
+                        if matches!(*slot, Value::Uninitialized) {
+                            drop(slot);
+                            drop(crate::value::Taken::new(v));
+                            tdz_throw!();
+                        }
+                        Value::put(&mut slot, v);
+                    }
                     ROp::LoadGlobal { dst, name, ic } => {
                         let name = Self::const_name_proto(proto, *name);
                         let v = tryv!(self.ic_load_global(name, reg.ic.get(*ic as usize)));
@@ -7830,8 +7848,6 @@ impl Vm {
                     | ROp::InitCellTdz { .. }
                     | ROp::IncCell { .. }
                     | ROp::LoadCellInit { .. }
-                    | ROp::StoreUpvalue { .. }
-                    | ROp::StoreUpvalueChecked { .. }
                     | ROp::StoreGlobal { .. }
                     | ROp::LoadGlobalTypeof { .. }
                     | ROp::DeclareGlobal { .. }
@@ -8177,19 +8193,6 @@ impl Vm {
                     let old = std::mem::replace(&mut frame.cells[*dest as usize], fresh);
                     self.recycle_cell(old);
                 }
-            }
-            ROp::StoreUpvalue { idx, src } => {
-                let v = rd!(*src);
-                Value::put(&mut frame.func.upvalues[*idx as usize].borrow_mut(), v);
-            }
-            ROp::StoreUpvalueChecked { idx, src } => {
-                let v = rd!(*src);
-                let mut slot = frame.func.upvalues[*idx as usize].borrow_mut();
-                if matches!(*slot, Value::Uninitialized) {
-                    drop(slot);
-                    return Err(self.throw_reference("Cannot access binding before initialization"));
-                }
-                Value::put(&mut slot, v);
             }
             ROp::StoreGlobal { name, src } => {
                 let v = rd!(*src);
