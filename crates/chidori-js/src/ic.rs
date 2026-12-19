@@ -382,18 +382,17 @@ fn entry_put(e: &ChainIc, o: &JsObject, b: &ObjectData, out: &mut Value) -> bool
 /// last level, or `undefined` for a recorded absence, stored into `out`.
 #[inline(always)]
 fn slot_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
-    let v = if slot == ChainIc::ABSENT {
+    if slot == ChainIc::ABSENT {
         if b.proto.is_some() {
             return false;
         }
-        Value::Undefined
+        Value::put(out, Value::Undefined);
     } else {
         match b.own_kind_at_inline(slot as usize) {
-            Some(PropertyKind::Data { value, .. }) => value.clone(),
+            Some(PropertyKind::Data { value, .. }) => Value::put_clone(out, value),
             _ => return false,
         }
-    };
-    Value::put(out, v);
+    }
     true
 }
 

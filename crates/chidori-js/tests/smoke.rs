@@ -4500,3 +4500,80 @@ fn batched_marking_keeps_every_reachable_object() {
     let v = e.eval("out.length").unwrap();
     assert_eq!(e.vm.to_string_lossy(&v), "0");
 }
+
+/// Cached property reads, polymorphic reads, cell and upvalue loads and
+/// dense element reads copy each kind of value straight into a register
+/// that may hold anything (a heap string included) beforehand.
+#[test]
+fn cached_reads_copy_every_kind_into_any_register() {
+    let src = r#"
+        var long = "a string long enough to live on the heap " + [1, 2, 3].join("-");
+        var kinds = [{}, 1.5, true, null, undefined, "s", long, Symbol("y"), 10n];
+        function show(v) {
+            return typeof v === "symbol" ? v.description : typeof v === "object" && v !== null ? "obj" : String(v);
+        }
+        var out = [];
+        // Monomorphic site, the register first holding a heap string.
+        function mono(o) { var r = long + "!"; r = o.p; return r; }
+        // A polymorphic site: the receivers have different shapes.
+        function poly(o) { var r = long + "?"; r = o.p; return r; }
+        var shapes = [function (v) { return { p: v }; },
+                      function (v) { return { q: 0, p: v }; },
+                      function (v) { return { q: 0, z: 1, p: v }; }];
+        for (var round = 0; round < 3; round++) {
+            for (var i = 0; i < kinds.length; i++) {
+                var o = { p: kinds[i] };
+                out.push(show(mono(o)));
+                out.push(show(poly(shapes[(i + round) % 3](kinds[i]))));
+            }
+        }
+        // A read the polymorphic entries answer from the prototype chain,
+        // absent everywhere: undefined.
+        function absent(o) { var r = long; r = o.nope; return r; }
+        out.push(show(absent(Object.create(null))), show(absent({ a: 1 })));
+        // Cells and upvalues.
+        function cells() {
+            var res = [];
+            for (var i = 0; i < kinds.length; i++) {
+                let c = kinds[i];
+                var f = function () { var r = long; r = c; return r; };
+                res.push(show(f()), show(c));
+            }
+            return res.join(",");
+        }
+        out.push(cells());
+        // Dense element reads.
+        var arr = kinds.slice();
+        var el = [];
+        for (var i = 0; i < arr.length; i++) { var r = long; r = arr[i]; el.push(show(r)); }
+        out.push(el.join(","));
+        // The heap string keeps its value after every overwrite above.
+        out.push(long.length);
+        out.join("|")
+    "#;
+    let row = "obj|obj|1.5|1.5|true|true|null|null|undefined|undefined|s|s|a string long enough to live on the heap 1-2-3|a string long enough to live on the heap 1-2-3|y|y|10|10";
+    let mut want = [row; 3].join("|");
+    want.push_str("|undefined|undefined|");
+    let cells = [
+        "obj",
+        "1.5",
+        "true",
+        "null",
+        "undefined",
+        "s",
+        "a string long enough to live on the heap 1-2-3",
+        "y",
+        "10",
+    ];
+    want.push_str(
+        &cells
+            .iter()
+            .flat_map(|c| [*c, *c])
+            .collect::<Vec<_>>()
+            .join(","),
+    );
+    want.push('|');
+    want.push_str(&cells.join(","));
+    want.push_str("|46");
+    assert_eq!(run(src), want);
+}

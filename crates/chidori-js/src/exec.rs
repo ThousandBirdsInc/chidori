@@ -6939,7 +6939,7 @@ impl Vm {
                             drop(slot);
                             tdz_throw!();
                         }
-                        Value::put(&mut regs[*dst as usize & RM], slot.clone());
+                        Value::put_clone(&mut regs[*dst as usize & RM], &slot);
                     }
                     ROp::StoreCell { cell, src } => {
                         let v = rd!(*src);
@@ -6952,7 +6952,7 @@ impl Vm {
                             drop(slot);
                             tdz_throw!();
                         }
-                        Value::put(&mut regs[*dst as usize & RM], slot.clone());
+                        Value::put_clone(&mut regs[*dst as usize & RM], &slot);
                     }
                     ROp::LoadGlobal { dst, name, ic } => {
                         let name = Self::const_name_proto(proto, *name);
@@ -7315,7 +7315,7 @@ impl Vm {
                                         if oi & crate::reg::TAKE as usize != 0 && oi & RM != d {
                                             Value::put(&mut regs[oi & RM], Value::Undefined);
                                         }
-                                        Value::put(&mut regs[d], value.clone());
+                                        Value::put_clone(&mut regs[d], value);
                                         hit = true;
                                     }
                                 }
@@ -7458,7 +7458,7 @@ impl Vm {
                                                             Value::Undefined,
                                                         );
                                                     }
-                                                    Value::put(&mut regs[d], v.clone());
+                                                    Value::put_clone(&mut regs[d], v);
                                                     hit = true;
                                                 }
                                             }
@@ -7633,7 +7633,7 @@ impl Vm {
                                 drop(slot);
                                 tdz_throw!();
                             }
-                            Value::put(&mut regs[*func as usize & RM], slot.clone());
+                            Value::put_clone(&mut regs[*func as usize & RM], &slot);
                             ops = code[*fail as usize..].iter();
                         }
                     }

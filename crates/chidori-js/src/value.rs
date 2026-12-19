@@ -1384,6 +1384,41 @@ impl Value {
         }
     }
 
+    /// `Value::put(slot, src.clone())`, with the copy made straight into
+    /// `slot`. A copy of `null` or `undefined` is a store of the tag byte
+    /// alone; made through [`Value::clone`], it would be built in a
+    /// temporary (for `undefined`, by the out-of-line call) that the
+    /// register write then reads back as one 16-byte load, which has to
+    /// wait for the narrow store before it to reach the cache.
+    #[cfg(not(feature = "jit"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub fn put_clone(slot: &mut Value, src: &Value) {
+        let hint = src.kind_hint();
+        if hint < 3 {
+            let v = match src {
+                Value::Object(o) => Value::Object(*o),
+                Value::Number(n) => Value::Number(*n),
+                Value::Bool(b) => Value::Bool(*b),
+                _ => src.clone_counted(),
+            };
+            Value::put(slot, v);
+        } else if let Value::Null = src {
+            Value::put(slot, Value::Null);
+        } else if let Value::Undefined = src {
+            Value::put(slot, Value::Undefined);
+        } else {
+            Value::put(slot, src.clone());
+        }
+    }
+
+    /// [`Value::put`] of a clone (the `jit` layout has no tag hint to
+    /// branch on).
+    #[cfg(feature = "jit")]
+    #[inline]
+    pub fn put_clone(slot: &mut Value, src: &Value) {
+        Value::put(slot, src.clone());
+    }
+
     /// `*slot = v` without the out-of-line drop call when the old value
     /// owns nothing.
     #[cfg_attr(not(debug_assertions), inline(always))]
