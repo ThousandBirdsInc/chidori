@@ -3161,6 +3161,31 @@ impl ObjectData {
         }
     }
 
+    /// Read, and fold into a word, a value from each memory block the
+    /// tracer is about to walk for this object: the prototype field (the
+    /// heap slot's second cache line), both ends of the property buffer and
+    /// the start of an array's element buffer. The collector does this for
+    /// a batch of objects before tracing them (see `Vm::collect`), so that
+    /// those reads are under way together. Only reads: what it returns
+    /// means nothing.
+    #[inline]
+    pub(crate) fn trace_touch(&self) -> usize {
+        let mut h = self.proto.map_or(0, |p| p.ptr_id());
+        if let PropStorage::Shaped { slots, .. } = &self.props {
+            for k in [slots.first(), slots.last()].into_iter().flatten() {
+                if let PropertyKind::Data { value } = k {
+                    h ^= matches!(value, Value::Object(_)) as usize;
+                }
+            }
+        }
+        if let Internal::Array(v) = &self.internal {
+            if let Some(x) = v.first() {
+                h ^= matches!(x, Value::Object(_)) as usize;
+            }
+        }
+        h
+    }
+
     /// Trace every own property's references (the collector's mark step):
     /// a pass over the slots that needs neither keys nor attributes.
     #[inline]

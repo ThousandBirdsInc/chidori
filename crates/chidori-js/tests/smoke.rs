@@ -4429,3 +4429,74 @@ fn reused_property_buffers_hold_only_new_properties() {
         "0 0 s aRatherLongFunctionNameForTheTest \"\" 0"
     );
 }
+
+/// The mark step takes objects off its worklist in batches: a heap with
+/// long chains (the worklist runs deep), wide fan-out (many objects queued
+/// at once), and every kind of object the tracer looks inside — arrays,
+/// one-property and many-property objects, dictionary-mode objects, Maps,
+/// Sets, closures over cells, bound functions, class instances with
+/// private fields, promises and WeakMap entries — survives repeated
+/// collections whole, while the garbage made between them goes.
+#[test]
+fn batched_marking_keeps_every_reachable_object() {
+    let mut e = Engine::new();
+    let build = r#"
+        var root = { chain: null, wide: [], kinds: [] };
+        for (var i = 0; i < 20000; i++) root.chain = { next: root.chain, i: i };
+        for (var i = 0; i < 3000; i++) {
+            var o = { only: { v: i } };
+            if (i % 3 == 0) { o.a = [i, { w: i }]; o.b = "s" + i; o.c = i; o.d = null; }
+            root.wide.push(o);
+        }
+        class P { #x; constructor(v) { this.#x = { v: v }; } get x() { return this.#x.v; } }
+        var wm = new WeakMap();
+        for (var i = 0; i < 500; i++) {
+            var dict = { a: 1, b: 2 }; delete dict.a; dict["k" + i] = { v: i };
+            var m = new Map([[{ k: i }, { v: i }]]);
+            var s = new Set([{ v: i }]);
+            var cell = { v: i };
+            var clo = (function (c) { return function () { return c.v; }; })(cell);
+            var bound = function (x) { return this.v + x; }.bind({ v: i }, 0);
+            var key = { key: i };
+            wm.set(key, { v: i });
+            var pr = Promise.resolve({ v: i });
+            root.kinds.push([dict, m, s, clo, bound, new P(i), key, pr]);
+        }
+        function churn() { var g = []; for (var i = 0; i < 20000; i++) g.push({ g: i }); return g.length; }
+        function check() {
+            var bad = 0, n = 0;
+            for (var c = root.chain; c; c = c.next) { if (c.i !== 19999 - n) bad++; n++; }
+            if (n !== 20000) bad++;
+            for (var i = 0; i < 3000; i++) {
+                var o = root.wide[i];
+                if (o.only.v !== i) bad++;
+                if (i % 3 == 0 && (o.a[1].w !== i || o.b !== "s" + i || o.c !== i)) bad++;
+            }
+            for (var i = 0; i < 500; i++) {
+                var k = root.kinds[i];
+                if (k[0]["k" + i].v !== i || "a" in k[0]) bad++;
+                var mk = k[1].keys().next().value;
+                if (mk.k !== i || k[1].get(mk).v !== i) bad++;
+                if (k[2].values().next().value.v !== i) bad++;
+                if (k[3]() !== i || k[4]() !== i || k[5].x !== i) bad++;
+                if (wm.get(k[6]).v !== i) bad++;
+            }
+            return bad;
+        }
+        churn();
+        check()
+    "#;
+    let v = e.eval(build).unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "0");
+    for _ in 0..3 {
+        e.vm.release_host_roots();
+        let swept = e.vm.collect_garbage();
+        assert!(swept > 0 || e.vm.gc_aborted_count() > 0);
+        let v = e
+            .eval("churn(); var out = []; root.kinds.forEach(function (k, i) { k[7].then(function (r) { if (r.v !== i) out.push(i); }); }); check()")
+            .unwrap();
+        assert_eq!(e.vm.to_string_lossy(&v), "0");
+    }
+    let v = e.eval("out.length").unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "0");
+}

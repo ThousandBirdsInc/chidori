@@ -85,6 +85,9 @@ const GC_GROWTH: usize = 2;
 /// is still in the cache when the last of its slots is given out.
 const TEARDOWN_BATCH: usize = 256;
 
+/// How many objects the mark loop takes off the worklist at a time.
+const MARK_BATCH: usize = 16;
+
 /// Slots allocated at a time when the free lists are empty.
 const CHUNK: usize = 256;
 
@@ -733,15 +736,38 @@ impl Vm {
         // map entry whose key got marked a chance to mark its value, and
         // repeat until neither step finds anything new.
         loop {
-            while let Some(o) = t.work.pop() {
-                let Ok(b) = o.0.cell.try_borrow() else {
-                    t.aborted = true;
+            // Objects come off the worklist a batch at a time. What their
+            // traces will read first is touched for the whole batch in one
+            // short loop, so those reads, which do not depend on one
+            // another, are under way together instead of each trace waiting
+            // on memory in turn.
+            'drain: loop {
+                let n = t.work.len().min(MARK_BATCH);
+                if n == 0 {
                     break;
-                };
-                if matches!(b.internal, Internal::WeakMap(_) | Internal::WeakSet(_)) {
-                    t.weak.push(o);
                 }
-                b.trace(&mut t);
+                let mut batch = [None::<JsObject>; MARK_BATCH];
+                let at = t.work.len() - n;
+                for (dst, o) in batch.iter_mut().zip(t.work.drain(at..)) {
+                    *dst = Some(o);
+                }
+                let mut touched = 0;
+                for o in batch.iter().flatten() {
+                    if let Ok(b) = o.0.cell.try_borrow() {
+                        touched ^= b.trace_touch();
+                    }
+                }
+                std::hint::black_box(touched);
+                for o in batch.iter().flatten() {
+                    let Ok(b) = o.0.cell.try_borrow() else {
+                        t.aborted = true;
+                        break 'drain;
+                    };
+                    if matches!(b.internal, Internal::WeakMap(_) | Internal::WeakSet(_)) {
+                        t.weak.push(*o);
+                    }
+                    b.trace(&mut t);
+                }
             }
             if t.aborted {
                 break;
