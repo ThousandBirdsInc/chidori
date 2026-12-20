@@ -1,0 +1,548 @@
+From 4e18fece99302a473bb851c3421e8f49b9c33ce0 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 08:05:54 +0000
+Subject: [PATCH] engine: Map and Set walks keep their place through a delete
+
+Map/Set storage compacts on delete, but the iterators kept a plain index,
+so deleting an entry at or before the position skipped the next one:
+`for (const [k] of m) m.delete(k)` visited every other entry and left
+half the map behind, and a paused iterator jumped ahead after a delete.
+forEach re-derived its position from the visited keys, which skipped an
+entry when visited keys were deleted and one was re-added, and the Set
+methods' internal walk (intersection etc.) had the plain-index bug.
+
+Each walker now holds a position cell registered (weakly) with the Vm
+under its collection; delete moves the live positions past the removed
+index back by one, and clear resets them. Dead cells are swept
+amortized. VM images store the position and re-register on restore.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/collections.rs |  77 +++++--------
+ crates/chidori-js/src/gc.rs                   |   3 +
+ crates/chidori-js/src/image.rs                |  18 ++-
+ crates/chidori-js/src/iter.rs                 |  20 +++-
+ crates/chidori-js/src/value.rs                |   5 +
+ crates/chidori-js/src/vm.rs                   |  68 +++++++++++
+ .../chidori-js/tests/collection_iteration.rs  | 109 ++++++++++++++++++
+ 7 files changed, 251 insertions(+), 49 deletions(-)
+ create mode 100644 crates/chidori-js/tests/collection_iteration.rs
+
+diff --git a/crates/chidori-js/src/builtins/collections.rs b/crates/chidori-js/src/builtins/collections.rs
+index 2b3525e..04fd94d 100644
+--- a/crates/chidori-js/src/builtins/collections.rs
++++ b/crates/chidori-js/src/builtins/collections.rs
+@@ -380,17 +380,21 @@ fn install_map(vm: &mut Vm) {
+     vm.define_method(&proto, "delete", 1, |vm, this, args| {
+         let o = map_this(vm, &this)?;
+         let removed = if let Internal::Map(m) = &mut o.borrow_mut().internal {
+-            m.shift_remove(&MapKey(arg(args, 0))).is_some()
++            m.shift_remove_full(&MapKey(arg(args, 0))).map(|(i, ..)| i)
+         } else {
+-            false
++            None
+         };
+-        Ok(Value::Bool(removed))
++        if removed.is_some() {
++            vm.coll_removed(&o, removed);
++        }
++        Ok(Value::Bool(removed.is_some()))
+     });
+     vm.define_method(&proto, "clear", 0, |vm, this, _a| {
+         let o = map_this(vm, &this)?;
+         if let Internal::Map(m) = &mut o.borrow_mut().internal {
+             m.clear();
+         }
++        vm.coll_removed(&o, None);
+         Ok(Value::Undefined)
+     });
+     vm.define_method(&proto, "forEach", 1, |vm, this, args| {
+@@ -403,34 +407,21 @@ fn install_map(vm: &mut Vm) {
+         // LIVE iteration (no snapshot): entries added during the walk are
+         // visited, and a deleted-then-re-added entry moves to the end and is
+         // visited AGAIN (it is a fresh entry in the spec's list). The storage
+-        // compacts on delete, so a plain numeric cursor would drift: instead
+-        // the cursor is re-derived each step from the most recent visited
+-        // entry that still sits at (or before) the position it was visited at
+-        // — one whose index grew was deleted and re-added, i.e. it no longer
+-        // marks the frontier.
+-        let mut visited: Vec<(MapKey, usize)> = Vec::new();
++        // compacts on delete, so the position is a registered cursor that a
++        // delete before it moves back (`Vm::coll_removed`).
++        let at = vm.coll_cursor(&o, 0);
+         loop {
+             let entry = {
+                 if let Internal::Map(m) = &o.borrow().internal {
+-                    let mut next = 0usize;
+-                    for (k, at) in visited.iter().rev() {
+-                        if let Some(idx) = m.get_index_of(k) {
+-                            if idx <= *at {
+-                                next = idx + 1;
+-                                break;
+-                            }
+-                        }
+-                    }
+-                    m.get_index(next).map(|(k, v)| (k.clone(), v.clone(), next))
++                    m.get_index(at.get()).map(|(k, v)| (k.0.clone(), v.clone()))
+                 } else {
+                     None
+                 }
+             };
+             match entry {
+-                Some((k, v, at)) => {
+-                    let kv = k.0.clone();
+-                    visited.push((k, at));
+-                    vm.call(cb.clone(), this_arg.clone(), &[v, kv, this.clone()])?;
++                Some((k, v)) => {
++                    at.set(at.get() + 1);
++                    vm.call(cb.clone(), this_arg.clone(), &[v, k, this.clone()])?;
+                 }
+                 None => break,
+             }
+@@ -511,17 +502,21 @@ fn install_set(vm: &mut Vm) {
+     vm.define_method(&proto, "delete", 1, |vm, this, args| {
+         let o = set_this(vm, &this)?;
+         let removed = if let Internal::Set(s) = &mut o.borrow_mut().internal {
+-            s.shift_remove(&MapKey(arg(args, 0))).is_some()
++            s.shift_remove_full(&MapKey(arg(args, 0))).map(|(i, ..)| i)
+         } else {
+-            false
++            None
+         };
+-        Ok(Value::Bool(removed))
++        if removed.is_some() {
++            vm.coll_removed(&o, removed);
++        }
++        Ok(Value::Bool(removed.is_some()))
+     });
+     vm.define_method(&proto, "clear", 0, |vm, this, _a| {
+         let o = set_this(vm, &this)?;
+         if let Internal::Set(s) = &mut o.borrow_mut().internal {
+             s.clear();
+         }
++        vm.coll_removed(&o, None);
+         Ok(Value::Undefined)
+     });
+     vm.define_method(&proto, "forEach", 1, |vm, this, args| {
+@@ -531,30 +526,19 @@ fn install_set(vm: &mut Vm) {
+             return Err(vm.throw_type("Set.prototype.forEach callback is not a function"));
+         }
+         let this_arg = arg(args, 1);
+-        // LIVE iteration with the re-derived cursor — see Map.prototype.forEach
+-        // above for why a plain numeric index would drift on delete/re-add.
+-        let mut visited: Vec<(MapKey, usize)> = Vec::new();
++        // LIVE iteration with a registered cursor — see Map.prototype.forEach.
++        let at = vm.coll_cursor(&o, 0);
+         loop {
+             let entry = {
+                 if let Internal::Set(s) = &o.borrow().internal {
+-                    let mut next = 0usize;
+-                    for (k, at) in visited.iter().rev() {
+-                        if let Some(idx) = s.get_index_of(k) {
+-                            if idx <= *at {
+-                                next = idx + 1;
+-                                break;
+-                            }
+-                        }
+-                    }
+-                    s.get_index(next).map(|(k, _)| (k.clone(), next))
++                    s.get_index(at.get()).map(|(k, _)| k.0.clone())
+                 } else {
+                     None
+                 }
+             };
+             match entry {
+-                Some((k, at)) => {
+-                    let v = k.0.clone();
+-                    visited.push((k, at));
++                Some(v) => {
++                    at.set(at.get() + 1);
+                     vm.call(cb.clone(), this_arg.clone(), &[v.clone(), v, this.clone()])?;
+                 }
+                 None => break,
+@@ -849,8 +833,7 @@ fn set_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
+     }
+ }
+ 
+-/// Snapshot the elements of a Set receiver to a `Vec` (no live borrow held).
+-/// Iterate `this`'s [[SetData]] LIVE (index-based, like the builtin
++/// Iterate `this`'s [[SetData]] LIVE (a registered cursor, like the builtin
+ /// iterators): elements deleted mid-walk by a `has`/`keys` side effect are
+ /// skipped, appended ones visited. `f` returns `false` to stop early.
+ fn for_each_live_set_key(
+@@ -862,21 +845,21 @@ fn for_each_live_set_key(
+         Value::Object(o) => *o,
+         _ => return Ok(()),
+     };
+-    let mut i = 0usize;
++    let at = vm.coll_cursor(&o, 0);
+     loop {
+         let k = {
+             if let Internal::Set(s) = &o.borrow().internal {
+-                s.get_index(i).map(|(k, _)| k.0.clone())
++                s.get_index(at.get()).map(|(k, _)| k.0.clone())
+             } else {
+                 None
+             }
+         };
+         match k {
+             Some(k) => {
++                at.set(at.get() + 1);
+                 if !f(vm, k)? {
+                     return Ok(());
+                 }
+-                i += 1;
+             }
+             None => return Ok(()),
+         }
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index e65126a..c26d13e 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1031,6 +1031,8 @@ impl Vm {
+             rec_families,
+             rec_calls: _,
+             forin_pool: _,
++            // Weak positions over collections; holds no object.
++            coll_cursors: _,
+             forin_hint: _,
+             // Shapes, a key and prototype-chain levels: no object is kept
+             // alive (a dictionary level is pinned by the epoch).
+@@ -1332,6 +1334,7 @@ impl Trace for Internal {
+                     index: _,
+                     kind: _,
+                     done: _,
++                    cursor: _,
+                 } = &**it;
+                 target.trace(t);
+             }
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 5056748..2d5e650 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -1444,7 +1444,7 @@ impl<'a> Encoder<'a> {
+             Internal::Iterator(it) => IntImg::Iterator(IterImg {
+                 target: it.target.as_ref().map(|t| self.obj_ref(t)),
+                 string: it.string.as_ref().map(str_img),
+-                index: it.index as u64,
++                index: it.cursor.as_ref().map_or(it.index, |c| c.get()) as u64,
+                 kind: iter_kind_tag(it.kind),
+                 done: it.done,
+             }),
+@@ -2544,6 +2544,8 @@ impl<'a> Decoder<'a> {
+                 index: it.index as usize,
+                 kind: iter_kind_of(it.kind)?,
+                 done: it.done,
++                // Registered below, once the target exists.
++                cursor: None,
+             })),
+             IntImg::ArrayBuffer(b) => Internal::ArrayBuffer(b.clone()),
+             IntImg::TypedArray {
+@@ -2709,6 +2711,20 @@ pub(crate) fn decode(vm: &mut Vm, img: &VmImage) -> R<()> {
+         data.set_proto(proto);
+         data.extensible = o.extensible;
+         data.internal = internal;
++        // A Map/Set iterator's position is live again from here on.
++        if let Internal::Iterator(st) = &mut data.internal {
++            if let (
++                Some(coll),
++                IterKind::MapKeys
++                | IterKind::MapValues
++                | IterKind::MapEntries
++                | IterKind::SetValues
++                | IterKind::SetEntries,
++            ) = (st.target, st.kind)
++            {
++                st.cursor = Some(vm.coll_cursor(&coll, st.index));
++            }
++        }
+         data.privates = privates;
+         for (k, p) in props {
+             data.own_insert(k, p);
+diff --git a/crates/chidori-js/src/iter.rs b/crates/chidori-js/src/iter.rs
+index 2c84499..3b250e1 100644
+--- a/crates/chidori-js/src/iter.rs
++++ b/crates/chidori-js/src/iter.rs
+@@ -210,6 +210,17 @@ impl Vm {
+         string: Option<JsString>,
+         kind: IterKind,
+     ) -> Value {
++        let cursor = match (&target, kind) {
++            (
++                Some(t),
++                IterKind::MapKeys
++                | IterKind::MapValues
++                | IterKind::MapEntries
++                | IterKind::SetValues
++                | IterKind::SetEntries,
++            ) => Some(self.coll_cursor(t, 0)),
++            _ => None,
++        };
+         Value::Object(self.alloc(ObjectData::new(
+             Some(*proto),
+             Internal::Iterator(Box::new(IterState {
+@@ -219,6 +230,7 @@ impl Vm {
+                 index: 0,
+                 kind,
+                 done: false,
++                cursor,
+             })),
+         )))
+     }
+@@ -417,6 +429,9 @@ impl Vm {
+                     | IterKind::SetValues
+                     | IterKind::SetEntries => {
+                         let target = st.target;
++                        // The live position, which a delete before it has
++                        // already moved back (`Vm::coll_removed`).
++                        let idx = st.cursor.as_ref().map_or(idx, |c| c.get());
+                         let entry = target.as_ref().and_then(|t| {
+                             let tb = t.borrow();
+                             match &tb.internal {
+@@ -431,7 +446,10 @@ impl Vm {
+                         });
+                         match entry {
+                             Some((k, v)) => {
+-                                st.index += 1;
++                                match &st.cursor {
++                                    Some(c) => c.set(idx + 1),
++                                    None => st.index += 1,
++                                }
+                                 Some(self.map_entry(kind, k, v))
+                             }
+                             None => None,
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index d51042d..ea7d007 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -4016,6 +4016,11 @@ pub struct IterState {
+     pub index: usize,
+     pub kind: IterKind,
+     pub done: bool,
++    /// Map and Set iterators: the position, shared with the collection's
++    /// cursor table so that deleting an entry before it moves it back
++    /// (`Vm::coll_cursor`); `index` is unused for them. `None` for every
++    /// other kind.
++    pub cursor: Option<std::rc::Rc<std::cell::Cell<usize>>>,
+ }
+ 
+ /// A `SameValueZero`-keyed map/set key (NaN equal to NaN, +0 equal to -0).
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 4b4ca05..31fd663 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -323,6 +323,18 @@ pub struct GlobalLexical {
+     pub is_const: bool,
+ }
+ 
++/// See [`Vm::coll_cursors`].
++#[derive(Default)]
++pub(crate) struct CollCursors {
++    by_coll: std::collections::HashMap<
++        usize,
++        Vec<std::rc::Weak<std::cell::Cell<usize>>>,
++        std::hash::BuildHasherDefault<crate::fxhash::FxHasher>,
++    >,
++    added: usize,
++    sweep_at: usize,
++}
++
+ pub struct Vm {
+     pub realm: Realm,
+     pub microtasks: VecDeque<Microtask>,
+@@ -603,6 +615,13 @@ pub struct Vm {
+     /// enumerators without parking — a pool miss, never a stale key). Pure
+     /// perf: only the buffer allocation is reused. Bounded.
+     pub(crate) forin_pool: Vec<Vec<crate::value::JsString>>,
++    /// Live Map/Set iteration positions, by collection (`ptr_id`). Storage
++    /// compacts on delete, so a position past a deleted entry must move
++    /// back one, or the entry after it would be skipped; a `clear` sends
++    /// every position back to the start. Iterators and `forEach` hold the
++    /// cells; entries here are weak and swept as they die
++    /// ([`Vm::coll_cursor`]).
++    pub(crate) coll_cursors: RefCell<CollCursors>,
+     /// The last guarded for-in step's (object, key, slot) — see
+     /// [`ForInHint`]. `Cell` because `for_in_next` publishes it under
+     /// `&self`; fully re-verified at every use, cleared at `ForInPop` and
+@@ -706,6 +725,7 @@ impl Vm {
+             rec_families: Vec::new(),
+             rec_calls: Vec::new(),
+             forin_pool: Vec::new(),
++            coll_cursors: RefCell::default(),
+             forin_hint: std::cell::Cell::new(None),
+             keyed_adds: Vec::new(),
+             str_finds: Box::new(std::array::from_fn(|_| None)),
+@@ -2486,6 +2506,54 @@ impl Vm {
+         Ok(out)
+     }
+ 
++    /// A new iteration position over the Map or Set `coll`, starting at
++    /// `at`, kept right by [`Vm::coll_removed`] while it is alive.
++    pub(crate) fn coll_cursor(&self, coll: &JsObject, at: usize) -> Rc<std::cell::Cell<usize>> {
++        let cell = Rc::new(std::cell::Cell::new(at));
++        let mut t = self.coll_cursors.borrow_mut();
++        // Dead positions (finished or dropped iterators) are swept once as
++        // many have been added as were alive after the last sweep.
++        if t.added >= t.sweep_at {
++            t.by_coll.retain(|_, v| {
++                v.retain(|w| w.strong_count() > 0);
++                !v.is_empty()
++            });
++            let live: usize = t.by_coll.values().map(Vec::len).sum();
++            t.sweep_at = live.max(64);
++            t.added = 0;
++        }
++        t.added += 1;
++        t.by_coll
++            .entry(coll.ptr_id())
++            .or_default()
++            .push(Rc::downgrade(&cell));
++        cell
++    }
++
++    /// The Map or Set `coll` lost the entry at `index` (`None`: all of
++    /// them): move every live position past it back.
++    pub(crate) fn coll_removed(&self, coll: &JsObject, index: Option<usize>) {
++        let mut t = self.coll_cursors.borrow_mut();
++        let id = coll.ptr_id();
++        let Some(v) = t.by_coll.get_mut(&id) else {
++            return;
++        };
++        v.retain(|w| {
++            let Some(c) = w.upgrade() else {
++                return false;
++            };
++            match index {
++                Some(i) if c.get() > i => c.set(c.get() - 1),
++                Some(_) => {}
++                None => c.set(0),
++            }
++            true
++        });
++        if v.is_empty() {
++            t.by_coll.remove(&id);
++        }
++    }
++
+     /// Whether `key` names an enumerable own property of the non-Proxy
+     /// `obj`: a stored property, or one an exotic object supplies (array
+     /// and typed-array elements, string indices, module exports).
+diff --git a/crates/chidori-js/tests/collection_iteration.rs b/crates/chidori-js/tests/collection_iteration.rs
+new file mode 100644
+index 0000000..52326bd
+--- /dev/null
++++ b/crates/chidori-js/tests/collection_iteration.rs
+@@ -0,0 +1,109 @@
++//! Map and Set iteration is live over the collection's entry list: an entry
++//! deleted before the iterator's position does not move the position past
++//! an entry it has not visited yet, entries added during the walk are
++//! visited, and a cleared collection is walked again from its first new
++//! entry. The storage compacts on delete, so these pin that every walker —
++//! the iterators, `forEach`, and the Set methods' internal walks — keeps
++//! its place through a delete.
++
++use chidori_js::Engine;
++
++fn run(src: &str) -> String {
++    let mut e = Engine::new();
++    match e.eval(src) {
++        Ok(v) => e.vm.to_string_lossy(&v),
++        Err(err) => format!("ERR: {err}"),
++    }
++}
++
++#[test]
++fn deleting_the_current_entry_visits_every_entry() {
++    assert_eq!(
++        run(r#"
++            const m = new Map([['a', 1], ['b', 2], ['c', 3], ['d', 4]]);
++            const seen = [];
++            for (const [k] of m) { seen.push(k); m.delete(k); }
++            seen.join() + ' ' + m.size
++        "#),
++        "a,b,c,d 0"
++    );
++    assert_eq!(
++        run(r#"
++            const s = new Set([1, 2, 3, 4]);
++            const seen = [];
++            for (const k of s) { seen.push(k); if (k % 2) s.delete(k); }
++            seen.join() + ' ' + [...s].join()
++        "#),
++        "1,2,3,4 2,4"
++    );
++    assert_eq!(
++        run(r#"
++            const s = new Set([1, 2, 3]);
++            const seen = [];
++            s.forEach(k => { seen.push(k); s.delete(k); });
++            seen.join()
++        "#),
++        "1,2,3"
++    );
++    // A paused iterator keeps its place too.
++    assert_eq!(
++        run(r#"
++            const m = new Map([[1, 1], [2, 2], [3, 3]]);
++            const it = m.keys();
++            it.next();
++            m.delete(1);
++            JSON.stringify([...it])
++        "#),
++        "[2,3]"
++    );
++}
++
++#[test]
++fn re_added_and_cleared_entries_are_visited_again() {
++    // Deleting two visited entries and re-adding one must not skip `c`.
++    for walk in [
++        "for (const [k] of m) visit(k);",
++        "m.forEach((v, k) => visit(k));",
++    ] {
++        let src = format!(
++            r#"
++            const m = new Map([['a', 1], ['b', 2], ['c', 3]]);
++            const seen = [];
++            let once = true;
++            function visit(k) {{
++                seen.push(k);
++                if (k === 'b' && once) {{
++                    once = false;
++                    m.delete('a'); m.delete('b'); m.set('b', 0);
++                }}
++            }}
++            {walk}
++            seen.join()
++            "#
++        );
++        assert_eq!(run(&src), "a,b,c,b", "{walk}");
++    }
++    assert_eq!(
++        run(r#"
++            const s = new Set([1, 2, 3]);
++            const seen = [];
++            for (const k of s) { seen.push(k); if (k === 1) { s.clear(); s.add(9); } }
++            seen.join()
++        "#),
++        "1,9"
++    );
++}
++
++#[test]
++fn set_methods_keep_their_place_when_a_callback_deletes() {
++    // `has` deletes the element being tested: the walk must still reach
++    // every remaining element.
++    assert_eq!(
++        run(r#"
++            const s = new Set([1, 2, 3, 4]);
++            const other = { size: 4, has(k) { s.delete(k); return true; }, keys() { return [].values(); } };
++            [...s.intersection(other)].join()
++        "#),
++        "1,2,3,4"
++    );
++}
+-- 
+2.43.0
+

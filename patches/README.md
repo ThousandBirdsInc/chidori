@@ -175,6 +175,20 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0166 | Copy cached property, cell and element reads straight into the register | Instructions +0.3%, data writes −2.1%, CPU time about −1% (4 of 4 rounds, within noise) |
 | 0167 | Write captured bindings in the register loop | Instructions −0.6%, CPU time about −1% |
 | 0168 | Make an ordinary function's prototype object when it is first used | Instructions −0.14%, heap objects −5.8%, GC time −6% |
+| 0169 | Let closures over one function share their starting length, name and prototype slots | Mallocs −40K, peak memory −1.4% |
+| 0170 | Start processes with glibc's huge-page malloc (one re-exec at startup; `CHIDORI_NO_HUGEPAGES=1` opts out) | Time −7 to −9%, peak memory +4% |
+| 0171 | Pin the trusted base: `TRUSTED_BASE.md` lists every unsafe/foreign item, a test fails on unreviewed change | Correctness |
+| 0172 | Formal x86 model (Rattle) as a third oracle for checked native code | 108K cases, no disagreements |
+| 0173 | Allocate less for closures, short strings and per-call temporaries | Mallocs −18%, time −1 to −2% |
+| 0174 | Cheaper load-time compile; deterministic module compile | Compile −8 to −12% |
+| 0175 | Isolate: confine every thread of the worker | Security fix |
+| 0176 | Isolate: start the worker without the parent's credentials | Security fix |
+| 0177 | Image: refuse an image whose code differs from the code restoring it | Durability fix |
+| 0178 | Typed-array elements are enumerable own properties | Correctness fix |
+| 0179 | Copy enumerable own properties key by key | Correctness fix |
+| 0180 | Map and Set walks keep their place through a delete | Correctness fix |
+| 0181 | JSON.stringify lists integer keys first | Correctness fix |
+| 0182 | JSON.stringify asks a BigInt member for toJSON | Correctness fix |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

@@ -1,0 +1,118 @@
+From 0790c25dfb09b75e927b3946b1dbe7bd022a5003 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 07:29:40 +0000
+Subject: [PATCH] engine: typed-array elements are enumerable own properties
+
+Object spread, object rest, Object.assign, Object.entries/values and
+JSON.stringify decided enumerability with a hand-written match that knew
+arrays and String objects but not typed arrays, so every integer-indexed
+element was dropped: JSON.stringify(new Uint8Array([7, 8])) gave "{}"
+instead of {"0":7,"1":8}, and {...ta} was empty. Fall back to the
+object's own [[GetOwnProperty]] for any key without a stored property.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/vm.rs       | 45 +++++++++----------------------
+ crates/chidori-js/tests/shapes.rs | 18 +++++++++++++
+ 2 files changed, 31 insertions(+), 32 deletions(-)
+
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 0b7f92c..6a090e5 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -2477,22 +2477,7 @@ impl Vm {
+                     _ => false,
+                 }
+             } else {
+-                let b = o.borrow();
+-                match b.own_get(&k) {
+-                    Some(p) => p.enumerable,
+-                    None => match &b.internal {
+-                        Internal::Array(arr) => k
+-                            .array_index()
+-                            .and_then(|i| arr.get(i as usize))
+-                            .map(|v| !matches!(v, Value::Hole))
+-                            .unwrap_or(false),
+-                        Internal::StringObj(s) => k
+-                            .array_index()
+-                            .map(|i| (i as usize) < s.len_utf16())
+-                            .unwrap_or(false),
+-                        _ => false,
+-                    },
+-                }
++                self.ordinary_own_key_enumerable(o, &k)
+             };
+             if enumerable {
+                 out.push(k);
+@@ -2501,6 +2486,17 @@ impl Vm {
+         Ok(out)
+     }
+ 
++    /// Whether `key` names an enumerable own property of the non-Proxy
++    /// `obj`: a stored property, or one an exotic object supplies (array
++    /// and typed-array elements, string indices, module exports).
++    fn ordinary_own_key_enumerable(&self, obj: &JsObject, key: &PropertyKey) -> bool {
++        if let Some(p) = obj.borrow().own_get(key) {
++            return p.enumerable;
++        }
++        crate::builtins::fundamental::own_property_descriptor(self, obj, key)
++            .is_some_and(|p| p.enumerable)
++    }
++
+     /// Whether `key` is an enumerable own property of `obj` (proxy-aware). Used
+     /// by `Object.values`/`entries` so the `[[GetOwnProperty]]` check and the
+     /// subsequent `[[Get]]` interleave per key, matching the spec's observable
+@@ -2516,22 +2512,7 @@ impl Vm {
+                 _ => false,
+             });
+         }
+-        let b = obj.borrow();
+-        Ok(match b.own_get(key) {
+-            Some(p) => p.enumerable,
+-            None => match &b.internal {
+-                Internal::Array(arr) => key
+-                    .array_index()
+-                    .and_then(|i| arr.get(i as usize))
+-                    .map(|v| !matches!(v, Value::Hole))
+-                    .unwrap_or(false),
+-                Internal::StringObj(s) => key
+-                    .array_index()
+-                    .map(|i| (i as usize) < s.len_utf16())
+-                    .unwrap_or(false),
+-                _ => false,
+-            },
+-        })
++        Ok(self.ordinary_own_key_enumerable(obj, key))
+     }
+ 
+     /// `Object.keys` of an ordinary object whose shape has a key plan
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index 5804712..466f406 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -690,3 +690,21 @@ fn cached_keyed_adds_follow_ordinary_set() {
+         r#"alpha|beta|gamma_long_property_name|d;1395;5;0;zeta;0;0;0;0;0;3;a;a;no;42;_i;own;inherited;kappa;1,3,length,-0,b;1;n;zero;2;0;40;39;{"k0":0,"k1":1,"k2":2};n1999;1234"#
+     );
+ }
++
++#[test]
++fn typed_array_elements_are_enumerable_own_properties() {
++    // Integer-indexed elements are enumerable own data properties
++    // (10.4.5.1): every EnumerableOwnProperties / CopyDataProperties user
++    // must see them, not only Object.keys.
++    assert_eq!(
++        run(r#"
++            const ta = new Uint8Array([7, 8]);
++            const {...rest} = ta;
++            [JSON.stringify(ta), JSON.stringify({...ta}),
++             JSON.stringify(Object.assign({}, ta)), JSON.stringify(rest),
++             JSON.stringify(Object.entries(ta)),
++             JSON.stringify(Object.values(new Float64Array(2)))].join(' ')
++        "#),
++        r#"{"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} [["0",7],["1",8]] [0,0]"#
++    );
++}
+-- 
+2.43.0
+

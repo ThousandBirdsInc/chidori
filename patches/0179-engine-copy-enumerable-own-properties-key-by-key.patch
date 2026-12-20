@@ -1,0 +1,229 @@
+From fefc6d0da2ba2f97e2fc1bd8e323186809d392e8 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 07:34:46 +0000
+Subject: [PATCH] engine: copy enumerable own properties key by key
+
+Object.assign, object spread and object rest collected the source's
+enumerable keys up front and then read every value, so a getter that
+deleted a later key or made it non-enumerable still had that key copied
+(Object.assign({}, {get a() { delete this.b; return 1 }, b: 2}) gained
+b: undefined), and a Proxy source saw every getOwnPropertyDescriptor
+before any get. CopyDataProperties and Object.assign read each key's
+descriptor just before copying it. A plain shaped source still takes one
+lookup per key: its own data property is the value.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/fundamental.rs | 36 ++++---------
+ crates/chidori-js/src/exec.rs                 | 21 +++-----
+ crates/chidori-js/src/vm.rs                   | 53 +++++++++++++++++++
+ crates/chidori-js/tests/shapes.rs             | 39 ++++++++++++++
+ 4 files changed, 109 insertions(+), 40 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index aed3b19..88fd246 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -1135,35 +1135,21 @@ fn install_object(vm: &mut Vm) {
+             let so = vm.to_object(src)?;
+             // Copy every enumerable own key (string and symbol), invoking
+             // getters on the source and setters on the target. Proxy-aware.
+-            // A plain source's keys are its shape's plan, read in place.
+-            let plan = vm.plain_enumerable_keys(&so);
+-            let listed;
+-            let keys: &[PropertyKey] = match &plan {
+-                Some(plan) => plan,
+-                None => {
+-                    listed = vm.enumerable_own_keys_dyn(&so)?;
+-                    &listed
+-                }
+-            };
+-            for k in keys {
++            // Key by key: a getter or setter that deletes a later key, or
++            // makes it non-enumerable, is seen before that key is copied.
++            vm.copy_enumerable_own(&so, &[], |vm, k, val| {
+                 // Object.assign uses Set(target, key, value, true): a failed
+                 // write (read-only / non-extensible target) throws a TypeError.
+                 match k {
+-                    // `target[name] = source[name]` in strict code is the
+-                    // same [[Get]] and [[Set]], and goes through the
+-                    // computed-key paths: one probe of a plain source, and
+-                    // the cached shape step for a key the target gains.
+-                    PropertyKey::Str(name) => {
+-                        let name = Value::String(name.clone());
+-                        let val = vm.elem_get(&Value::Object(so), &name)?;
+-                        vm.elem_set(&Value::Object(target), &name, val, true)?;
+-                    }
+-                    PropertyKey::Sym(_) => {
+-                        let val = vm.get_prop(&Value::Object(so), k)?;
+-                        vm.set_prop_strict(&Value::Object(target), k, val)?;
+-                    }
++                    // `target[name] = value` in strict code is the same
++                    // [[Set]], and goes through the computed-key path: the
++                    // cached shape step for a key the target gains.
++                    PropertyKey::Str(name) => vm
++                        .elem_set(&Value::Object(target), &Value::String(name), val, true)
++                        .map(|_| ()),
++                    PropertyKey::Sym(_) => vm.set_prop_strict(&Value::Object(target), &k, val),
+                 }
+-            }
++            })?;
+         }
+         Ok(Value::Object(target))
+     });
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 4c47604..916778a 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -6017,19 +6017,10 @@ impl Vm {
+     pub(crate) fn object_spread(&mut self, target: &Value, src: &Value) -> Result<(), Value> {
+         if let Value::Object(t) = target {
+             if let Value::Object(s) = src {
+-                // An ordinary source whose keys are its shape's plan: the
+-                // plan is the key list (shared, not copied into a new one).
+-                if let Some(plan) = self.plain_enumerable_keys(s) {
+-                    for k in plan.iter() {
+-                        let val = self.get_prop(src, k)?;
+-                        t.borrow_mut().own_insert(k.clone(), Property::data(val));
+-                    }
+-                    return Ok(());
+-                }
+-                for k in self.enumerable_own_keys_dyn(s)? {
+-                    let val = self.get_prop(src, &k)?;
++                self.copy_enumerable_own(s, &[], |_, k, val| {
+                     t.borrow_mut().own_insert(k, Property::data(val));
+-                }
++                    Ok(())
++                })?;
+             } else if let Value::String(st) = src {
+                 // A string's index properties are its UTF-16 CODE UNITS (an
+                 // astral char spreads as two one-unit strings; a lone
+@@ -6059,10 +6050,10 @@ impl Vm {
+                 // Excluded keys are skipped before ANY source access
+                 // (CopyDataProperties step 4.b.i): a proxy source must
+                 // not observe a [[GetOwnProperty]]/[[Get]] for them.
+-                for k in self.enumerable_own_keys_excluding(s, excluded)? {
+-                    let val = self.get_prop(src, &k)?;
++                self.copy_enumerable_own(s, excluded, |_, k, val| {
+                     t.borrow_mut().own_insert(k, Property::data(val));
+-                }
++                    Ok(())
++                })?;
+             } else if let Value::String(st) = src {
+                 // A primitive-string source contributes its index keys — one
+                 // per UTF-16 code unit (see object_spread above).
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 6a090e5..4b4ca05 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -2497,6 +2497,59 @@ impl Vm {
+             .is_some_and(|p| p.enumerable)
+     }
+ 
++    /// CopyDataProperties / the `Object.assign` source loop: for each own
++    /// key of `src` (in `[[OwnPropertyKeys]]` order, minus `excluded`), read
++    /// its descriptor and, if it is still there and enumerable, its value,
++    /// and hand both to `put` — key by key, so a getter or a setter that
++    /// deletes a later key, or makes it non-enumerable, is seen, and a Proxy
++    /// source observes `getOwnPropertyDescriptor`/`get` interleaved.
++    pub(crate) fn copy_enumerable_own(
++        &mut self,
++        src: &JsObject,
++        excluded: &[PropertyKey],
++        mut put: impl FnMut(&mut Vm, PropertyKey, Value) -> Result<(), Value>,
++    ) -> Result<(), Value> {
++        let plan = {
++            let b = src.borrow();
++            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
++                b.own_shape().and_then(|s| s.forin_plan()).cloned()
++            } else {
++                None
++            }
++        };
++        if let Some(plan) = plan {
++            // An ordinary object's own data property is its own [[Get]]:
++            // one lookup gives the descriptor and the value.
++            for k in plan.iter() {
++                if excluded.contains(k) {
++                    continue;
++                }
++                let val = match src.borrow().own_get(k) {
++                    None => continue,
++                    Some(p) if !p.enumerable => continue,
++                    Some(p) => match &p.kind {
++                        PropertyKind::Data { value } => Some(value.clone()),
++                        _ => None,
++                    },
++                };
++                let val = match val {
++                    Some(v) => v,
++                    None => self.get_prop(&Value::Object(*src), k)?,
++                };
++                put(self, k.clone(), val)?;
++            }
++            return Ok(());
++        }
++        for k in self.own_property_keys(src)? {
++            if excluded.contains(&k) || !self.own_key_enumerable(src, &k)? {
++                continue;
++            }
++            let val = self.get_prop(&Value::Object(*src), &k)?;
++            put(self, k, val)?;
++        }
++        Ok(())
++    }
++
+     /// Whether `key` is an enumerable own property of `obj` (proxy-aware). Used
+     /// by `Object.values`/`entries` so the `[[GetOwnProperty]]` check and the
+     /// subsequent `[[Get]]` interleave per key, matching the spec's observable
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index 466f406..354d24e 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -708,3 +708,42 @@ fn typed_array_elements_are_enumerable_own_properties() {
+         r#"{"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} [["0",7],["1",8]] [0,0]"#
+     );
+ }
++
++#[test]
++fn copy_data_properties_rereads_each_descriptor() {
++    // CopyDataProperties and Object.assign read each key's descriptor just
++    // before copying it: a getter that deletes a later key, or makes it
++    // non-enumerable, keeps it out of the copy.
++    assert_eq!(
++        run(r#"
++            const s = Symbol('s');
++            function mk() {
++                const o = { get a() {
++                    delete this.b;
++                    delete this[s];
++                    Object.defineProperty(this, 'c', {enumerable: false});
++                    return 1;
++                }, b: 2, c: 3, d: 4 };
++                o[s] = 5;
++                return o;
++            }
++            const {...rest} = mk();
++            const out = [Object.assign({}, mk()), {...mk()}, rest];
++            out.map(o => Reflect.ownKeys(o).map(String).join()).join(' ')
++        "#),
++        "a,d a,d a,d"
++    );
++    // A Proxy source sees getOwnPropertyDescriptor and get interleaved.
++    assert_eq!(
++        run(r#"
++            const log = [];
++            const p = new Proxy({a: 1, b: 2}, {
++                getOwnPropertyDescriptor(t, k) { log.push('gopd ' + k); return Reflect.getOwnPropertyDescriptor(t, k); },
++                get(t, k) { log.push('get ' + k); return t[k]; },
++            });
++            Object.assign({}, p); ({...p});
++            log.join()
++        "#),
++        "gopd a,get a,gopd b,get b,gopd a,get a,gopd b,get b"
++    );
++}
+-- 
+2.43.0
+

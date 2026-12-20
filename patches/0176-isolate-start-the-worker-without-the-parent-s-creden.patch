@@ -1,0 +1,213 @@
+From 939e6d8b9b1b38aea05a9f37d51c76f5b1209065 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 09:10:26 +0000
+Subject: [PATCH] isolate: start the worker without the parent's credentials
+
+The isolate worker runs untrusted agent code but inherited the parent's
+whole environment: CHIDORI_SECRET_ENV (the real secret values the
+guest is only ever meant to see as placeholders), provider API keys,
+cloud credentials, the run-store keys. The design calls for a cleared
+environment; with Landlock in place the worker cannot read the parent's
+/proc/<pid>/environ, so its own environment was the remaining copy.
+
+spawn_worker now clears the environment and passes only what the worker
+reads to run JavaScript: the CHIDORI_* run settings (minus the host-only
+secret carriers and any name saying key, token, secret, password or
+credential) and a few process basics (PATH, locale, TZ, GLIBC_TUNABLES,
+RUST_BACKTRACE/RUST_LOG, LLVM_PROFILE_FILE). An `env` self-test checks
+the worker's view.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ .../chidori/src/runtime/isolate/supervisor.rs | 95 +++++++++++++++++++
+ crates/chidori/src/runtime/isolate/worker.rs  | 16 ++++
+ crates/chidori/tests/isolate_limits.rs        | 28 ++++++
+ 3 files changed, 139 insertions(+)
+
+diff --git a/crates/chidori/src/runtime/isolate/supervisor.rs b/crates/chidori/src/runtime/isolate/supervisor.rs
+index 10fd80f..9608f0a 100644
+--- a/crates/chidori/src/runtime/isolate/supervisor.rs
++++ b/crates/chidori/src/runtime/isolate/supervisor.rs
+@@ -172,6 +172,11 @@ fn spawn_worker() -> Result<SpawnedWorker> {
+         SANDBOX_NOTES_RELAYED.swap(true, std::sync::atomic::Ordering::Relaxed);
+     let mut child = Command::new(&exe)
+         .arg("__run-worker")
++        // The worker runs untrusted code: it starts from an empty environment
++        // plus what it reads to run JavaScript, never the parent's
++        // credentials (see `worker_env`).
++        .env_clear()
++        .envs(worker_env(std::env::vars_os()))
+         .stdin(Stdio::piped())
+         .stdout(Stdio::piped())
+         .stderr(Stdio::inherit())
+@@ -196,6 +201,57 @@ fn spawn_worker() -> Result<SpawnedWorker> {
+     })
+ }
+ 
++/// The environment an isolate worker starts with, out of the parent's.
++///
++/// The worker computes JavaScript and nothing else: every credential-bearing
++/// effect (providers, HTTP with secret substitution, MCP, app data, the run
++/// store) is brokered to this process. So it gets the `CHIDORI_*` settings
++/// that shape a run (limits, determinism, the guest-visible
++/// `CHIDORI_AGENT_ENV`, diagnostics) and a few process basics — and not the
++/// host-only secret carriers (`CHIDORI_SECRET_ENV`, `CHIDORI_APP_DATA`,
++/// `CHIDORI_MCP_CONFIG`, the run store), any variable whose name says it holds
++/// a key, token, secret or password, or anything else (provider API keys,
++/// cloud credentials). Were the sandbox ever escaped, the process environment
++/// is the first thing read.
++pub(crate) fn worker_env(
++    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
++) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
++    const BASICS: &[&str] = &[
++        "PATH",
++        "LANG",
++        "TZ",
++        "GLIBC_TUNABLES",
++        "RUST_BACKTRACE",
++        "RUST_LIB_BACKTRACE",
++        "RUST_LOG",
++        "LLVM_PROFILE_FILE",
++    ];
++    const HOST_ONLY: &[&str] = &[
++        "CHIDORI_SECRET_ENV",
++        "CHIDORI_APP_DATA",
++        "CHIDORI_MCP_CONFIG",
++        "CHIDORI_RUN_STORE",
++        "CHIDORI_DB_PATH",
++        "CHIDORI_RUN_DB",
++    ];
++    vars.filter(|(name, _)| {
++        let Some(name) = name.to_str() else {
++            return false;
++        };
++        if BASICS.contains(&name) || name.starts_with("LC_") {
++            return true;
++        }
++        let Some(rest) = name.strip_prefix("CHIDORI_") else {
++            return false;
++        };
++        let credential = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
++            .iter()
++            .any(|w| rest.contains(w));
++        !credential && !HOST_ONLY.iter().any(|h| name.starts_with(h))
++    })
++    .collect()
++}
++
+ /// Shared post-broker teardown: disarm the watchdog, close the pipes, reap the
+ /// child, clean up its cgroup, and enrich an error with the OS-level cause.
+ fn finish_reap(
+@@ -656,3 +712,42 @@ fn exit_cause(status: &std::process::ExitStatus) -> Option<String> {
+ fn exit_cause(_status: &std::process::ExitStatus) -> Option<String> {
+     None
+ }
++
++#[cfg(test)]
++mod tests {
++    use super::worker_env;
++
++    #[test]
++    fn worker_env_keeps_run_settings_and_drops_credentials() {
++        let parent = [
++            ("CHIDORI_JS_OP_BUDGET", "100"),
++            ("CHIDORI_AGENT_ENV", "{\"A\":\"__CHIDORI_SECRET__x__\"}"),
++            ("CHIDORI_ISOLATE", "off"),
++            ("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1"),
++            ("LC_ALL", "C"),
++            ("CHIDORI_SECRET_ENV", "{}"),
++            ("CHIDORI_APP_DATA", "{}"),
++            ("CHIDORI_MCP_CONFIG", "{}"),
++            ("CHIDORI_RUN_STORE_SECRET_ACCESS_KEY", "s"),
++            ("CHIDORI_ANTHROPIC_COMPAT_KEY", "k"),
++            ("CHIDORI_API_KEY", "k"),
++            ("ANTHROPIC_API_KEY", "k"),
++            ("AWS_SESSION_TOKEN", "t"),
++            ("HOME", "/root"),
++        ];
++        let kept: Vec<String> = worker_env(parent.iter().map(|(k, v)| (k.into(), v.into())))
++            .into_iter()
++            .map(|(k, _)| k.into_string().unwrap())
++            .collect();
++        assert_eq!(
++            kept,
++            [
++                "CHIDORI_JS_OP_BUDGET",
++                "CHIDORI_AGENT_ENV",
++                "CHIDORI_ISOLATE",
++                "GLIBC_TUNABLES",
++                "LC_ALL"
++            ]
++        );
++    }
++}
+diff --git a/crates/chidori/src/runtime/isolate/worker.rs b/crates/chidori/src/runtime/isolate/worker.rs
+index bfff36c..f05a8c8 100644
+--- a/crates/chidori/src/runtime/isolate/worker.rs
++++ b/crates/chidori/src/runtime/isolate/worker.rs
+@@ -488,6 +488,22 @@ fn run_selftest(mode: &str, sandbox: &crate::runtime::isolate::sandbox::SandboxO
+             eprintln!("isolate-selftest: exec-memory-not-blocked");
+             std::process::exit(94);
+         }
++        // The worker's environment must hold no host credential: the
++        // supervisor starts it from `worker_env`, not its own environment.
++        "env" => {
++            let leaked: Vec<String> = std::env::vars_os()
++                .map(|(k, _)| k.to_string_lossy().into_owned())
++                .filter(|k| {
++                    k == "CHIDORI_SECRET_ENV" || k.ends_with("_API_KEY") || k.starts_with("AWS_")
++                })
++                .collect();
++            if leaked.is_empty() {
++                eprintln!("isolate-selftest: env-clean");
++                std::process::exit(0);
++            }
++            eprintln!("isolate-selftest: env-leaked {leaked:?}");
++            std::process::exit(92);
++        }
+         // Every thread of the worker — not only the one that applied them —
+         // must carry the seccomp filter and be out of the network namespace
+         // it started in (each thread's `unshare` makes its own, empty one): a
+diff --git a/crates/chidori/tests/isolate_limits.rs b/crates/chidori/tests/isolate_limits.rs
+index b1d7fcc..9281ffa 100644
+--- a/crates/chidori/tests/isolate_limits.rs
++++ b/crates/chidori/tests/isolate_limits.rs
+@@ -190,6 +190,34 @@ fn every_worker_thread_is_confined() {
+     );
+ }
+ 
++/// The worker runs untrusted code, so it must not inherit the parent's
++/// credentials: host-only secrets and provider keys stay in the parent.
++#[test]
++fn the_worker_environment_holds_no_host_credentials() {
++    let agent = write_agent(
++        "env",
++        r#"
++        import { run } from "chidori:agent";
++        run(async () => ({}));
++        "#,
++    );
++    let out = run_isolated(
++        &agent,
++        &[
++            ("CHIDORI_ISOLATE_SELFTEST", "env"),
++            ("CHIDORI_SECRET_ENV", "{}"),
++            ("OPENAI_API_KEY", "sk-test-not-a-real-key"),
++            ("AWS_SECRET_ACCESS_KEY", "test-not-a-real-key"),
++        ],
++    );
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    let _ = fs::remove_dir_all(agent.parent().unwrap());
++    assert!(
++        stderr.contains("env-clean"),
++        "the worker inherited a host credential; stderr={stderr}"
++    );
++}
++
+ #[test]
+ fn filesystem_writes_are_blocked_when_confined() {
+     // Probe a file create once the sandbox is in place. The OS filesystem-write
+-- 
+2.43.0
+

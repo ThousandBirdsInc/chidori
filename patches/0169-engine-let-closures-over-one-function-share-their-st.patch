@@ -1,0 +1,1242 @@
+From f925cca14238f6a9055ce85eb30723a5014c3c1a Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 02:43:32 +0000
+Subject: [PATCH] engine: let closures over one function share their starting
+ length, name and prototype slots
+
+Every closure got a 2- or 3-slot property buffer (`length`, `name`, and
+an ordinary function's pending `prototype`) the moment it was made: one
+malloc per closure when the spare-buffer pool had none of that size
+(~38K per console-benchmark run), plus a string allocation for a long
+name. Those starting values are the same for every closure over one
+function until script changes one of them.
+
+The compiled function's reference (`FuncRef`'s shared slot) now holds
+those starting slots once (`ClosureSlots`: Number(num_params),
+Value::str(name), and PENDING_PROTOTYPE for an ordinary function), made
+by the first closure. `make_closure` gives an ordinary function, arrow,
+method or async function an object in a new storage state,
+`SLOTS_SHARED` (a third value of what was the `one_inline` flag): shaped
+at the same shape as before (plain or with_prototype), with an empty,
+unallocated buffer, reading its slots from the shared ones through
+`internal` -> BytecodeFunction -> ProtoCell -> FuncRef (ProtoCell now
+keeps the FuncRef even when the function is compiled). Generators and
+classes keep their eager buffer (their `prototype` is an object of
+their own).
+
+Why this is unobservable: the shared slots are exactly the values the
+eager path stored (same kinds, same number/string values, same pending
+marker), under the same shape, so keys, attributes and enumeration
+order are unchanged. String identity is not observable. They hold no
+object, so GC traces nothing for them. Every path that can change a
+slot, or add or remove a property, first copies them into a buffer of
+the object's own (`unshare_slots`): own_get_mut, own_get_full_mut,
+own_prop_at_mut, own_get_index_mut, own_insert, own_remove (an absent
+key still changes nothing), own_reserve, push_slot_slow (expandos,
+cached appends), take_slots (demote, take_props_values,
+set_props_map); own_append_quick declines. From then on the closure
+is an ordinary buffered object. So [[DefineOwnProperty]],
+[[Set]], [[Delete]], freeze/seal (attributes change only through
+own_insert), SetFunctionName at run time, class static name/length members,
+Reflect and proxy traps all act on that closure alone, and the pending
+prototype is still materialised by `materialize_prototype`, which reads
+then writes through the unsharing path. VM images encode through
+own_iter and restore buffered objects.
+
+Readers: `live_slots!` is unchanged for every other object (the shared
+state reads as the empty buffer there); a positional reader that misses
+(own_get, own_get_full, own_prop_at, own_get_index) takes the shared
+slot on that cold miss, and whole-list readers (own_iter,
+own_keys_iter, own_len, own_capacity) use `all_slots!`. The inline
+caches' plain slot reads (`own_kind_at`, `own_shaped_kind_at_mut`) are
+unchanged and answer None for shared slots, which every caller treats
+as a miss; the chain cache's cold miss path (`guarded_read`/
+`guarded_put`) answers them via `own_kind_at_or_shared`, so a
+monomorphic `f.length` site over many closures still hits. An earlier
+version that added the shared case to those hot readers cost +260M Ir
+in the register loop (lost inlining, spills); this one does not touch
+them.
+
+Console benchmark (callgrind): 9,895.3M -> 9,881.8M Ir (-13.6M); I1
+misses 138.9M -> 129.2M; heap allocations 944,744 -> 904,944 (-39.8K;
+closure_from_const 146.6K -> 108.9K); in-process GC (collect) time
+median of 8 ~92.9 -> ~90.9 ms (collect Ir 216.0M -> 210.8M); CPU time
+paired median -0.7% (n=80), lower or equal median in 4/4 alternating
+cpu.py rounds; peak RSS 103.3 -> 101.8 MB.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/codecache.rs |  55 ++++-
+ crates/chidori-js/src/exec.rs      |  95 +++++---
+ crates/chidori-js/src/ic.rs        |  19 +-
+ crates/chidori-js/src/value.rs     | 232 +++++++++++++++----
+ crates/chidori-js/tests/smoke.rs   | 353 +++++++++++++++++++++++++++++
+ 5 files changed, 672 insertions(+), 82 deletions(-)
+
+diff --git a/crates/chidori-js/src/codecache.rs b/crates/chidori-js/src/codecache.rs
+index 266cfcd..d8a1727 100644
+--- a/crates/chidori-js/src/codecache.rs
++++ b/crates/chidori-js/src/codecache.rs
+@@ -74,6 +74,28 @@ struct FuncSlot {
+     pending: RefCell<Option<(usize, Rc<DecodeCtx>)>>,
+     /// What creating a closure needs, for a function not yet decoded.
+     head: Option<FuncHead>,
++    /// The values a fresh closure's own properties start with, shared by
++    /// every closure over this function until one of them is changed (see
++    /// `ObjectData::new_fn_shared`).
++    closure_slots: std::cell::OnceCell<ClosureSlots>,
++}
++
++/// The starting slots of a closure's own properties: `length`, `name` and
++/// (for an ordinary function) the pending `prototype` marker.
++pub(crate) struct ClosureSlots {
++    slots: [crate::value::PropertyKind; 3],
++    len: u8,
++}
++
++impl ClosureSlots {
++    pub(crate) fn new(slots: [crate::value::PropertyKind; 3], len: u8) -> ClosureSlots {
++        debug_assert!(len <= 3);
++        ClosureSlots { slots, len }
++    }
++    #[inline]
++    pub(crate) fn as_slice(&self) -> &[crate::value::PropertyKind] {
++        &self.slots[..usize::from(self.len)]
++    }
+ }
+ 
+ /// The part of a function a closure is built from, stored beside its index
+@@ -93,6 +115,7 @@ impl FuncRef {
+             ready: std::cell::OnceCell::from(proto),
+             pending: RefCell::new(None),
+             head: None,
++            closure_slots: std::cell::OnceCell::new(),
+         }))
+     }
+ 
+@@ -126,6 +149,17 @@ impl FuncRef {
+         self.head()
+             .map_or_else(|| self.get().upvalues.as_slice(), |h| h.upvalues.as_slice())
+     }
++    /// The starting slots shared by the closures over this function, made
++    /// by `init` the first time they are asked for.
++    #[inline]
++    pub(crate) fn closure_slots(&self, init: impl FnOnce() -> ClosureSlots) -> &ClosureSlots {
++        self.0.closure_slots.get_or_init(init)
++    }
++    /// The starting slots, once made.
++    #[inline]
++    pub(crate) fn closure_slots_made(&self) -> Option<&ClosureSlots> {
++        self.0.closure_slots.get()
++    }
+     /// Whether two references name the same function.
+     pub fn ptr_eq(a: &FuncRef, b: &FuncRef) -> bool {
+         Rc::ptr_eq(&a.0, &b.0)
+@@ -198,16 +232,26 @@ impl std::ops::Deref for ProtoCell {
+ 
+ impl From<FuncRef> for ProtoCell {
+     fn from(f: FuncRef) -> ProtoCell {
+-        match f.0.ready.get() {
+-            Some(p) => ProtoCell::from(p.clone()),
+-            None => ProtoCell {
+-                ready: std::cell::OnceCell::new(),
+-                lazy: Some(f),
++        // The reference is kept even when the function is compiled: a
++        // closure's shared starting slots are reached through it.
++        ProtoCell {
++            ready: match f.0.ready.get() {
++                Some(p) => std::cell::OnceCell::from(p.clone()),
++                None => std::cell::OnceCell::new(),
+             },
++            lazy: Some(f),
+         }
+     }
+ }
+ 
++impl ProtoCell {
++    /// The function reference this cell was made from, if any.
++    #[inline]
++    pub(crate) fn func_ref(&self) -> Option<&FuncRef> {
++        self.lazy.as_ref()
++    }
++}
++
+ impl From<Rc<FuncProto>> for ProtoCell {
+     fn from(proto: Rc<FuncProto>) -> ProtoCell {
+         ProtoCell {
+@@ -275,6 +319,7 @@ impl<'de> serde::Deserialize<'de> for FuncRef {
+             ready: std::cell::OnceCell::new(),
+             pending: RefCell::new(Some((index, ctx))),
+             head: Some(head),
++            closure_slots: std::cell::OnceCell::new(),
+         })))
+     }
+ }
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 91818bf..4e47eaf 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -10739,13 +10739,60 @@ impl Vm {
+         upvalues: Vec<Rc<RefCell<Value>>>,
+     ) -> JsObject {
+         let proto: crate::codecache::FuncRef = proto.into();
++        let kind = proto.kind();
+         // `num_params` already holds ExpectedArgumentCount (leading params before
+         // the first default/rest), so it is the function's `length` directly.
+-        let length = proto.num_params();
+-        // Built from the borrowed name: a short one is stored inline, so
+-        // most closures make no string allocation for it.
+-        let name = Value::str(proto.name());
+-        let kind = proto.kind();
++        let length_of = |proto: &crate::codecache::FuncRef| PropertyKind::Data {
++            value: Value::Number(f64::from(proto.num_params())),
++        };
++        // Built from the borrowed name: a short one is stored inline.
++        let name_of = |proto: &crate::codecache::FuncRef| PropertyKind::Data {
++            value: Value::str(proto.name()),
++        };
++        // An ORDINARY function's prototype object is made on first
++        // observation ([`Vm::materialize_prototype`]): its slot holds
++        // [`crate::value::PENDING_PROTOTYPE`] until then. Nothing
++        // distinguishes an object made now from one made later — a fresh
++        // ordinary object whose [[Prototype]] is this realm's
++        // %Object.prototype% and whose one property is `constructor` → F —
++        // so the delay is unobservable, and most closures are never
++        // constructed nor have `.prototype` read.
++        // A closure whose `prototype` is pending (an ordinary function) or
++        // that has none (arrows, methods, async functions) starts with the
++        // same slots as every other closure over its function, and shares
++        // them until one is changed ([`ObjectData::new_fn_shared`]): no slot
++        // buffer and no name string per closure. Generators and classes
++        // have a `prototype` object of their own from the start.
++        let shared_slots = match kind {
++            FuncKind::Normal => Some(3u8),
++            FuncKind::ClassCtor
++            | FuncKind::DerivedCtor
++            | FuncKind::Generator
++            | FuncKind::GeneratorMethod
++            | FuncKind::AsyncGenerator
++            | FuncKind::AsyncGeneratorMethod => None,
++            _ => Some(2u8),
++        };
++        if let Some(len) = shared_slots {
++            proto.closure_slots(|| {
++                crate::codecache::ClosureSlots::new(
++                    [
++                        length_of(&proto),
++                        name_of(&proto),
++                        PropertyKind::Data {
++                            value: crate::value::PENDING_PROTOTYPE,
++                        },
++                    ],
++                    len,
++                )
++            });
++        }
++        // Only for the buffer path below.
++        let (length, name) = if shared_slots.is_none() {
++            (Some(length_of(&proto)), Some(name_of(&proto)))
++        } else {
++            (None, None)
++        };
+         let bf = Rc::new(BytecodeFunction {
+             proto: proto.into(),
+             upvalues,
+@@ -10789,9 +10836,6 @@ impl Vm {
+                 | FuncKind::AsyncGeneratorMethod
+         );
+         let has_prototype = ctor_like || generator_like;
+-        let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
+-        slots.push(hidden(Value::Number(length as f64)));
+-        slots.push(hidden(name));
+         // A CLASS constructor's `prototype` is read-only (spec
+         // ClassDefinitionEvaluation); other functions' are writable.
+         let shape = if !has_prototype {
+@@ -10801,24 +10845,23 @@ impl Vm {
+         } else {
+             &shapes.with_prototype
+         };
+-        // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`
+-        // holding `constructor`. A generator/async-generator function's is
+-        // an object whose [[Prototype]] is %Generator%/%AsyncGenerator% with
+-        // no `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
++        let (Some(length), Some(name)) = (length, name) else {
++            return self.alloc(ObjectData::new_fn_shared(
++                Some(func_proto),
++                shape.clone(),
++                bf,
++            ));
++        };
++        let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
++        slots.push(length);
++        slots.push(name);
++        // A class constructor gets a fresh `.prototype` holding
++        // `constructor` (the class definition puts the methods on it right
++        // away). A generator/async-generator function's is an object whose
++        // [[Prototype]] is %Generator%/%AsyncGenerator% with no
++        // `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
+         // written once the function object exists.
+-        // An ORDINARY function's prototype object is made on first
+-        // observation instead ([`Vm::materialize_prototype`]): its slot holds
+-        // [`crate::value::PENDING_PROTOTYPE`] until then. Nothing distinguishes an object
+-        // made now from one made later — a fresh ordinary object whose
+-        // [[Prototype]] is this realm's %Object.prototype% and whose one
+-        // property is `constructor` → F — so the delay is unobservable,
+-        // and most closures are never constructed nor have `.prototype`
+-        // read. Class constructors stay eager (their prototype object
+-        // carries the methods, made by the class definition right away).
+-        let lazy = kind == FuncKind::Normal;
+-        let proto_obj = if lazy {
+-            None
+-        } else if ctor_like {
++        let proto_obj = if ctor_like {
+             Some(self.alloc(ObjectData::new_shaped_one(
+                 Some(self.realm.object_proto),
+                 shapes.prototype_object.clone(),
+@@ -10837,8 +10880,6 @@ impl Vm {
+         };
+         if let Some(p) = &proto_obj {
+             slots.push(hidden(Value::Object(*p)));
+-        } else if lazy {
+-            slots.push(hidden(crate::value::PENDING_PROTOTYPE));
+         }
+         let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
+         data.internal = Internal::Function(FunctionInner::Bytecode(bf));
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 99e9c23..1525d44 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -143,15 +143,14 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
+     }
+ }
+ 
+-/// [`read_slot`] for a [`ChainIc::GUARDED`] slot (anything else misses): a
+-/// function's `prototype`, answered unless it is still pending.
++/// [`read_slot`] for a slot the plain read did not find: a
++/// [`ChainIc::GUARDED`] one (a function's `prototype`, answered unless it
++/// is still pending), or one of a closure's shared starting slots.
++/// Anything else misses.
+ #[cold]
+ #[inline(never)]
+ fn guarded_read(b: &ObjectData, slot: u32) -> ChainHit {
+-    if slot & ChainIc::GUARDED == 0 {
+-        return ChainHit::Miss;
+-    }
+-    match b.own_kind_at((slot & !ChainIc::GUARDED) as usize) {
++    match b.own_kind_at_or_shared((slot & !ChainIc::GUARDED) as usize) {
+         Some(PropertyKind::Data { value, .. }) if !is_pending_prototype(value) => {
+             ChainHit::Value(value.clone())
+         }
+@@ -164,14 +163,12 @@ fn guarded_read(b: &ObjectData, slot: u32) -> ChainHit {
+     }
+ }
+ 
+-/// [`slot_put`] for a [`ChainIc::GUARDED`] slot (anything else misses).
++/// [`slot_put`] for a slot the plain read did not find (see
++/// [`guarded_read`]).
+ #[cold]
+ #[inline(never)]
+ fn guarded_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
+-    if slot & ChainIc::GUARDED == 0 {
+-        return false;
+-    }
+-    match b.own_kind_at((slot & !ChainIc::GUARDED) as usize) {
++    match b.own_kind_at_or_shared((slot & !ChainIc::GUARDED) as usize) {
+         Some(PropertyKind::Data { value, .. }) if !is_pending_prototype(value) => {
+             Value::put_clone(out, value);
+             true
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 93f9efb..82e13ca 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -2394,8 +2394,11 @@ pub struct ObjectData {
+     /// its prototype is replaced ([`ObjectData::set_proto`]), which is what
+     /// invalidates those caches.
+     ic_watched: bool,
+-    /// Whether the object's ONE property lives in `slot0` (see there).
+-    one_inline: bool,
++    /// Where the shaped storage's slots are: the buffer (`SLOTS_BUF`),
++    /// `slot0` for an object's ONE property (`SLOTS_ONE`, see there), or a
++    /// closure's starting slots shared with the other closures over its
++    /// function (`SLOTS_SHARED`, see [`ObjectData::new_fn_shared`]).
++    slots_at: u8,
+     /// How many properties were deleted while the object stayed shaped (see
+     /// [`SHAPED_DELETES`]). Sits in padding before `internal`.
+     shaped_deletes: u8,
+@@ -2409,7 +2412,7 @@ pub struct ObjectData {
+     /// extensibility check.
+     pub privates: Option<Box<IndexMap<u64, PrivateElement>>>,
+     /// The single slot of a shaped object that has exactly one property
+-    /// (`one_inline`): it sits in bytes of the heap slot that were padding,
++    /// (`SLOTS_ONE`): it sits in bytes of the heap slot that were padding,
+     /// so such an object — a function's `prototype` object, a one-field
+     /// record, a ref cell — has no slot buffer to allocate, trace and
+     /// free. A second property moves it into the buffer with the rest, so
+@@ -2418,21 +2421,48 @@ pub struct ObjectData {
+     slot0: PropertyKind,
+ }
+ 
++/// [`ObjectData::slots_at`]: the slots are in the buffer.
++const SLOTS_BUF: u8 = 0;
++/// [`ObjectData::slots_at`]: the object's one slot is `slot0`.
++const SLOTS_ONE: u8 = 1;
++/// [`ObjectData::slots_at`]: the slots are the shared starting slots of a
++/// closure's function, read-only; the buffer is empty and unallocated.
++const SLOTS_SHARED: u8 = 2;
++
+ /// The live slots of a shaped object: the inline one, or the buffer.
++///
++/// For shared slots ([`SLOTS_SHARED`]) this is the empty buffer: a reader
++/// by position finds no slot there and takes them from
++/// [`ObjectData::shared_slots`] on that (cold) miss, which keeps the paths
++/// every other object takes as they were. [`all_slots!`] is for readers of
++/// the whole list.
+ macro_rules! live_slots {
+     ($self:ident, $slots:expr) => {
+-        if $self.one_inline {
++        if $self.slots_at == SLOTS_ONE {
+             std::slice::from_ref(&$self.slot0)
+         } else {
+             &$slots[..]
+         }
+     };
+ }
++/// Every live slot of a shaped object, shared ones included.
++macro_rules! all_slots {
++    ($self:ident, $slots:expr) => {
++        if $self.slots_at == SLOTS_SHARED {
++            $self.shared_slots()
++        } else {
++            live_slots!($self, $slots)
++        }
++    };
++}
++/// [`live_slots!`] for writing. Never shared slots: every caller makes the
++/// object's own buffer first ([`ObjectData::unshare_slots`]).
+ macro_rules! live_slots_mut {
+     ($self:ident, $slots:expr) => {
+-        if $self.one_inline {
++        if $self.slots_at == SLOTS_ONE {
+             std::slice::from_mut(&mut $self.slot0)
+         } else {
++            debug_assert_ne!($self.slots_at, SLOTS_SHARED);
+             &mut $slots[..]
+         }
+     };
+@@ -2448,7 +2478,7 @@ impl ObjectData {
+             extensible: false,
+             has_idx_keys: false,
+             ic_watched: false,
+-            one_inline: false,
++            slots_at: SLOTS_BUF,
+             shaped_deletes: 0,
+             internal: Internal::Ordinary,
+             privates: None,
+@@ -2479,7 +2509,7 @@ impl ObjectData {
+     /// shape and nothing else.
+     #[inline]
+     fn is_shell(&self) -> bool {
+-        !self.one_inline
++        self.slots_at == SLOTS_BUF
+             && self.privates.is_none()
+             && matches!(self.internal, Internal::Ordinary)
+             && matches!(
+@@ -2545,7 +2575,7 @@ impl ObjectData {
+             extensible: true,
+             has_idx_keys: false,
+             ic_watched: false,
+-            one_inline: false,
++            slots_at: SLOTS_BUF,
+             shaped_deletes: 0,
+             internal,
+             privates: None,
+@@ -2568,7 +2598,7 @@ impl ObjectData {
+             extensible: true,
+             has_idx_keys: false,
+             ic_watched: false,
+-            one_inline: false,
++            slots_at: SLOTS_BUF,
+             shaped_deletes: 0,
+             internal: Internal::Ordinary,
+             privates: None,
+@@ -2601,7 +2631,7 @@ impl ObjectData {
+             extensible: true,
+             has_idx_keys,
+             ic_watched: false,
+-            one_inline: false,
++            slots_at: SLOTS_BUF,
+             shaped_deletes: 0,
+             internal: Internal::Ordinary,
+             privates: None,
+@@ -2622,19 +2652,102 @@ impl ObjectData {
+         debug_assert_eq!(shape.len(), 1);
+         let mut data = ObjectData::new_shaped(proto, shape);
+         data.slot0 = kind;
+-        data.one_inline = true;
++        data.slots_at = SLOTS_ONE;
+         data.has_idx_keys = has_idx_keys;
+         data
+     }
+ 
++    /// A script closure born shaped at `shape` with no slot buffer: its
++    /// slots are its function's shared starting ones
++    /// ([`crate::codecache::FuncRef::closure_slots`]), which must be made
++    /// already, and of the shape's length. They are read in place and
++    /// copied into a buffer of the object's own the first time anything
++    /// may change one of them, or add or remove a property
++    /// ([`Self::unshare_slots`]): until then every closure over the
++    /// function has the same `length`, `name` and pending `prototype`, so
++    /// sharing them is unobservable.
++    pub(crate) fn new_fn_shared(
++        proto: Option<JsObject>,
++        shape: Rc<crate::shape::Shape>,
++        bf: Rc<BytecodeFunction>,
++    ) -> Self {
++        debug_assert_eq!(
++            bf.proto
++                .func_ref()
++                .and_then(|f| f.closure_slots_made())
++                .map(|c| c.as_slice().len()),
++            Some(shape.len())
++        );
++        let mut data = ObjectData::new_shaped(proto, shape);
++        data.internal = Internal::Function(FunctionInner::Bytecode(bf));
++        data.slots_at = SLOTS_SHARED;
++        data
++    }
++
++    /// The shared starting slots of a closure in [`SLOTS_SHARED`] mode;
++    /// none for any other object.
++    #[cold]
++    #[inline(never)]
++    fn shared_slots(&self) -> &[PropertyKind] {
++        if self.slots_at != SLOTS_SHARED {
++            return &[];
++        }
++        match &self.internal {
++            Internal::Function(FunctionInner::Bytecode(bf)) => bf
++                .proto
++                .func_ref()
++                .and_then(|f| f.closure_slots_made())
++                .map_or(&[], |c| c.as_slice()),
++            _ => &[],
++        }
++    }
++
++    /// Give an object whose slots are shared ([`SLOTS_SHARED`]) a buffer of
++    /// its own holding a copy of them, with room for `extra` more; nothing
++    /// for any other object. Every path that may write a slot, or add or
++    /// remove a property, calls this first.
++    #[inline(always)]
++    fn unshare_slots(&mut self, extra: usize) {
++        if self.slots_at == SLOTS_SHARED {
++            self.unshare_slots_now(extra);
++        }
++    }
++
++    /// The slot at `i` that [`live_slots!`] did not have: a shared one.
++    /// Out of range for any other object, as the plain index was.
++    #[cold]
++    #[inline(never)]
++    fn shared_slot(&self, i: usize) -> &PropertyKind {
++        &self.shared_slots()[i]
++    }
++
++    #[cold]
++    #[inline(never)]
++    fn unshare_slots_now(&mut self, extra: usize) {
++        let mut buf = {
++            let shared = self.shared_slots();
++            let mut buf = spare_slots(shared.len() + extra);
++            buf.extend(shared.iter().cloned());
++            buf
++        };
++        self.slots_at = SLOTS_BUF;
++        if let PropStorage::Shaped { slots, .. } = &mut self.props {
++            std::mem::swap(slots, &mut buf);
++        }
++    }
++
+     /// Every slot of a shaped object, leaving it with none (the caller
+     /// replaces or resets the shape).
+     fn take_slots(&mut self) -> Vec<PropertyKind> {
++        if self.slots_at == SLOTS_SHARED {
++            self.slots_at = SLOTS_BUF;
++            return self.shared_slots().to_vec();
++        }
+         let PropStorage::Shaped { slots, .. } = &mut self.props else {
+             return Vec::new();
+         };
+-        if self.one_inline {
+-            self.one_inline = false;
++        if self.slots_at == SLOTS_ONE {
++            self.slots_at = SLOTS_BUF;
+             let kind = std::mem::replace(
+                 &mut self.slot0,
+                 PropertyKind::Data {
+@@ -2655,7 +2768,7 @@ impl ObjectData {
+     #[inline(always)]
+     fn push_slot(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
+         if let PropStorage::Shaped { slots, .. } = &mut self.props {
+-            if !self.one_inline && slots.len() < slots.capacity() {
++            if self.slots_at == SLOTS_BUF && slots.len() < slots.capacity() {
+                 slots.push(kind);
+                 return;
+             }
+@@ -2667,12 +2780,14 @@ impl ObjectData {
+     /// buffer.
+     #[inline(never)]
+     fn push_slot_slow(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
++        // A closure's first own property past its starting ones.
++        self.unshare_slots(1);
+         let PropStorage::Shaped { slots, .. } = &mut self.props else {
+             return;
+         };
+-        if self.one_inline {
++        if self.slots_at == SLOTS_ONE {
+             // The second property: both move to the buffer.
+-            self.one_inline = false;
++            self.slots_at = SLOTS_BUF;
+             let first = std::mem::replace(
+                 &mut self.slot0,
+                 PropertyKind::Data {
+@@ -2693,7 +2808,7 @@ impl ObjectData {
+         if slots.is_empty() && slots.capacity() == 0 {
+             // The first property: inline.
+             self.slot0 = kind;
+-            self.one_inline = true;
++            self.slots_at = SLOTS_ONE;
+             return;
+         }
+         let len = slots.len();
+@@ -2761,9 +2876,13 @@ impl ObjectData {
+             PropStorage::Dict(m) => m.get(key).map(Property::as_ref),
+             PropStorage::Shaped { shape, slots } => {
+                 let slots = live_slots!(self, slots);
+-                shape
+-                    .find(key)
+-                    .map(|(slot, _, flags)| PropRef::shaped(&slots[slot as usize], flags))
++                shape.find(key).map(|(slot, _, flags)| {
++                    let kind = match slots.get(slot as usize) {
++                        Some(kind) => kind,
++                        None => self.shared_slot(slot as usize),
++                    };
++                    PropRef::shaped(kind, flags)
++                })
+             }
+         }
+     }
+@@ -2774,6 +2893,7 @@ impl ObjectData {
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
++        self.unshare_slots(0);
+         match &mut self.props {
+             PropStorage::Dict(m) => m.get_mut(key).map(Property::as_mut),
+             PropStorage::Shaped { shape, slots } => {
+@@ -2798,11 +2918,11 @@ impl ObjectData {
+             PropStorage::Shaped { shape, slots } => {
+                 let slots = live_slots!(self, slots);
+                 let (slot, k, flags) = shape.find(key)?;
+-                Some((
+-                    slot as usize,
+-                    k,
+-                    PropRef::shaped(&slots[slot as usize], flags),
+-                ))
++                let kind = match slots.get(slot as usize) {
++                    Some(kind) => kind,
++                    None => self.shared_slot(slot as usize),
++                };
++                Some((slot as usize, k, PropRef::shaped(kind, flags)))
+             }
+         }
+     }
+@@ -2813,6 +2933,7 @@ impl ObjectData {
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
++        self.unshare_slots(0);
+         match &mut self.props {
+             PropStorage::Dict(m) => m.get_full_mut(key).map(|(i, k, p)| (i, k, p.as_mut())),
+             PropStorage::Shaped { shape, slots } => {
+@@ -2845,6 +2966,7 @@ impl ObjectData {
+     /// job, exactly as with the raw map.
+     #[inline]
+     pub fn own_insert(&mut self, key: PropertyKey, prop: Property) -> Option<Property> {
++        self.unshare_slots(1);
+         self.has_idx_keys |= key.array_index().is_some();
+         match &mut self.props {
+             PropStorage::Dict(m) => {
+@@ -2867,7 +2989,11 @@ impl ObjectData {
+                     }
+                     return Some(Property::from_parts(old, old_flags));
+                 }
+-                let len = if self.one_inline { 1 } else { slots.len() };
++                let len = if self.slots_at == SLOTS_ONE {
++                    1
++                } else {
++                    slots.len()
++                };
+                 if crate::shape::Shape::can_append(&key, len) {
+                     let next = shape.transition_with(key, flags);
+                     let reach = shape.note_step(&next);
+@@ -2896,6 +3022,11 @@ impl ObjectData {
+     where
+         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
+     {
++        if self.slots_at == SLOTS_SHARED && !self.own_contains_key(key) {
++            // Deleting an absent key changes nothing.
++            return None;
++        }
++        self.unshare_slots(0);
+         if let PropStorage::Shaped { shape, slots } = &mut self.props {
+             // Deleting an absent key changes nothing: stay shaped.
+             let (slot, _, flags) = shape.find(key)?;
+@@ -2909,8 +3040,8 @@ impl ObjectData {
+                 self.shaped_deletes += 1;
+                 let next = shape.without_slot(slot);
+                 *shape = next;
+-                let kind = if self.one_inline {
+-                    self.one_inline = false;
++                let kind = if self.slots_at == SLOTS_ONE {
++                    self.slots_at = SLOTS_BUF;
+                     std::mem::replace(
+                         &mut self.slot0,
+                         PropertyKind::Data {
+@@ -3012,7 +3143,7 @@ impl ObjectData {
+         to: &Rc<crate::shape::Shape>,
+         value: &Value,
+     ) -> Option<Rc<crate::shape::Shape>> {
+-        if !self.extensible || self.ic_watched || self.one_inline {
++        if !self.extensible || self.ic_watched || self.slots_at != SLOTS_BUF {
+             return None;
+         }
+         let PropStorage::Shaped { shape, slots } = &mut self.props else {
+@@ -3120,6 +3251,7 @@ impl ObjectData {
+         match &self.props {
+             PropStorage::Shaped { shape, slots } => live_slots!(self, slots)
+                 .get(i)
++                .or_else(|| self.shared_slots().get(i))
+                 .map(|k| PropRef::shaped(k, shape.flags_at(i as u32))),
+             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p.as_ref()),
+         }
+@@ -3128,6 +3260,7 @@ impl ObjectData {
+     /// Mutable variant of [`Self::own_prop_at`].
+     #[inline]
+     pub fn own_prop_at_mut(&mut self, i: usize) -> Option<PropMut<'_>> {
++        self.unshare_slots(0);
+         match &mut self.props {
+             PropStorage::Shaped { shape, slots } => live_slots_mut!(self, slots)
+                 .get_mut(i)
+@@ -3139,6 +3272,8 @@ impl ObjectData {
+     /// The kind (value or accessor pair) at slot `i`, without the
+     /// property's attributes: all a cached READ needs, and for a shaped
+     /// object one load from the slot buffer with no look at the shape.
++    /// `None` for a closure's shared starting slots: callers treat it as a
++    /// cache miss (see [`Self::own_kind_at_or_shared`]).
+     #[inline]
+     pub fn own_kind_at(&self, i: usize) -> Option<&PropertyKind> {
+         match &self.props {
+@@ -3146,7 +3281,7 @@ impl ObjectData {
+             // misses there and has it inline.
+             PropStorage::Shaped { slots, .. } => match slots.get(i) {
+                 Some(k) => Some(k),
+-                None if i == 0 && self.one_inline => Some(&self.slot0),
++                None if i == 0 && self.slots_at == SLOTS_ONE => Some(&self.slot0),
+                 None => None,
+             },
+             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
+@@ -3161,23 +3296,33 @@ impl ObjectData {
+         match &self.props {
+             PropStorage::Shaped { slots, .. } => match slots.get(i) {
+                 Some(k) => Some(k),
+-                None if i == 0 && self.one_inline => Some(&self.slot0),
++                None if i == 0 && self.slots_at == SLOTS_ONE => Some(&self.slot0),
+                 None => None,
+             },
+             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
+         }
+     }
+ 
++    /// [`Self::own_kind_at`] that also finds a closure's shared starting
++    /// slots ([`SLOTS_SHARED`]), which the cached paths above leave to
++    /// their miss path: the cold half of a cached read.
++    #[inline(never)]
++    pub fn own_kind_at_or_shared(&self, i: usize) -> Option<&PropertyKind> {
++        self.own_kind_at(i).or_else(|| self.shared_slots().get(i))
++    }
++
+     /// Mutable variant of [`Self::own_kind_at`] for a SHAPED object (`None`
+     /// in dictionary mode). The caller must already know the slot is
+     /// writable — a cache that recorded a writable data property under the
+     /// object's current shape does, because a shape fixes its attributes.
++    /// `None` for a closure's shared starting slots, which only the
++    /// general write paths change (they give it a buffer first).
+     #[inline]
+     pub fn own_shaped_kind_at_mut(&mut self, i: usize) -> Option<&mut PropertyKind> {
+         match &mut self.props {
+             PropStorage::Shaped { slots, .. } => match slots.get_mut(i) {
+                 Some(k) => Some(k),
+-                None if i == 0 && self.one_inline => Some(&mut self.slot0),
++                None if i == 0 && self.slots_at == SLOTS_ONE => Some(&mut self.slot0),
+                 None => None,
+             },
+             PropStorage::Dict(_) => None,
+@@ -3192,7 +3337,10 @@ impl ObjectData {
+             PropStorage::Dict(m) => m.get_index(i).map(|(k, p)| (k, p.as_ref())),
+             PropStorage::Shaped { shape, slots } => {
+                 let (k, flags) = shape.entry_at(i as u32)?;
+-                Some((k, PropRef::shaped(live_slots!(self, slots).get(i)?, flags)))
++                let kind = live_slots!(self, slots)
++                    .get(i)
++                    .or_else(|| self.shared_slots().get(i))?;
++                Some((k, PropRef::shaped(kind, flags)))
+             }
+         }
+     }
+@@ -3200,6 +3348,7 @@ impl ObjectData {
+     /// Mutable variant of [`Self::own_get_index`].
+     #[inline]
+     pub fn own_get_index_mut(&mut self, i: usize) -> Option<(&PropertyKey, PropMut<'_>)> {
++        self.unshare_slots(0);
+         match &mut self.props {
+             PropStorage::Dict(m) => m.get_index_mut(i).map(|(k, p)| (k, p.as_mut())),
+             PropStorage::Shaped { shape, slots } => {
+@@ -3243,6 +3392,8 @@ impl ObjectData {
+     pub(crate) fn own_trace(&self, t: &mut crate::gc::Tracer) {
+         use crate::gc::Trace;
+         match &self.props {
++            // Shared starting slots are not visited: they hold no object
++            // (a number, a string and the pending-prototype marker).
+             PropStorage::Shaped { slots, .. } => {
+                 for kind in live_slots!(self, slots) {
+                     kind.trace(t);
+@@ -3261,7 +3412,7 @@ impl ObjectData {
+     pub fn own_len(&self) -> usize {
+         match &self.props {
+             PropStorage::Dict(m) => m.len(),
+-            PropStorage::Shaped { slots, .. } => live_slots!(self, slots).len(),
++            PropStorage::Shaped { slots, .. } => all_slots!(self, slots).len(),
+         }
+     }
+ 
+@@ -3283,7 +3434,7 @@ impl ObjectData {
+     pub fn own_is_empty(&self) -> bool {
+         match &self.props {
+             PropStorage::Dict(m) => m.is_empty(),
+-            PropStorage::Shaped { slots, .. } => !self.one_inline && slots.is_empty(),
++            PropStorage::Shaped { slots, .. } => self.slots_at == SLOTS_BUF && slots.is_empty(),
+         }
+     }
+ 
+@@ -3295,7 +3446,7 @@ impl ObjectData {
+             PropStorage::Shaped { shape, slots } if slots.len() <= ITER_WALK_MAX => {
+                 OwnIter::Shaped {
+                     shape,
+-                    slots: live_slots!(self, slots),
++                    slots: all_slots!(self, slots),
+                     pos: 0,
+                 }
+             }
+@@ -3315,7 +3466,7 @@ impl ObjectData {
+                 OwnKeys::Shaped {
+                     shape,
+                     pos: 0,
+-                    len: live_slots!(self, slots).len() as u32,
++                    len: all_slots!(self, slots).len() as u32,
+                 }
+             }
+             PropStorage::Shaped { shape, .. } => {
+@@ -3327,6 +3478,7 @@ impl ObjectData {
+     /// Pre-size the storage for `n` additional properties.
+     #[inline]
+     pub fn own_reserve(&mut self, n: usize) {
++        self.unshare_slots(n);
+         match &mut self.props {
+             PropStorage::Dict(m) => m.reserve(n),
+             PropStorage::Shaped { slots, .. } => slots.reserve(n),
+@@ -3356,7 +3508,9 @@ impl ObjectData {
+     pub fn own_capacity(&self) -> usize {
+         match &self.props {
+             PropStorage::Dict(m) => m.capacity(),
+-            PropStorage::Shaped { slots, .. } => slots.capacity().max(self.one_inline as usize),
++            PropStorage::Shaped { slots, .. } => {
++                slots.capacity().max(all_slots!(self, slots).len())
++            }
+         }
+     }
+ 
+@@ -3372,7 +3526,7 @@ impl ObjectData {
+             PropStorage::Shaped { shape, slots } => {
+                 slots.clear();
+                 *shape = shape.root();
+-                self.one_inline = false;
++                self.slots_at = SLOTS_BUF;
+                 self.slot0 = PropertyKind::Data {
+                     value: Value::Undefined,
+                 };
+diff --git a/crates/chidori-js/tests/smoke.rs b/crates/chidori-js/tests/smoke.rs
+index d353803..339150a 100644
+--- a/crates/chidori-js/tests/smoke.rs
++++ b/crates/chidori-js/tests/smoke.rs
+@@ -5144,3 +5144,356 @@ fn lazy_prototype_vm_image_round_trip() {
+         })]
+     );
+ }
++
++// ---------------------------------------------------------------------------
++// Shared closure slots: the closures over one function share their starting
++// `length`/`name`/`prototype` slots until one of them is changed. Each
++// closure must behave as if it had its own from the start.
++// ---------------------------------------------------------------------------
++
++#[test]
++fn shared_closure_slots_reads() {
++    let out = lazy_proto_checks(
++        r#"
++        function mk() { return function F(a, b, c = 1, ...r) {}; }
++        function mkArrow() { return (x, y) => x; }
++        function mkMethod() { return { m(a) {} }.m; }
++        function mkAsync() { return async function af(a, b, c) {}; }
++        function mkGetter() { return Object.getOwnPropertyDescriptor({ get g() { return 1; } }, "g").get; }
++        var a = mk(), b = mk();
++        check("length", a.length === 2 && b.length === 2);
++        check("name", a.name === "F" && b.name === "F");
++        check("distinct", a !== b && a.prototype !== b.prototype);
++        var desc = (f, k) => JSON.stringify(Object.getOwnPropertyDescriptor(f, k));
++        check("length-attrs", desc(a, "length") === '{"value":2,"writable":false,"enumerable":false,"configurable":true}');
++        check("name-attrs", desc(b, "name") === '{"value":"F","writable":false,"enumerable":false,"configurable":true}');
++        check("keys", JSON.stringify(Reflect.ownKeys(mk())) === '["length","name","prototype"]');
++        check("arrow-keys", JSON.stringify(Reflect.ownKeys(mkArrow())) === '["length","name"]');
++        check("arrow", mkArrow().length === 2 && mkArrow().name === "");
++        check("method", mkMethod().length === 1 && mkMethod().name === "m");
++        check("async", mkAsync().length === 3 && mkAsync().name === "af"
++            && JSON.stringify(Object.getOwnPropertyNames(mkAsync())) === '["length","name"]');
++        check("getter", mkGetter().name === "get g" && mkGetter().length === 0);
++        var long = function aVeryLongFunctionNameThatDoesNotFitInlineAnywhereAtAll(q) {};
++        var mkLong = () => function aVeryLongFunctionNameThatDoesNotFitInlineAnywhereAtAll(q) {};
++        check("long-name", mkLong().name === long.name && mkLong().name.length === 54);
++        check("in", "length" in mk() && "name" in mkArrow() && mk().hasOwnProperty("name"));
++        check("descs", JSON.stringify(Object.keys(Object.getOwnPropertyDescriptors(mk()))) === '["length","name","prototype"]');
++        check("tostring", mk().toString() === "function F(a, b, c = 1, ...r) {}");
++        check("bind", mk().bind(null, 1).length === 1 && mk().bind(null).name === "bound F");
++        check("bind-arrow", mkArrow().bind(null).name === "bound " && mkArrow().bind(null, 1, 2, 3).length === 0);
++        check("frozen", !Object.isFrozen(mk()) && Object.isExtensible(mk()));
++        check("not-enum", Object.keys(mk()).length === 0 && JSON.stringify(mk()) === undefined);
++        var forin = []; for (var k in mk()) forin.push(k);
++        check("for-in", forin.length === 0);
++        check("assign", JSON.stringify(Object.assign({}, mk())) === "{}");
++        check("spread", JSON.stringify({ ...mkArrow() }) === "{}");
++        var px = new Proxy(mk(), {});
++        check("proxy", px.length === 2 && px.name === "F"
++            && JSON.stringify(Reflect.ownKeys(px)) === '["length","name","prototype"]');
++        var seen = [];
++        var px2 = new Proxy(mk(), { getOwnPropertyDescriptor(t, k) { seen.push(k); return Reflect.getOwnPropertyDescriptor(t, k); } });
++        Object.getOwnPropertyDescriptors(px2);
++        check("proxy-gopd", seen.join() === "length,name,prototype");
++        check("sealed-check", !Object.isSealed(mkArrow()));
++        "#,
++    );
++    assert_eq!(out, "ok");
++}
++
++#[test]
++fn shared_closure_slots_writes_stay_per_closure() {
++    let out = lazy_proto_checks(
++        r#"
++        function mk() { return function F(a, b) {}; }
++        function mkArrow() { return (x) => x; }
++        // defineProperty on one closure leaves its siblings alone.
++        var a = mk(), b = mk(), c = mk();
++        Object.defineProperty(a, "name", { value: "renamed" });
++        check("define-name", a.name === "renamed" && b.name === "F" && mk().name === "F");
++        Object.defineProperty(b, "length", { value: 9, writable: true });
++        check("define-length", b.length === 9 && a.length === 2 && c.length === 2 && mk().length === 2);
++        b.length = 10;
++        check("writable-now", b.length === 10 && mk().length === 2);
++        var gd = Object.getOwnPropertyDescriptor(b, "length");
++        check("define-attrs", gd.writable === true && gd.enumerable === false && gd.configurable === true);
++        // Plain assignment to a non-writable property fails (strict: throws).
++        var d = mk();
++        d.name = "nope";
++        check("assign-ignored", d.name === "F");
++        var threw = false;
++        try { (function () { "use strict"; d.length = 5; })(); } catch (e) { threw = e instanceof TypeError; }
++        check("strict-throws", threw && d.length === 2);
++        // Delete, then re-add: the key moves to the end.
++        var e1 = mk(), e2 = mk();
++        check("delete", delete e1.name && !e1.hasOwnProperty("name"));
++        check("deleted-inherits", e1.name === "");
++        check("sibling-kept", e2.name === "F" && e2.hasOwnProperty("name"));
++        e1.name2 = 1;
++        Object.defineProperty(e1, "name", { value: "back", configurable: true });
++        check("readd-order", JSON.stringify(Reflect.ownKeys(e1)) === '["length","prototype","name2","name"]');
++        var e3 = mk();
++        check("delete-length", delete e3.length && e3.length === 0 && mk().length === 2);
++        check("keys-after-delete", JSON.stringify(Reflect.ownKeys(e3)) === '["name","prototype"]');
++        check("delete-absent", delete e2.nothing && JSON.stringify(Reflect.ownKeys(e2)) === '["length","name","prototype"]');
++        // Expando properties.
++        var f1 = mk(), f2 = mk();
++        f1.extra = 7; f1.more = 8;
++        check("expando", f1.extra === 7 && f2.extra === undefined && f1.length === 2 && f1.name === "F");
++        check("expando-keys", JSON.stringify(Reflect.ownKeys(f1)) === '["length","name","prototype","extra","more"]');
++        var a1 = mkArrow(); a1.x = 1;
++        check("arrow-expando", JSON.stringify(Reflect.ownKeys(a1)) === '["length","name","x"]' && mkArrow().x === undefined);
++        // prototype written before ever being read.
++        var g1 = mk(), g2 = mk();
++        g1.prototype = 5;
++        check("proto-write", g1.prototype === 5 && g2.prototype.constructor === g2 && mk().prototype !== g2.prototype);
++        // Freeze / seal / preventExtensions.
++        var h1 = mk(), h2 = mk();
++        Object.freeze(h1);
++        check("freeze", Object.isFrozen(h1) && !Object.isFrozen(h2) && h1.prototype.constructor === h1);
++        var hd = Object.getOwnPropertyDescriptor(h1, "name");
++        check("freeze-attrs", !hd.configurable && !hd.writable && hd.value === "F");
++        check("freeze-sibling", Object.getOwnPropertyDescriptor(h2, "name").configurable === true);
++        var s1 = mkArrow(); Object.seal(s1);
++        check("seal", Object.isSealed(s1) && !Object.isSealed(mkArrow()) && s1.length === 1);
++        var p1 = mk(); Object.preventExtensions(p1); p1.z = 1;
++        check("prevent-ext", p1.z === undefined && !Object.isExtensible(p1) && Object.isExtensible(mk()));
++        // Reflect.defineProperty / deleteProperty.
++        var r1 = mk();
++        check("reflect-define", Reflect.defineProperty(r1, "name", { value: "R" }) && r1.name === "R" && mk().name === "F");
++        check("reflect-delete", Reflect.deleteProperty(r1, "length") && !("length" in mk() === false) && mk().length === 2);
++        // Proxy traps that write through.
++        var t1 = mk();
++        var px = new Proxy(t1, {});
++        Object.defineProperty(px, "name", { value: "P" });
++        check("proxy-define", t1.name === "P" && mk().name === "F");
++        delete px.length;
++        check("proxy-delete", !t1.hasOwnProperty("length") && mk().hasOwnProperty("length"));
++        // Object.setPrototypeOf on a closure keeps its own slots.
++        var sp = mk(); Object.setPrototypeOf(sp, null);
++        check("setproto", sp.name === "F" && sp.length === 2 && Object.getPrototypeOf(mk()) === Function.prototype);
++        "#,
++    );
++    assert_eq!(out, "ok");
++}
++
++#[test]
++fn shared_closure_slots_names_given_at_run_time() {
++    let out = lazy_proto_checks(
++        r#"
++        // SetFunctionName for anonymous functions, computed keys and symbols.
++        function mk() { return function () {}; }
++        function mkA() { return () => {}; }
++        check("anon", mk().name === "" && mkA().name === "");
++        var named = mk();
++        var obj = {};
++        var keys = ["alpha", "beta"];
++        for (var i = 0; i < keys.length; i++) obj[keys[i]] = (0, function () {});
++        var o2 = {};
++        for (var j = 0; j < 3; j++) { var k = "k" + j; o2 = { [k]: function () {}, [k + "a"]: () => 1 }; }
++        check("computed", o2.k2.name === "k2" && o2.k2a.name === "k2a");
++        var sym = Symbol("desc");
++        var o3 = { [sym]: function () {} };
++        check("symbol", o3[sym].name === "[desc]");
++        var fns = [];
++        for (var n = 0; n < 4; n++) fns.push({ ["f" + n]: () => n }["f" + n]);
++        check("loop-computed", fns.map(f => f.name).join() === "f0,f1,f2,f3");
++        var v1 = function () {}; let v2 = () => {}; const v3 = async () => {};
++        check("binding", v1.name === "v1" && v2.name === "v2" && v3.name === "v3");
++        var { d1 = function () {} } = {};
++        check("default", d1.name === "d1");
++        // Classes: static name / length members override.
++        function mkClass(n) {
++            return class C { static name() { return n; } };
++        }
++        check("class-static-name", typeof mkClass(1).name === "function" && mkClass(2).name() === 2);
++        class L { static length = 42; }
++        check("class-static-length", L.length === 42);
++        class M { constructor(a, b) {} }
++        check("class-length", M.length === 2 && M.name === "M");
++        var anonCls = (0, class {});
++        check("anon-class", anonCls.name === "");
++        var namedCls = class {};
++        check("named-class", namedCls.name === "namedCls");
++        // Methods of object literals made in a loop.
++        var ms = [];
++        for (var q = 0; q < 3; q++) ms.push({ meth(a, b) { return q; } });
++        check("methods", ms.every(o => o.meth.name === "meth" && o.meth.length === 2));
++        Object.defineProperty(ms[0].meth, "name", { value: "x" });
++        check("method-rename", ms[1].meth.name === "meth" && ms[0].meth.name === "x");
++        // Function.prototype.toString is unaffected by renames.
++        var ts = function tsf(a) { return a; };
++        Object.defineProperty(ts, "name", { value: "other" });
++        check("tostring-renamed", ts.toString() === "function tsf(a) { return a; }");
++        "#,
++    );
++    assert_eq!(out, "ok");
++}
++
++#[test]
++fn shared_closure_slots_survive_collection() {
++    let mut e = Engine::new();
++    e.eval(
++        r#"
++        var keep = [];
++        for (var i = 0; i < 3000; i++) {
++            var f = function Shared(a, b, c) {};
++            var g = (x) => x;
++            if (i % 7 === 0) keep.push(f, g);
++            if (i % 11 === 0) { f.tag = i; Object.defineProperty(g, "name", { value: "g" + i }); keep.push(f, g); }
++            var junk = { a: [i], b: function () {} };
++        }
++    "#,
++    )
++    .unwrap();
++    e.vm.collect_garbage();
++    let out = e
++        .eval(
++            r#"
++        var ok = true;
++        for (var j = 0; j < keep.length; j++) {
++            var f = keep[j];
++            if (f.name === "Shared") {
++                if (f.length !== 3 || JSON.stringify(Reflect.ownKeys(f).slice(0, 3)) !== '["length","name","prototype"]') ok = "a" + j;
++                if (f.prototype.constructor !== f) ok = "b" + j;
++            } else if (f.name === "g") {
++                if (f.length !== 1 || f.hasOwnProperty("prototype")) ok = "c" + j;
++            } else if (!/^g\d+$/.test(f.name)) ok = "d" + j;
++        }
++        ok
++    "#,
++        )
++        .unwrap();
++    assert_eq!(e.vm.to_string_lossy(&out), "true");
++    e.vm.collect_garbage();
++    let out = e
++        .eval("keep.filter(f => typeof f.tag === 'number').every(f => f.tag % 11 === 0 && f.name === 'Shared')")
++        .unwrap();
++    assert_eq!(e.vm.to_string_lossy(&out), "true");
++}
++
++#[test]
++fn shared_closure_slots_vm_image_round_trip() {
++    use chidori_js::replay::{DriveOutcome, ReplayRuntime};
++    use serde_json::{json, Value as Json};
++    let bundle = r#"
++        const made = [];
++        for (let i = 0; i < 4; i++) made.push(function Shared(a, b) {}, (x) => x);
++        Object.defineProperty(made[2], "name", { value: "renamed" });
++        made[4].extra = 1;
++        delete made[6].length;
++        async function main() {
++            await fetchValue("x");
++            report({
++                names: made.map(f => f.name),
++                lengths: made.map(f => f.length),
++                keys: made.map(f => Reflect.ownKeys(f).join()),
++                protos: made.filter((f, i) => i % 2 === 0).every(f => f.prototype.constructor === f),
++                fresh: [0, 1].map(() => function Shared(a, b) {}).every(f => f.name === "Shared" && f.length === 2),
++            });
++        }
++        main();
++    "#;
++    let effects = ["fetchValue", "report"];
++    let mut rt = ReplayRuntime::record(bundle, &effects);
++    rt.enable_imaging();
++    let mut first = |name: &str, _a: &Json| -> Option<Result<Json, String>> {
++        if name == "fetchValue" {
++            None
++        } else {
++            Some(Ok(json!(null)))
++        }
++    };
++    let op_id = match rt.drive(&mut first).unwrap() {
++        DriveOutcome::Suspended { op_id, .. } => op_id,
++        DriveOutcome::Completed => panic!("did not suspend"),
++    };
++    let journal = rt.journal_bytes();
++    let image = rt.to_image().expect("imageable");
++    drop(rt);
++    let mut rt2 = ReplayRuntime::from_image(&image, bundle, &journal, &effects).expect("restores");
++    let mut reported = Vec::new();
++    let mut second = |name: &str, args: &Json| -> Option<Result<Json, String>> {
++        if name == "report" {
++            reported.push(args[0].clone());
++        }
++        Some(Ok(json!(null)))
++    };
++    let outcome = rt2
++        .provide_and_drive(op_id, Ok(json!(1)), &mut second)
++        .unwrap();
++    assert!(matches!(outcome, DriveOutcome::Completed));
++    assert_eq!(
++        reported,
++        vec![json!({
++            "names": ["Shared", "", "renamed", "", "Shared", "", "Shared", ""],
++            "lengths": [2, 1, 2, 1, 2, 1, 0, 1],
++            "keys": [
++                "length,name,prototype", "length,name",
++                "length,name,prototype", "length,name",
++                "length,name,prototype,extra", "length,name",
++                "name,prototype", "length,name",
++            ],
++            "protos": true,
++            "fresh": true,
++        })]
++    );
++}
++
++#[test]
++fn shared_closure_slots_inline_cache_paths() {
++    let out = lazy_proto_checks(
++        r#"
++        // One read site sees many closures over the same function: the cache
++        // entry recorded for the first must answer for the rest, and for a
++        // closure whose slots became its own.
++        function mk(i) { return function F(a, b) { return i; }; }
++        function readAll(fs) {
++            var s = [];
++            for (var i = 0; i < fs.length; i++) s.push(fs[i].length + ":" + fs[i].name);
++            return s.join();
++        }
++        var fs = [];
++        for (var i = 0; i < 50; i++) fs.push(mk(i));
++        var want = fs.map(() => "2:F").join();
++        check("reads", readAll(fs) === want && readAll(fs) === want);
++        Object.defineProperty(fs[10], "name", { value: "ten" });
++        Object.defineProperty(fs[20], "length", { value: 7 });
++        fs[30].extra = 1;
++        var got = readAll(fs).split(",");
++        check("mixed", got[10] === "2:ten" && got[20] === "7:F" && got[30] === "2:F" && got[11] === "2:F");
++        // Inherited reads through a closure as a prototype-chain level.
++        var objs = fs.map(f => Object.create(f));
++        var inh = objs.map(o => o.name).join();
++        check("inherited", inh.split(",")[10] === "ten" && inh.split(",")[0] === "F");
++        // prototype reads through the same site.
++        var protos = fs.map(f => f.prototype);
++        check("protos", protos.every((p, i) => p.constructor === fs[i]) && new Set(protos).size === 50);
++        // Writes through one site: [[Set]] of the writable `prototype`.
++        var gs = [];
++        for (var j = 0; j < 20; j++) gs.push(mk(j));
++        for (var j = 0; j < 20; j++) gs[j].prototype = { n: j };
++        check("set-proto", gs.every((g, j) => g.prototype.n === j && new g() instanceof g));
++        // Expando writes through one site, then reads.
++        var hs = [];
++        for (var j = 0; j < 20; j++) { var h = mk(j); h.tag = j; hs.push(h); }
++        check("expando", hs.every((h, j) => h.tag === j && h.name === "F" && h.length === 2));
++        check("expando-keys", hs.every(h => Reflect.ownKeys(h).join() === "length,name,prototype,tag"));
++        // Arrow functions through one site.
++        var as = [];
++        for (var j = 0; j < 30; j++) as.push((x, y, z) => j);
++        check("arrows", as.every(a => a.length === 3 && a.name === ""));
++        // Computed-key reads and writes.
++        var k1 = "len" + "gth", k2 = "na" + "me";
++        check("computed", fs.slice(0, 5).every(f => f[k1] === 2 && f[k2] === "F"));
++        var c = mk(0);
++        c[k2] = "ignored";
++        check("computed-write", c.name === "F");
++        // for-in / Object.entries over closures with and without expandos.
++        var keysSeen = [];
++        for (var key in hs[0]) keysSeen.push(key);
++        check("for-in", keysSeen.join() === "tag" && Object.entries(fs[0]).length === 0);
++        "#,
++    );
++    assert_eq!(out, "ok");
++}
+-- 
+2.43.0
+

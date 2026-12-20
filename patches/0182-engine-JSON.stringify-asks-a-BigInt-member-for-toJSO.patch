@@ -1,0 +1,65 @@
+From 7681580e12b000dcb7676a6e42ac2a17b0dc4655 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 08:27:17 +0000
+Subject: [PATCH] engine: JSON.stringify asks a BigInt member for toJSON
+
+SerializeJSONProperty looks up toJSON on a BigInt value as well as on an
+object, but the compact fast path threw "Do not know how to serialize a
+BigInt" for any BigInt member before the lookup, so a
+BigInt.prototype.toJSON was never called for {a: 1n}. The fast path now
+hands a BigInt to the generic walk, which calls toJSON when there is one
+and throws the TypeError when there is not.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/builtins/numbers.rs |  6 +++---
+ crates/chidori-js/tests/shapes.rs         | 18 ++++++++++++++++++
+ 2 files changed, 21 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/builtins/numbers.rs b/crates/chidori-js/src/builtins/numbers.rs
+index d709a5f..9b61e05 100644
+--- a/crates/chidori-js/src/builtins/numbers.rs
++++ b/crates/chidori-js/src/builtins/numbers.rs
+@@ -1740,9 +1740,9 @@ fn json_fast_value(
+ ) -> Result<Option<bool>, Value> {
+     Ok(match value {
+         Value::Undefined | Value::Uninitialized | Value::Hole | Value::Symbol(_) => Some(false),
+-        Value::BigInt(_) => {
+-            return Err(vm.throw_type("Do not know how to serialize a BigInt"));
+-        }
++        // A BigInt may have a `toJSON` on its prototype chain: the generic
++        // walk asks for it, and throws when there is none.
++        Value::BigInt(_) => None,
+         Value::Null => {
+             out.extend_from_slice(b"null");
+             Some(true)
+diff --git a/crates/chidori-js/tests/shapes.rs b/crates/chidori-js/tests/shapes.rs
+index 747054d..ad9ca42 100644
+--- a/crates/chidori-js/tests/shapes.rs
++++ b/crates/chidori-js/tests/shapes.rs
+@@ -764,3 +764,21 @@ fn json_stringify_orders_index_keys_first() {
+         r#"{"0":1,"length":3} {"1":3,"2":2,"x":1} {"2":"v","length":3} {"nested":{"1":3,"2":2,"x":1}}"#
+     );
+ }
++
++#[test]
++fn json_stringify_asks_a_bigint_member_for_to_json() {
++    // SerializeJSONProperty looks up toJSON on a BigInt value too, so a
++    // BigInt.prototype.toJSON serializes a BigInt member of a plain object;
++    // without one it is still a TypeError.
++    assert_eq!(
++        run(r#"
++            const plain = (() => { try { JSON.stringify({a: 1n}); return 'no error'; }
++                                   catch (e) { return e.constructor.name; } })();
++            BigInt.prototype.toJSON = function () { return this.toString() + 'n'; };
++            const out = [plain, JSON.stringify({a: 1n, b: [2n]}), JSON.stringify(3n)].join(' ');
++            delete BigInt.prototype.toJSON;
++            out
++        "#),
++        r#"TypeError {"a":"1n","b":["2n"]} "3n""#
++    );
++}
+-- 
+2.43.0
+

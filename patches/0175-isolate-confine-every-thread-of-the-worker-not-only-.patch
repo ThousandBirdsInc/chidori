@@ -1,0 +1,324 @@
+From 2844b04b223a6a449cd0c2584887c0b7cfd3caac Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 09:10:13 +0000
+Subject: [PATCH] isolate: confine every thread of the worker, not only the run
+ thread
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+The worker runs the agent on a large-stack thread while the main thread
+waits for it. The network namespace, Landlock and the seccomp filter
+were all applied by the run thread, and all three bind only the calling
+thread, so the waiting main thread — same address space — stayed in the
+parent's network namespace with no filter and no write restriction.
+Code that took over the process (the case these layers exist for) could
+redirect that thread and from it exec, open sockets and write files.
+/proc/self/task/<main>/status showed "Seccomp: 0".
+
+The seccomp filter is now installed with SECCOMP_FILTER_FLAG_TSYNC, and
+the main thread, which now drives the run thread (run_on_thread),
+applies the network namespace and Landlock to itself when the run thread
+seals, before the filter. A `threads` self-test checks every thread.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori/src/main.rs                    |  18 +--
+ crates/chidori/src/runtime/isolate/sandbox.rs |  40 +++++--
+ crates/chidori/src/runtime/isolate/worker.rs  | 109 +++++++++++++++++-
+ crates/chidori/tests/isolate_limits.rs        |  26 +++++
+ 4 files changed, 178 insertions(+), 15 deletions(-)
+
+diff --git a/crates/chidori/src/main.rs b/crates/chidori/src/main.rs
+index 31afcef..82bccfa 100644
+--- a/crates/chidori/src/main.rs
++++ b/crates/chidori/src/main.rs
+@@ -763,13 +763,17 @@ fn main() {
+     // The isolate worker speaks a binary frame protocol over stdout, so it must
+     // short-circuit before any of the normal startup path can write there.
+     if let Commands::RunWorker = cli.command {
+-        std::process::exit(match on_js_stack(crate::runtime::isolate::worker::run) {
+-            Ok(()) => 0,
+-            Err(e) => {
+-                eprintln!("isolate worker error: {e}");
+-                1
+-            }
+-        });
++        // The thread that waits for the run is confined along with it (see
++        // `run_on_thread`).
++        std::process::exit(
++            match crate::runtime::isolate::worker::run_on_thread(scheduler::JS_THREAD_STACK_BYTES) {
++                Ok(()) => 0,
++                Err(e) => {
++                    eprintln!("isolate worker error: {e}");
++                    1
++                }
++            },
++        );
+     }
+ 
+     // OS isolation is default-on for the CLI on platforms with a worker
+diff --git a/crates/chidori/src/runtime/isolate/sandbox.rs b/crates/chidori/src/runtime/isolate/sandbox.rs
+index 2c68904..7bd29a6 100644
+--- a/crates/chidori/src/runtime/isolate/sandbox.rs
++++ b/crates/chidori/src/runtime/isolate/sandbox.rs
+@@ -76,11 +76,19 @@ impl SandboxOutcome {
+ ///
+ /// Sound only when the caller *is* the dedicated worker process, since each layer
+ /// mutates the current process irreversibly.
+-pub fn apply() -> SandboxOutcome {
++///
++/// On Linux the network namespace and Landlock bind only the calling thread.
++/// `confine_other_threads` runs after they are in place on this thread and
++/// before the seccomp filter (which denies `unshare`): it must apply
++/// [`apply_thread_layers`] on every other thread of the process, or code that
++/// takes over one of those threads is outside both. The seccomp filter itself
++/// is synchronized onto every thread.
++#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
++pub fn apply(confine_other_threads: impl FnOnce()) -> SandboxOutcome {
+     let mut outcome = SandboxOutcome::default();
+ 
+     #[cfg(target_os = "linux")]
+-    apply_linux(&mut outcome);
++    apply_linux(&mut outcome, confine_other_threads);
+     #[cfg(target_os = "macos")]
+     apply_macos(&mut outcome);
+     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+@@ -95,7 +103,7 @@ pub fn apply() -> SandboxOutcome {
+ /// network namespace + Landlock first (they need `unshare` / `landlock_*`, which
+ /// seccomp then denies), and the seccomp denylist last.
+ #[cfg(target_os = "linux")]
+-fn apply_linux(outcome: &mut SandboxOutcome) {
++fn apply_linux(outcome: &mut SandboxOutcome, confine_other_threads: impl FnOnce()) {
+     match apply_network_namespace() {
+         Ok(()) => outcome.network_isolated = true,
+         Err(e) => outcome
+@@ -109,12 +117,26 @@ fn apply_linux(outcome: &mut SandboxOutcome) {
+             .push("landlock not enforced: no kernel support".to_string()),
+         Err(e) => outcome.notes.push(format!("landlock not enforced: {e}")),
+     }
++    confine_other_threads();
+     match install_seccomp() {
+         Ok(()) => outcome.seccomp_applied = true,
+         Err(e) => outcome.notes.push(format!("seccomp not applied: {e}")),
+     }
+ }
+ 
++/// The per-thread layers — network namespace and Landlock — for a thread of
++/// the worker other than the one that called [`apply`]. Best-effort and
++/// silent: they succeed or fail here as they did on that thread, which
++/// recorded the outcome. A no-op off Linux, where every layer is
++/// process-wide.
++pub fn apply_thread_layers() {
++    #[cfg(target_os = "linux")]
++    {
++        let _ = apply_network_namespace();
++        let _ = apply_landlock_readonly();
++    }
++}
++
+ /// Move the worker into a fresh, empty network namespace (`unshare(CLONE_NEWNET)`)
+ /// — only loopback, and that down — so network egress is impossible at the kernel
+ /// level, belt-and-suspenders with the seccomp socket block. Needs `CAP_SYS_ADMIN`
+@@ -160,8 +182,11 @@ fn apply_landlock_readonly() -> Result<bool, String> {
+     Ok(!matches!(status.ruleset, RulesetStatus::NotEnforced))
+ }
+ 
+-/// Install the worker's seccomp filter on the current thread; every thread or
+-/// child it later spawns inherits it. Returns `Ok(())` on success, or a
++/// Install the worker's seccomp filter on every thread of the process
++/// (`SECCOMP_FILTER_FLAG_TSYNC`): a filter on the calling thread alone would
++/// leave the thread that spawned it — parked, but in the same address space —
++/// free to make every denied call. Every thread or child spawned later
++/// inherits it. Returns `Ok(())` on success, or a
+ /// human-readable reason it could not be applied (a denied/absent `seccomp`
+ /// syscall, an unsupported arch, …) so the caller can decide between degrading
+ /// and failing closed.
+@@ -187,8 +212,9 @@ pub fn install_seccomp() -> Result<(), String> {
+     let program: BpfProgram = filter
+         .try_into()
+         .map_err(|e| format!("seccomp: compiling filter: {e}"))?;
+-    // `apply_filter` sets `PR_SET_NO_NEW_PRIVS` first, so this works unprivileged.
+-    seccompiler::apply_filter(&program).map_err(|e| format!("seccomp: applying filter: {e}"))?;
++    // `PR_SET_NO_NEW_PRIVS` is set first, so this works unprivileged.
++    seccompiler::apply_filter_all_threads(&program)
++        .map_err(|e| format!("seccomp: applying filter: {e}"))?;
+     Ok(())
+ }
+ 
+diff --git a/crates/chidori/src/runtime/isolate/worker.rs b/crates/chidori/src/runtime/isolate/worker.rs
+index 9817021..bfff36c 100644
+--- a/crates/chidori/src/runtime/isolate/worker.rs
++++ b/crates/chidori/src/runtime/isolate/worker.rs
+@@ -65,6 +65,70 @@ impl<R: Read, W: Write> RunHost for BrokeredHost<R, W> {
+     }
+ }
+ 
++/// The thread that started the worker's run thread and waits for it: while it
++/// waits it answers requests (each an acknowledgement channel) to confine
++/// itself as the run thread is confined. See [`run_on_thread`].
++static PARKED_THREAD: std::sync::Mutex<
++    Option<std::sync::mpsc::Sender<std::sync::mpsc::Sender<()>>>,
++> = std::sync::Mutex::new(None);
++
++/// The network namespace the worker started in (`threads` self-test only).
++#[cfg(target_os = "linux")]
++static START_NET_NS: std::sync::OnceLock<Option<std::path::PathBuf>> = std::sync::OnceLock::new();
++
++/// Ask the parked thread, if there is one, to apply the per-thread sandbox
++/// layers to itself, and wait until it has. Called by [`super::sandbox::apply`]
++/// between the run thread's own per-thread layers and the seccomp filter.
++fn confine_parked_thread() {
++    let parked = PARKED_THREAD
++        .lock()
++        .unwrap_or_else(|e| e.into_inner())
++        .take();
++    if let Some(parked) = parked {
++        let (ack, done) = std::sync::mpsc::channel();
++        if parked.send(ack).is_ok() {
++            let _ = done.recv();
++        }
++    }
++}
++
++/// Run the worker ([`run`]) on a new thread with `stack_bytes` of stack, the
++/// way the `chidori __run-worker` entry point does. The network namespace and
++/// Landlock bind only the thread that applies them, and this thread shares
++/// the run thread's memory, so it does not just wait: when the run thread
++/// seals itself this thread applies the same per-thread layers to itself
++/// (the seccomp filter is synchronized onto it by the kernel), and only then
++/// waits for the run to end.
++pub fn run_on_thread(stack_bytes: usize) -> io::Result<()> {
++    let (requests, incoming) = std::sync::mpsc::channel::<std::sync::mpsc::Sender<()>>();
++    *PARKED_THREAD.lock().unwrap_or_else(|e| e.into_inner()) = Some(requests);
++    /// Drops the request channel when the run thread ends, however it ends,
++    /// so the loop below cannot wait for a seal that will never come.
++    struct Release;
++    impl Drop for Release {
++        fn drop(&mut self) {
++            PARKED_THREAD
++                .lock()
++                .unwrap_or_else(|e| e.into_inner())
++                .take();
++        }
++    }
++    let handle = std::thread::Builder::new()
++        .name("chidori-cmd".to_string())
++        .stack_size(stack_bytes)
++        .spawn(|| {
++            let _release = Release;
++            run()
++        })?;
++    for ack in incoming {
++        super::sandbox::apply_thread_layers();
++        let _ = ack.send(());
++    }
++    handle
++        .join()
++        .unwrap_or_else(|_| Err(io::Error::other("isolate worker thread panicked")))
++}
++
+ /// Entry point for the hidden `chidori __run-worker` subcommand: drive the
+ /// protocol over this process's stdin/stdout. stderr is left untouched for
+ /// diagnostics — nothing but frames may go to stdout or the stream desyncs.
+@@ -201,8 +265,14 @@ fn apply_confinement(
+     limits: &super::limits::ResourceLimits,
+ ) -> super::sandbox::SandboxOutcome {
+     if apply_limits {
++        // The `threads` self-test compares every thread's network namespace
++        // with the one the worker started in.
++        #[cfg(target_os = "linux")]
++        if std::env::var_os("CHIDORI_ISOLATE_SELFTEST").is_some() {
++            let _ = START_NET_NS.set(std::fs::read_link("/proc/thread-self/ns/net").ok());
++        }
+         limits.apply_to_self();
+-        super::sandbox::apply()
++        super::sandbox::apply(confine_parked_thread)
+     } else {
+         super::sandbox::SandboxOutcome::default()
+     }
+@@ -418,6 +488,43 @@ fn run_selftest(mode: &str, sandbox: &crate::runtime::isolate::sandbox::SandboxO
+             eprintln!("isolate-selftest: exec-memory-not-blocked");
+             std::process::exit(94);
+         }
++        // Every thread of the worker — not only the one that applied them —
++        // must carry the seccomp filter and be out of the network namespace
++        // it started in (each thread's `unshare` makes its own, empty one): a
++        // thread left outside is a way around both for code that takes over
++        // the process.
++        #[cfg(target_os = "linux")]
++        "threads" => {
++            if !sandbox.seccomp_applied {
++                eprintln!("isolate-selftest: seccomp-unavailable");
++                std::process::exit(0);
++            }
++            let start_net = START_NET_NS.get().cloned().flatten();
++            let mut tasks = 0;
++            for entry in std::fs::read_dir("/proc/self/task")
++                .into_iter()
++                .flatten()
++                .flatten()
++            {
++                tasks += 1;
++                let tid = entry.file_name().to_string_lossy().into_owned();
++                let status =
++                    std::fs::read_to_string(entry.path().join("status")).unwrap_or_default();
++                let filtered = status
++                    .lines()
++                    .any(|l| l.split_whitespace().collect::<Vec<_>>() == ["Seccomp:", "2"]);
++                let net = std::fs::read_link(entry.path().join("ns/net")).ok();
++                if !filtered || (sandbox.network_isolated && (net.is_none() || net == start_net)) {
++                    eprintln!(
++                        "isolate-selftest: thread-unconfined (tid {tid}, seccomp {filtered}, \
++                         net {net:?}, started in {start_net:?})"
++                    );
++                    std::process::exit(93);
++                }
++            }
++            eprintln!("isolate-selftest: threads-confined ({tasks} threads)");
++            std::process::exit(0);
++        }
+         other => {
+             eprintln!("isolate-selftest: unknown mode `{other}`");
+             std::process::exit(95);
+diff --git a/crates/chidori/tests/isolate_limits.rs b/crates/chidori/tests/isolate_limits.rs
+index 481b4cb..b1d7fcc 100644
+--- a/crates/chidori/tests/isolate_limits.rs
++++ b/crates/chidori/tests/isolate_limits.rs
+@@ -164,6 +164,32 @@ fn seccomp_blocks_executable_memory() {
+     }
+ }
+ 
++/// Every thread of the worker is confined, including the one that spawned the
++/// run thread and waits for it: a seccomp filter or network namespace on the
++/// run thread alone leaves that thread, in the same address space, outside.
++#[cfg(target_os = "linux")]
++#[test]
++fn every_worker_thread_is_confined() {
++    let agent = write_agent(
++        "threads",
++        r#"
++        import { run } from "chidori:agent";
++        run(async () => ({}));
++        "#,
++    );
++    let out = run_isolated(&agent, &[("CHIDORI_ISOLATE_SELFTEST", "threads")]);
++    let stderr = String::from_utf8_lossy(&out.stderr);
++    let _ = fs::remove_dir_all(agent.parent().unwrap());
++    if stderr.contains("seccomp-unavailable") {
++        eprintln!("skipping: seccomp could not be applied in this environment");
++        return;
++    }
++    assert!(
++        stderr.contains("threads-confined"),
++        "a worker thread is outside the sandbox; stderr={stderr}"
++    );
++}
++
+ #[test]
+ fn filesystem_writes_are_blocked_when_confined() {
+     // Probe a file create once the sandbox is in place. The OS filesystem-write
+-- 
+2.43.0
+

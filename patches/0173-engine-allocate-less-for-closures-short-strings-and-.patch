@@ -1,0 +1,658 @@
+From 08fd8a4b6cab588372ebb06bbf3016ab4bc39c11 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 10:11:33 +0000
+Subject: [PATCH] engine: allocate less for closures, short strings and a few
+ per-call temporaries
+
+On the console benchmark the process makes ~745K mallocs instead of ~905K
+(-18%), and ~65K reallocs instead of ~69K. Peak RSS is unchanged.
+
+- A closure holds its captured cells in place (up to two, which covers
+  nearly all of them) instead of in a Vec of their own: `BytecodeFunction`
+  stores them in a `SmallVec`, so a closure is one allocation, not two.
+- A short string built from UTF-16 code units (`s[i]`, `charAt`,
+  `fromCharCode`, ...) is encoded straight into the inline representation,
+  without a `String` allocated and freed on the way.
+- Object spread and `Object.assign` read a plain source's keys from its
+  shape's key plan (shared) instead of copying them into a new Vec.
+- A regular-expression search makes its capture buffer at its first
+  attempt, so one that the first-unit scan ends early allocates nothing.
+- The add-IC plan's prototype chain and the kernel pass's per-op jump
+  targets are held inline (both have a small fixed bound).
+- A RegExp object's slot buffer comes from the spare-buffer pool.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ Cargo.lock                                    |   1 +
+ crates/chidori-js/Cargo.toml                  |   3 +
+ crates/chidori-js/src/builtins/fundamental.rs |  18 +-
+ crates/chidori-js/src/exec.rs                 |  16 +-
+ crates/chidori-js/src/gc.rs                   |   2 +-
+ crates/chidori-js/src/ic.rs                   |   8 +-
+ crates/chidori-js/src/image.rs                |   2 +-
+ crates/chidori-js/src/kernel.rs               |  24 ++-
+ crates/chidori-js/src/module.rs               |   2 +-
+ crates/chidori-js/src/regexp.rs               |  16 +-
+ crates/chidori-js/src/value.rs                |  47 ++++-
+ crates/chidori-js/src/vm.rs                   |  34 ++--
+ crates/chidori-js/tests/alloc_paths.rs        | 177 ++++++++++++++++++
+ 13 files changed, 309 insertions(+), 41 deletions(-)
+ create mode 100644 crates/chidori-js/tests/alloc_paths.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index f4b8689..d9bf5a3 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -456,6 +456,7 @@ dependencies = [
+  "oxc",
+  "serde",
+  "serde_json",
++ "smallvec",
+  "temporal_rs",
+  "unicode-normalization",
+ ]
+diff --git a/crates/chidori-js/Cargo.toml b/crates/chidori-js/Cargo.toml
+index 04120b4..8dd2f9d 100644
+--- a/crates/chidori-js/Cargo.toml
++++ b/crates/chidori-js/Cargo.toml
+@@ -64,6 +64,9 @@ jit = [
+ native = ["dep:chidori-native"]
+ 
+ [dependencies]
++# A closure's captured cells are held inline (most capture one or two), so a
++# closure is one allocation, not two. Already in the tree through oxc.
++smallvec = { version = "1", features = ["union"] }
+ chidori-native = { path = "../chidori-native", version = "0.5.0", optional = true }
+ # Front end only: we consume the oxc AST and write no lexer/parser of our own.
+ # Parser + semantic analysis — deliberately NO `transformer` / `codegen`:
+diff --git a/crates/chidori-js/src/builtins/fundamental.rs b/crates/chidori-js/src/builtins/fundamental.rs
+index 7724e4a..aed3b19 100644
+--- a/crates/chidori-js/src/builtins/fundamental.rs
++++ b/crates/chidori-js/src/builtins/fundamental.rs
+@@ -1135,7 +1135,17 @@ fn install_object(vm: &mut Vm) {
+             let so = vm.to_object(src)?;
+             // Copy every enumerable own key (string and symbol), invoking
+             // getters on the source and setters on the target. Proxy-aware.
+-            for k in vm.enumerable_own_keys_dyn(&so)? {
++            // A plain source's keys are its shape's plan, read in place.
++            let plan = vm.plain_enumerable_keys(&so);
++            let listed;
++            let keys: &[PropertyKey] = match &plan {
++                Some(plan) => plan,
++                None => {
++                    listed = vm.enumerable_own_keys_dyn(&so)?;
++                    &listed
++                }
++            };
++            for k in keys {
+                 // Object.assign uses Set(target, key, value, true): a failed
+                 // write (read-only / non-extensible target) throws a TypeError.
+                 match k {
+@@ -1144,13 +1154,13 @@ fn install_object(vm: &mut Vm) {
+                     // computed-key paths: one probe of a plain source, and
+                     // the cached shape step for a key the target gains.
+                     PropertyKey::Str(name) => {
+-                        let name = Value::String(name);
++                        let name = Value::String(name.clone());
+                         let val = vm.elem_get(&Value::Object(so), &name)?;
+                         vm.elem_set(&Value::Object(target), &name, val, true)?;
+                     }
+                     PropertyKey::Sym(_) => {
+-                        let val = vm.get_prop(&Value::Object(so), &k)?;
+-                        vm.set_prop_strict(&Value::Object(target), &k, val)?;
++                        let val = vm.get_prop(&Value::Object(so), k)?;
++                        vm.set_prop_strict(&Value::Object(target), k, val)?;
+                     }
+                 }
+             }
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 4e47eaf..4c47604 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -4894,7 +4894,7 @@ impl Vm {
+             }
+         }
+         // Wire the body's upvalues to the caller frame's live cells.
+-        let mut upvalues: Vec<Rc<RefCell<Value>>> = Vec::new();
++        let mut upvalues = crate::value::Upvalues::new();
+         for uv in &compiled.proto.upvalues {
+             let idx = match *uv {
+                 UpvalueSource::ParentCell(i) => i as usize,
+@@ -5704,7 +5704,7 @@ impl Vm {
+             Const::Func(p) => p.clone(),
+             _ => return Err(self.throw_type("internal: bad closure const")),
+         };
+-        let upvalues = proto
++        let upvalues: crate::value::Upvalues = proto
+             .upvalues()
+             .iter()
+             .map(|src| match src {
+@@ -6017,6 +6017,15 @@ impl Vm {
+     pub(crate) fn object_spread(&mut self, target: &Value, src: &Value) -> Result<(), Value> {
+         if let Value::Object(t) = target {
+             if let Value::Object(s) = src {
++                // An ordinary source whose keys are its shape's plan: the
++                // plan is the key list (shared, not copied into a new one).
++                if let Some(plan) = self.plain_enumerable_keys(s) {
++                    for k in plan.iter() {
++                        let val = self.get_prop(src, k)?;
++                        t.borrow_mut().own_insert(k.clone(), Property::data(val));
++                    }
++                    return Ok(());
++                }
+                 for k in self.enumerable_own_keys_dyn(s)? {
+                     let val = self.get_prop(src, &k)?;
+                     t.borrow_mut().own_insert(k, Property::data(val));
+@@ -10736,8 +10745,9 @@ impl Vm {
+     pub fn make_closure(
+         &self,
+         proto: impl Into<crate::codecache::FuncRef>,
+-        upvalues: Vec<Rc<RefCell<Value>>>,
++        upvalues: impl Into<crate::value::Upvalues>,
+     ) -> JsObject {
++        let upvalues = upvalues.into();
+         let proto: crate::codecache::FuncRef = proto.into();
+         let kind = proto.kind();
+         // `num_params` already holds ExpectedArgumentCount (leading params before
+diff --git a/crates/chidori-js/src/gc.rs b/crates/chidori-js/src/gc.rs
+index 381f5d8..e65126a 100644
+--- a/crates/chidori-js/src/gc.rs
++++ b/crates/chidori-js/src/gc.rs
+@@ -1459,7 +1459,7 @@ impl Trace for BytecodeFunction {
+             captured_with,
+             captured_priv_env: _,
+         } = self;
+-        upvalues.trace(t);
++        upvalues.as_slice().trace(t);
+         home_object.trace(t);
+         captured_with.trace(t);
+     }
+diff --git a/crates/chidori-js/src/ic.rs b/crates/chidori-js/src/ic.rs
+index 1525d44..e9e8627 100644
+--- a/crates/chidori-js/src/ic.rs
++++ b/crates/chidori-js/src/ic.rs
+@@ -637,6 +637,10 @@ pub(crate) struct KeyedAdd {
+ /// enough that one write in five took that path.
+ const KEYED_ADDS: usize = 1024;
+ 
++/// The prototype chain an add plan checked: at most [`IC_MAX_DEPTH`]
++/// objects, held in place.
++type AddChain = smallvec::SmallVec<[JsObject; IC_MAX_DEPTH]>;
++
+ /// The table index for a write of `key` to an object at `shape`: the shape's
+ /// number ([`crate::shape::Shape::id`], not its address, so the spread does
+ /// not depend on the allocator) mixed with the key's length and its first
+@@ -1126,7 +1130,7 @@ impl Vm {
+         o: &JsObject,
+         key: &PropertyKey,
+         ic: Option<&IcEntry>,
+-    ) -> Option<(Rc<crate::shape::Shape>, Vec<JsObject>)> {
++    ) -> Option<(Rc<crate::shape::Shape>, AddChain)> {
+         let plain = match key {
+             PropertyKey::Str(name) => plain_key(name),
+             PropertyKey::Sym(_) => false,
+@@ -1145,7 +1149,7 @@ impl Vm {
+             }
+             (from, b.proto)
+         };
+-        let mut chain = Vec::new();
++        let mut chain = AddChain::new();
+         while let Some(c) = cur {
+             let next = {
+                 let b = c.borrow();
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 8979fde..948f558 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -2170,7 +2170,7 @@ impl<'a> Decoder<'a> {
+                 img.proto.path, img.proto.unit
+             ))
+         })?;
+-        let mut upvalues = Vec::with_capacity(img.upvalues.len());
++        let mut upvalues = crate::value::Upvalues::with_capacity(img.upvalues.len());
+         for c in &img.upvalues {
+             upvalues.push(self.cell(c)?);
+         }
+diff --git a/crates/chidori-js/src/kernel.rs b/crates/chidori-js/src/kernel.rs
+index 0ce34bc..a50d115 100644
+--- a/crates/chidori-js/src/kernel.rs
++++ b/crates/chidori-js/src/kernel.rs
+@@ -320,14 +320,22 @@ pub fn kernelize_function(
+ /// `u32::MAX` sentinels ("no finally", "no delegation return") are filtered.
+ /// This must cover EVERY variant carrying a code index — a missed one would
+ /// let the pass treat a jumped-into loop as single-entry.
+-fn op_targets(op: &Op) -> Vec<u32> {
+-    let mut out = Vec::new();
+-    op_targets_into(op, &mut out);
++/// An op has at most two (a `try`'s catch and finally), so they are held in
++/// place.
++fn op_targets(op: &Op) -> smallvec::SmallVec<[u32; 2]> {
++    let mut out = smallvec::SmallVec::new();
++    op_targets_each(op, |t| out.push(t));
+     out
+ }
+ 
+ /// [`op_targets`], appended to `out` (no allocation of its own).
+ pub(crate) fn op_targets_into(op: &Op, out: &mut Vec<u32>) {
++    op_targets_each(op, |t| out.push(t));
++}
++
++/// [`op_targets`], each passed to `f`.
++#[inline]
++fn op_targets_each(op: &Op, mut f: impl FnMut(u32)) {
+     match op {
+         Op::Jump(t)
+         | Op::JumpIfTrue(t)
+@@ -336,23 +344,23 @@ pub(crate) fn op_targets_into(op: &Op, out: &mut Vec<u32>) {
+         | Op::JumpIfFalsyPeek(t)
+         | Op::JumpIfTruthyPeek(t)
+         | Op::JumpIfNullishPeek(t)
+-        | Op::JumpIfNullishDropUnder(t) => out.push(*t),
++        | Op::JumpIfNullishDropUnder(t) => f(*t),
+         Op::CmpBranchFalse { target, .. }
+         | Op::CmpBranchTrue { target, .. }
+         | Op::CmpLocalConstBranchFalse { target, .. }
+         | Op::CmpLocalConstBranchTrue { target, .. }
+         | Op::CmpCellConstBranchFalse { target, .. }
+         | Op::CmpCellConstBranchTrue { target, .. }
+-        | Op::CompletionJump { target, .. } => out.push(*target),
++        | Op::CompletionJump { target, .. } => f(*target),
+         Op::PushTryHandler { catch, finally } => {
+             if *catch != u32::MAX {
+-                out.push(*catch);
++                f(*catch);
+             }
+             if *finally != u32::MAX {
+-                out.push(*finally);
++                f(*finally);
+             }
+         }
+-        Op::MarkDelegationHandler(t) if *t != u32::MAX => out.push(*t),
++        Op::MarkDelegationHandler(t) if *t != u32::MAX => f(*t),
+         _ => {}
+     }
+ }
+diff --git a/crates/chidori-js/src/module.rs b/crates/chidori-js/src/module.rs
+index 644d5d2..7353aa9 100644
+--- a/crates/chidori-js/src/module.rs
++++ b/crates/chidori-js/src/module.rs
+@@ -656,7 +656,7 @@ impl Vm {
+         };
+         let bf = Rc::new(BytecodeFunction {
+             proto: proto.into(),
+-            upvalues: Vec::new(),
++            upvalues: crate::value::Upvalues::new(),
+             home_object: None,
+             is_class_ctor: false,
+             captured_with: Vec::new(),
+diff --git a/crates/chidori-js/src/regexp.rs b/crates/chidori-js/src/regexp.rs
+index 8e470e8..ad7e156 100644
+--- a/crates/chidori-js/src/regexp.rs
++++ b/crates/chidori-js/src/regexp.rs
+@@ -1585,7 +1585,9 @@ impl Regex {
+         };
+         // One capture buffer for the whole search, cleared per start
+         // position (a failed attempt may leave captures behind).
+-        let mut caps: Caps = vec![None; self.group_count + 1];
++        // Made at the first attempt: a search the first-unit scan ends
++        // early allocates nothing.
++        let mut caps: Caps = Vec::new();
+         // A search (not a sticky match, which is tried at `start` only)
+         // for a pattern whose matches all begin with one of a known set of
+         // ASCII code units starts attempts only where one of them is.
+@@ -1602,7 +1604,11 @@ impl Regex {
+             if at > input.len() {
+                 return Ok(None);
+             }
+-            caps.fill(None);
++            if caps.is_empty() {
++                caps = vec![None; self.group_count + 1];
++            } else {
++                caps.fill(None);
++            }
+             let attempt = ctx.match_node(&self.root, at, &mut caps, &|pos, _caps| Some(pos));
+             // A blown budget poisons the whole attempt, whichever way it came
+             // out: a `None` may be a match we never got to, and a `Some` may
+@@ -2636,7 +2642,9 @@ impl Vm {
+             }
+         };
+         let hidden = |value: Value| PropertyKind::Data { value };
+-        let slots = vec![
++        // A dead RegExp's buffer when one is at hand.
++        let mut slots = crate::value::spare_slots(4);
++        slots.extend([
+             // Hidden brand marker.
+             hidden(Value::Bool(true)),
+             // Internal source/flags strings used by exec to re-parse per call.
+@@ -2644,7 +2652,7 @@ impl Vm {
+             hidden(Value::str(flags)),
+             // The writable lastIndex data property.
+             hidden(Value::Number(0.0)),
+-        ];
++        ]);
+         let o = self.alloc(ObjectData::new_shaped_with(
+             Some(self.realm.regexp_proto),
+             shape,
+diff --git a/crates/chidori-js/src/value.rs b/crates/chidori-js/src/value.rs
+index 82e13ca..d51042d 100644
+--- a/crates/chidori-js/src/value.rs
++++ b/crates/chidori-js/src/value.rs
+@@ -205,6 +205,32 @@ fn inline_repr(s: &str) -> Option<Repr> {
+     }
+ }
+ 
++/// The inline representation of WELL-FORMED UTF-16 `units`, encoded with no
++/// intermediate `String`; `None` when the UTF-8 encoding is longer than
++/// [`INLINE_CAP`] bytes.
++fn inline_from_units(units: &[u16]) -> Option<Repr> {
++    let mut buf = [0u8; INLINE_CAP];
++    let mut len = 0;
++    for c in char::decode_utf16(units.iter().copied()) {
++        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
++        let end = len + c.len_utf8();
++        if end > INLINE_CAP {
++            return None;
++        }
++        c.encode_utf8(&mut buf[len..end]);
++        len = end;
++    }
++    let ascii = if buf[..len].is_ascii() {
++        INLINE_ASCII
++    } else {
++        0
++    };
++    Some(Repr::Inline {
++        meta: len as u8 | ascii,
++        buf,
++    })
++}
++
+ /// Zero-allocation assembly of a short well-formed string from well-formed
+ /// PIECES — a flat string's bytes, ASCII digits — straight into the inline
+ /// representation. Nothing is re-validated piece by piece (the pieces are
+@@ -464,6 +490,14 @@ impl JsString {
+     /// Takes the `Utf8` arm when the result is well-formed.
+     pub fn from_code_units(units: &[u16]) -> Self {
+         if crate::wtf8::is_well_formed(units) {
++            // A short result (`s[i]`, `charAt`, a few units) is encoded
++            // straight into the inline representation: no `String` to
++            // allocate and free on the way.
++            if units.len() <= INLINE_CAP {
++                if let Some(r) = inline_from_units(units) {
++                    return JsString(r);
++                }
++            }
+             // Well-formed ⇒ `from_utf16` cannot fail. The unit count is the
+             // input length — record it rather than rediscovering it later
+             // (inline strings recount on demand: ≤14 bytes).
+@@ -4188,13 +4222,22 @@ pub enum NativeKind {
+     FunctionCall,
+ }
+ 
++/// How many captured cells a closure holds without a buffer of their own:
++/// most closures capture one or two bindings.
++pub const UPVALUES_INLINE: usize = 2;
++
++/// A closure's captured cells (see [`BytecodeFunction::upvalues`]).
++pub type Upvalues = smallvec::SmallVec<[Rc<RefCell<Value>>; UPVALUES_INLINE]>;
++
+ #[derive(Clone)]
+ pub struct BytecodeFunction {
+     /// The compiled function. One read from the on-disk cache is decoded the
+     /// first time anything looks inside it, normally its first call.
+     pub proto: crate::codecache::ProtoCell,
+-    /// Captured variables (closure environment), one cell per upvalue descriptor.
+-    pub upvalues: Vec<Rc<RefCell<Value>>>,
++    /// Captured variables (closure environment), one cell per upvalue
++    /// descriptor. Up to [`UPVALUES_INLINE`] are held in place, in the
++    /// function's own allocation.
++    pub upvalues: Upvalues,
+     /// For methods: the object the method was defined on (used by `super`).
+     pub home_object: Option<JsObject>,
+     /// For class constructors only.
+diff --git a/crates/chidori-js/src/vm.rs b/crates/chidori-js/src/vm.rs
+index 3054840..0b7f92c 100644
+--- a/crates/chidori-js/src/vm.rs
++++ b/crates/chidori-js/src/vm.rs
+@@ -717,7 +717,7 @@ impl Vm {
+                     crate::bytecode::FuncKind::Normal,
+                 ))
+                 .into(),
+-                upvalues: Vec::new(),
++                upvalues: crate::value::Upvalues::new(),
+                 home_object: None,
+                 is_class_ctor: false,
+                 captured_with: Vec::new(),
+@@ -2433,6 +2433,18 @@ impl Vm {
+         self.enumerable_own_keys_excluding(o, &[])
+     }
+ 
++    /// The enumerable own keys of an ordinary object whose properties are
++    /// all enumerable and whose shape has a key plan: exactly the plan's
++    /// keys, in its order (as in `enumerable_own_string_keys`). `None` for
++    /// every other object.
++    pub(crate) fn plain_enumerable_keys(&self, o: &JsObject) -> Option<Rc<[PropertyKey]>> {
++        let b = o.borrow();
++        if !matches!(b.internal, Internal::Ordinary) || !b.all_own_enumerable() {
++            return None;
++        }
++        b.own_shape()?.forin_plan().cloned()
++    }
++
+     /// Own enumerable keys, skipping `excluded` BEFORE any per-key descriptor
+     /// access (CopyDataProperties: a proxy source must not observe a
+     /// [[GetOwnProperty]] for an excluded key).
+@@ -2441,20 +2453,12 @@ impl Vm {
+         o: &JsObject,
+         excluded: &[PropertyKey],
+     ) -> Result<Vec<PropertyKey>, Value> {
+-        {
+-            // As in `enumerable_own_string_keys`: an ordinary object with
+-            // every property enumerable and a key plan has exactly the
+-            // plan's keys, in its order.
+-            let b = o.borrow();
+-            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
+-                if let Some(plan) = b.own_shape().and_then(|s| s.forin_plan()) {
+-                    return Ok(plan
+-                        .iter()
+-                        .filter(|k| !excluded.contains(k))
+-                        .cloned()
+-                        .collect());
+-                }
+-            }
++        if let Some(plan) = self.plain_enumerable_keys(o) {
++            return Ok(plan
++                .iter()
++                .filter(|k| !excluded.contains(k))
++                .cloned()
++                .collect());
+         }
+         let keys = self.own_property_keys(o)?;
+         let is_proxy = matches!(o.borrow().internal, Internal::Proxy(_));
+diff --git a/crates/chidori-js/tests/alloc_paths.rs b/crates/chidori-js/tests/alloc_paths.rs
+new file mode 100644
+index 0000000..d4345d8
+--- /dev/null
++++ b/crates/chidori-js/tests/alloc_paths.rs
+@@ -0,0 +1,177 @@
++//! Behaviour of the paths that were changed to allocate less: short strings
++//! built from code units, closures holding their captured cells in place,
++//! object spread and `Object.assign` reading a plain source's keys from its
++//! shape, regular expressions that make their capture buffer at the first
++//! attempt.
++
++use chidori_js::Engine;
++
++fn run(src: &str) -> String {
++    let mut e = Engine::new();
++    match e.eval(src) {
++        Ok(v) => e.vm.to_string_lossy(&v),
++        Err(err) => format!("ERR: {err}"),
++    }
++}
++
++/// The same, collecting after every few allocations (a missing root shows
++/// as a wrong answer or a debug assertion).
++fn run_stressed(src: &str) -> String {
++    let mut e = Engine::new();
++    e.vm.set_gc_stress(3);
++    match e.eval(src) {
++        Ok(v) => e.vm.to_string_lossy(&v),
++        Err(err) => format!("ERR: {err}"),
++    }
++}
++
++#[test]
++fn short_strings_from_code_units() {
++    // Indexing, charAt, fromCharCode and split give strings equal to
++    // literals, whatever their width in UTF-8.
++    assert_eq!(
++        run(
++            r#"const s = "aé日😀z"; [s[0] === "a", s[1] === "é", s[2] === "日",
++               s[3] + s[4] === "😀", s.charAt(5) === "z", s[1].length,
++               s[3].length, s[3].charCodeAt(0)].join()"#
++        ),
++        "true,true,true,true,true,1,1,55357"
++    );
++    // A lone surrogate stays a lone surrogate.
++    assert_eq!(
++        run(
++            r#"const t = "😀"[0]; [t.length, t.charCodeAt(0), t === "\uD83D",
++               t + "😀"[1] === "😀"].join()"#
++        ),
++        "1,55357,true,true"
++    );
++    // At and past the inline capacity (14 bytes of UTF-8), in both arms.
++    assert_eq!(
++        run(
++            r#"const a = String.fromCharCode(...Array.from({length: 14}, () => 97));
++               const b = String.fromCharCode(...Array.from({length: 15}, () => 97));
++               const c = String.fromCharCode(0x65e5, 0x672c, 0x8a9e, 0x65e5, 0x672c);
++               const d = String.fromCharCode(0x65e5, 0x672c, 0x8a9e, 0x65e5);
++               [a === "a".repeat(14), b === "a".repeat(15), c === "日本語日本",
++                d === "日本語日", c.length, d.length, String.fromCharCode() === ""].join()"#
++        ),
++        "true,true,true,true,5,4,true"
++    );
++    // Used as property keys, they find the same properties as literals.
++    assert_eq!(
++        run(r#"const o = {é: 1, 日本: 2, x: 3}; const k = "é日本x";
++               [o[k[0]], o[k[1] + k[2]], o[k[3]]].join()"#),
++        "1,2,3"
++    );
++}
++
++#[test]
++fn closures_capturing_few_and_many_cells() {
++    let src = r#"
++        function make(n) {
++          let a = 1, b = 2, c = 3, d = 4, e = 5;
++          const fs = [
++            () => 0,
++            () => a,
++            () => a + b,
++            () => a + b + c,
++            () => a + b + c + d + e,
++            (v) => { a = v; b = v; c = v; d = v; e = v; },
++          ];
++          return fs;
++        }
++        const out = [];
++        for (let i = 0; i < 50; i++) {
++          const fs = make(i);
++          // Allocate between creation and use.
++          const junk = Array.from({length: 20}, (_, j) => ({j}));
++          out.push([fs[0](), fs[1](), fs[2](), fs[3](), fs[4]()].join(":"));
++          fs[5](i);
++          out.push([fs[1](), fs[2](), fs[3](), fs[4]()].join(":") + junk.length);
++        }
++        out.slice(0, 2).concat(out.slice(-2)).join(" ")
++    "#;
++    let want = "0:1:3:6:15 0:0:0:020 0:1:3:6:15 49:98:147:24520";
++    assert_eq!(run(src), want);
++    assert_eq!(run_stressed(src), want);
++    // Nested closures reach a grandparent's cells through upvalues.
++    let nested = r#"
++        function outer() {
++          let x = 1, y = 2, z = 3;
++          return function mid() {
++            let w = 4;
++            return () => { x++; return x + y + z + w; };
++          };
++        }
++        const f = outer()();
++        [f(), f(), f()].join()
++    "#;
++    assert_eq!(run(nested), "11,12,13");
++    assert_eq!(run_stressed(nested), "11,12,13");
++}
++
++#[test]
++fn spread_and_assign_of_plain_and_other_sources() {
++    // Plain sources (keys from the shape) and the general cases (index
++    // keys, symbols, getters, non-enumerable properties) agree.
++    let src = r#"
++        const sym = Symbol("s");
++        const plain = {a: 1, b: 2, c: 3};
++        const withIdx = {a: 1, 0: "z", b: 2};
++        const withSym = {a: 1, [sym]: 2};
++        const hidden = Object.defineProperty({a: 1}, "h", {value: 9, enumerable: false});
++        const getters = {a: 1, get b() { return this.a + 10; }};
++        const r = [];
++        for (const s of [plain, withIdx, withSym, hidden, getters]) {
++          const x = {...s};
++          const y = Object.assign({}, s);
++          r.push(JSON.stringify(x) + "|" + JSON.stringify(y) + "|" +
++                 (x[sym] === s[sym]) + (y[sym] === s[sym]));
++        }
++        r.join(" ")
++    "#;
++    assert_eq!(
++        run(src),
++        r#"{"a":1,"b":2,"c":3}|{"a":1,"b":2,"c":3}|truetrue {"0":"z","a":1,"b":2}|{"0":"z","a":1,"b":2}|truetrue {"a":1}|{"a":1}|truetrue {"a":1}|{"a":1}|truetrue {"a":1,"b":11}|{"a":1,"b":11}|truetrue"#
++    );
++    // A getter that deletes or adds keys on its own object: keys are those
++    // the source had when the copy began, as before.
++    let mutate = r#"
++        const s = {a: 1, get b() { delete this.c; this.d = 4; return 2; }, c: 3};
++        const t = {a: 1, get b() { delete this.c; this.d = 4; return 2; }, c: 3};
++        const x = {...s};
++        const y = Object.assign({}, t);
++        JSON.stringify(x) + " " + JSON.stringify(y) + " " + Object.keys(s).join()
++    "#;
++    assert_eq!(run(mutate), r#"{"a":1,"b":2} {"a":1,"b":2} a,b,d"#);
++    // Assigning into a target with a setter.
++    assert_eq!(
++        run(r#"const log = [];
++               const t = {set a(v) { log.push(v); }};
++               Object.assign(t, {a: 1}, {a: 2, b: 3});
++               log.join() + " " + t.b"#),
++        "1,2 3"
++    );
++}
++
++#[test]
++fn regexp_searches_with_and_without_matches() {
++    assert_eq!(
++        run(r#"const r = [];
++               for (const s of ["", "xyz", "xxab12", "ab", "zzzab9ab8"]) {
++                 const m = /a(b)(\d)?/.exec(s);
++                 r.push(m ? m.index + ":" + m.join("/") : "-");
++                 r.push(s.replace(/b(\d)/g, "[$1]"));
++               }
++               r.join(" ")"#),
++        "-  - xyz 2:ab1/b/1 xxa[1]2 0:ab/b/ ab 3:ab9/b/9 zzza[9]a[8]"
++    );
++    // A global search that fails, then one that matches, on the same object.
++    assert_eq!(
++        run(
++            r#"const re = /(\d+)/g; const a = re.exec("abc"); re.lastIndex = 0;
++               const b = re.exec("a12b"); String(a) + " " + b.join() + " " + re.lastIndex"#
++        ),
++        "null 12,12 3"
++    );
++}
+-- 
+2.43.0
+

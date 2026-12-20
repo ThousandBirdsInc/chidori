@@ -1,0 +1,159 @@
+From 99005e1e7c30462fd340a6ee068a54647512ebd6 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 09:09:15 +0000
+Subject: [PATCH] image: refuse an image whose code differs from the code
+ restoring it
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+A VM image addresses each compiled unit by key and checks a digest of it,
+but the digest covered only counts — code length, locals, cells, params,
+constants — not the instructions, and the runtime keys a module by its
+path. Restored frames hold locals by slot and resume by instruction
+index, so an imported module edited between pause and resume
+(edit-and-resume) that kept every count but moved a local to another
+slot restored silently into the new code: `let a, b` edited to
+`let b, a` resumed with a and b swapped (output "Q,P,yes" where
+re-execution gives "P,Q,yes"). The same held for an image written by a
+different engine build.
+
+The unit digest now also covers the engine build id and each function's
+instructions, so either case is refused and the run resumes by replay.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/src/image.rs               | 24 +++++++-
+ crates/chidori/src/runtime/mainline_image.rs | 64 ++++++++++++++++++++
+ 2 files changed, 85 insertions(+), 3 deletions(-)
+
+diff --git a/crates/chidori-js/src/image.rs b/crates/chidori-js/src/image.rs
+index 948f558..5056748 100644
+--- a/crates/chidori-js/src/image.rs
++++ b/crates/chidori-js/src/image.rs
+@@ -141,6 +141,16 @@ impl Fnv {
+     }
+ }
+ 
++impl std::io::Write for Fnv {
++    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
++        Fnv::write(self, bytes);
++        Ok(bytes.len())
++    }
++    fn flush(&mut self) -> std::io::Result<()> {
++        Ok(())
++    }
++}
++
+ // ---------------------------------------------------------------------------
+ // Compilation units
+ // ---------------------------------------------------------------------------
+@@ -201,11 +211,16 @@ fn resolve_proto(root: &Rc<FuncProto>, path: &[u32]) -> Option<Rc<FuncProto>> {
+     Some(cur)
+ }
+ 
+-/// Structural digest of a unit's proto tree — op counts, const shapes, cell
+-/// and upvalue counts. Two compilations of the same source agree; a compiler
+-/// change or a different source does not.
++/// Digest of a unit's proto tree — the engine build, then each function's
++/// instructions, constants, and cell and upvalue counts. Two compilations of
++/// the same source by the same build agree. Anything else must not: a frame
++/// in the image names its resume point by instruction index and its locals
++/// by slot, so an edit that keeps every count but moves a local to another
++/// slot (or another build's compiler) would otherwise resume the old state
++/// in the new code.
+ fn unit_digest(root: &Rc<FuncProto>) -> u64 {
+     let mut h = Fnv::new();
++    h.str(env!("CHIDORI_JS_BUILD_ID"));
+     let mut stack = vec![root.clone()];
+     let mut seen: HashSet<usize> = HashSet::new();
+     while let Some(proto) = stack.pop() {
+@@ -214,6 +229,9 @@ fn unit_digest(root: &Rc<FuncProto>) -> u64 {
+         }
+         h.str(&proto.name);
+         h.u64(proto.code.len() as u64);
++        // Writing into the hasher cannot fail; an op that does not encode
++        // (none does) leaves only a shorter digest.
++        let _ = bincode::serialize_into(&mut h, &proto.code);
+         h.u32(proto.num_locals);
+         h.u32(proto.num_cells);
+         h.u32(proto.num_params);
+diff --git a/crates/chidori/src/runtime/mainline_image.rs b/crates/chidori/src/runtime/mainline_image.rs
+index 14aae91..a689929 100644
+--- a/crates/chidori/src/runtime/mainline_image.rs
++++ b/crates/chidori/src/runtime/mainline_image.rs
+@@ -555,6 +555,70 @@ mod tests {
+         let _ = std::fs::remove_dir_all(dir);
+     }
+ 
++    /// An image holds the state of the code that took it: a frame's locals by
++    /// slot and its resume point by instruction. An imported module edited
++    /// between pause and resume (edit-and-resume) can keep every count the
++    /// unit digest looked at while moving its locals to other slots, so the
++    /// image must be refused and the run re-executed, exactly as with the
++    /// flag off.
++    #[test]
++    fn an_edited_import_is_not_restored_from_an_image() {
++        let _flag = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
++        let agent = r#"
++            import { ask } from "./helper.ts";
++            export async function agent(input, chidori) {
++                return await ask(input, chidori);
++            }
++        "#;
++        let before = r#"
++            export async function ask(input, chidori) {
++                let a, b;
++                b = input.q;
++                a = input.p;
++                const answer = await chidori.input("Approve?");
++                return [a, b, answer].join(",");
++            }
++        "#;
++        // Same names, constants and length; `a` and `b` trade slots.
++        let after = before.replace("let a, b;", "let b, a;");
++
++        let run = |flag_on: bool, dir: &Path| -> RunResult {
++            let _flag = if flag_on {
++                FlagGuard::on()
++            } else {
++                FlagGuard::off()
++            };
++            std::fs::create_dir_all(dir).unwrap();
++            let base = dir.join("runs");
++            let path = dir.join("agent.ts");
++            std::fs::write(&path, agent).unwrap();
++            std::fs::write(dir.join("helper.ts"), before).unwrap();
++            let input = serde_json::json!({ "p": "P", "q": "Q" });
++            let paused = engine(dir, &base).run_pausable(&path, &input).unwrap();
++            let pending = paused.paused.clone().expect("the agent pauses on input()");
++            std::fs::write(dir.join("helper.ts"), &after).unwrap();
++            let mut log = paused.call_log.clone().into_records();
++            log.push(delivery(pending.seq, &pending.prompt, "yes"));
++            engine(dir, &base)
++                .run_replay_pausable_with_host_promises_and_vfs_preserving_run_id(
++                    &path,
++                    &input,
++                    log,
++                    Vec::new(),
++                    crate::runtime::vfs::Vfs::new(),
++                    paused.run_id.clone(),
++                )
++                .unwrap()
++        };
++
++        let dir = scratch("mainline-image-edited-import");
++        let imaged = run(true, &dir.join("imaged"));
++        let replayed = run(false, &dir.join("replayed"));
++        assert_eq!(replayed.output, serde_json::json!("P,Q,yes"));
++        assert_eq!(imaged.output, replayed.output);
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
+     /// Flag off is the default, and the default must be the old path exactly:
+     /// no image written, no image read, and the pause still unwinds.
+     #[test]
+-- 
+2.43.0
+
