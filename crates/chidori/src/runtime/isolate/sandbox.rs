@@ -76,11 +76,19 @@ impl SandboxOutcome {
 ///
 /// Sound only when the caller *is* the dedicated worker process, since each layer
 /// mutates the current process irreversibly.
-pub fn apply() -> SandboxOutcome {
+///
+/// On Linux the network namespace and Landlock bind only the calling thread.
+/// `confine_other_threads` runs after they are in place on this thread and
+/// before the seccomp filter (which denies `unshare`): it must apply
+/// [`apply_thread_layers`] on every other thread of the process, or code that
+/// takes over one of those threads is outside both. The seccomp filter itself
+/// is synchronized onto every thread.
+#[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
+pub fn apply(confine_other_threads: impl FnOnce()) -> SandboxOutcome {
     let mut outcome = SandboxOutcome::default();
 
     #[cfg(target_os = "linux")]
-    apply_linux(&mut outcome);
+    apply_linux(&mut outcome, confine_other_threads);
     #[cfg(target_os = "macos")]
     apply_macos(&mut outcome);
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -95,7 +103,7 @@ pub fn apply() -> SandboxOutcome {
 /// network namespace + Landlock first (they need `unshare` / `landlock_*`, which
 /// seccomp then denies), and the seccomp denylist last.
 #[cfg(target_os = "linux")]
-fn apply_linux(outcome: &mut SandboxOutcome) {
+fn apply_linux(outcome: &mut SandboxOutcome, confine_other_threads: impl FnOnce()) {
     match apply_network_namespace() {
         Ok(()) => outcome.network_isolated = true,
         Err(e) => outcome
@@ -109,9 +117,23 @@ fn apply_linux(outcome: &mut SandboxOutcome) {
             .push("landlock not enforced: no kernel support".to_string()),
         Err(e) => outcome.notes.push(format!("landlock not enforced: {e}")),
     }
+    confine_other_threads();
     match install_seccomp() {
         Ok(()) => outcome.seccomp_applied = true,
         Err(e) => outcome.notes.push(format!("seccomp not applied: {e}")),
+    }
+}
+
+/// The per-thread layers — network namespace and Landlock — for a thread of
+/// the worker other than the one that called [`apply`]. Best-effort and
+/// silent: they succeed or fail here as they did on that thread, which
+/// recorded the outcome. A no-op off Linux, where every layer is
+/// process-wide.
+pub fn apply_thread_layers() {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = apply_network_namespace();
+        let _ = apply_landlock_readonly();
     }
 }
 
@@ -160,8 +182,11 @@ fn apply_landlock_readonly() -> Result<bool, String> {
     Ok(!matches!(status.ruleset, RulesetStatus::NotEnforced))
 }
 
-/// Install the worker's seccomp filter on the current thread; every thread or
-/// child it later spawns inherits it. Returns `Ok(())` on success, or a
+/// Install the worker's seccomp filter on every thread of the process
+/// (`SECCOMP_FILTER_FLAG_TSYNC`): a filter on the calling thread alone would
+/// leave the thread that spawned it — parked, but in the same address space —
+/// free to make every denied call. Every thread or child spawned later
+/// inherits it. Returns `Ok(())` on success, or a
 /// human-readable reason it could not be applied (a denied/absent `seccomp`
 /// syscall, an unsupported arch, …) so the caller can decide between degrading
 /// and failing closed.
@@ -187,8 +212,9 @@ pub fn install_seccomp() -> Result<(), String> {
     let program: BpfProgram = filter
         .try_into()
         .map_err(|e| format!("seccomp: compiling filter: {e}"))?;
-    // `apply_filter` sets `PR_SET_NO_NEW_PRIVS` first, so this works unprivileged.
-    seccompiler::apply_filter(&program).map_err(|e| format!("seccomp: applying filter: {e}"))?;
+    // `PR_SET_NO_NEW_PRIVS` is set first, so this works unprivileged.
+    seccompiler::apply_filter_all_threads(&program)
+        .map_err(|e| format!("seccomp: applying filter: {e}"))?;
     Ok(())
 }
 

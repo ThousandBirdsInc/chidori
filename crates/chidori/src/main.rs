@@ -763,13 +763,17 @@ fn main() {
     // The isolate worker speaks a binary frame protocol over stdout, so it must
     // short-circuit before any of the normal startup path can write there.
     if let Commands::RunWorker = cli.command {
-        std::process::exit(match on_js_stack(crate::runtime::isolate::worker::run) {
-            Ok(()) => 0,
-            Err(e) => {
-                eprintln!("isolate worker error: {e}");
-                1
-            }
-        });
+        // The thread that waits for the run is confined along with it (see
+        // `run_on_thread`).
+        std::process::exit(
+            match crate::runtime::isolate::worker::run_on_thread(scheduler::JS_THREAD_STACK_BYTES) {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("isolate worker error: {e}");
+                    1
+                }
+            },
+        );
     }
 
     // OS isolation is default-on for the CLI on platforms with a worker

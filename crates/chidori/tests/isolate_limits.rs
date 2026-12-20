@@ -164,6 +164,32 @@ fn seccomp_blocks_executable_memory() {
     }
 }
 
+/// Every thread of the worker is confined, including the one that spawned the
+/// run thread and waits for it: a seccomp filter or network namespace on the
+/// run thread alone leaves that thread, in the same address space, outside.
+#[cfg(target_os = "linux")]
+#[test]
+fn every_worker_thread_is_confined() {
+    let agent = write_agent(
+        "threads",
+        r#"
+        import { run } from "chidori:agent";
+        run(async () => ({}));
+        "#,
+    );
+    let out = run_isolated(&agent, &[("CHIDORI_ISOLATE_SELFTEST", "threads")]);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = fs::remove_dir_all(agent.parent().unwrap());
+    if stderr.contains("seccomp-unavailable") {
+        eprintln!("skipping: seccomp could not be applied in this environment");
+        return;
+    }
+    assert!(
+        stderr.contains("threads-confined"),
+        "a worker thread is outside the sandbox; stderr={stderr}"
+    );
+}
+
 #[test]
 fn filesystem_writes_are_blocked_when_confined() {
     // Probe a file create once the sandbox is in place. The OS filesystem-write
