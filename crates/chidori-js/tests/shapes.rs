@@ -747,3 +747,20 @@ fn copy_data_properties_rereads_each_descriptor() {
         "gopd a,get a,gopd b,get b,gopd a,get a,gopd b,get b"
     );
 }
+
+#[test]
+fn json_stringify_orders_index_keys_first() {
+    // SerializeJSONObject walks EnumerableOwnProperties, i.e.
+    // [[OwnPropertyKeys]] order: integer indices ascending, then strings in
+    // insertion order — not the order the keys were added.
+    assert_eq!(
+        run(r#"
+            const a = {length: 3}; a[0] = 1;
+            const b = {x: 1}; b[2] = 2; b[1] = 3;
+            const c = {length: 2}; Array.prototype.push.call(c, 'v');
+            [JSON.stringify(a), JSON.stringify(b), JSON.stringify(c),
+             JSON.stringify({nested: b})].join(' ')
+        "#),
+        r#"{"0":1,"length":3} {"1":3,"2":2,"x":1} {"2":"v","length":3} {"nested":{"1":3,"2":2,"x":1}}"#
+    );
+}

@@ -1801,7 +1801,10 @@ fn json_fast_value(
                         out.push(b']');
                         Some(true)
                     }
-                    Internal::Ordinary if !b.is_callable() => {
+                    // Storage order is insertion order; an integer-index
+                    // key must come first, ascending, so such an object
+                    // takes the generic walk.
+                    Internal::Ordinary if !b.is_callable() && !b.has_idx_keys() => {
                         out.push(b'{');
                         let mut first = true;
                         for (k, p) in b.own_iter() {
