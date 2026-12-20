@@ -5144,3 +5144,356 @@ fn lazy_prototype_vm_image_round_trip() {
         })]
     );
 }
+
+// ---------------------------------------------------------------------------
+// Shared closure slots: the closures over one function share their starting
+// `length`/`name`/`prototype` slots until one of them is changed. Each
+// closure must behave as if it had its own from the start.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn shared_closure_slots_reads() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F(a, b, c = 1, ...r) {}; }
+        function mkArrow() { return (x, y) => x; }
+        function mkMethod() { return { m(a) {} }.m; }
+        function mkAsync() { return async function af(a, b, c) {}; }
+        function mkGetter() { return Object.getOwnPropertyDescriptor({ get g() { return 1; } }, "g").get; }
+        var a = mk(), b = mk();
+        check("length", a.length === 2 && b.length === 2);
+        check("name", a.name === "F" && b.name === "F");
+        check("distinct", a !== b && a.prototype !== b.prototype);
+        var desc = (f, k) => JSON.stringify(Object.getOwnPropertyDescriptor(f, k));
+        check("length-attrs", desc(a, "length") === '{"value":2,"writable":false,"enumerable":false,"configurable":true}');
+        check("name-attrs", desc(b, "name") === '{"value":"F","writable":false,"enumerable":false,"configurable":true}');
+        check("keys", JSON.stringify(Reflect.ownKeys(mk())) === '["length","name","prototype"]');
+        check("arrow-keys", JSON.stringify(Reflect.ownKeys(mkArrow())) === '["length","name"]');
+        check("arrow", mkArrow().length === 2 && mkArrow().name === "");
+        check("method", mkMethod().length === 1 && mkMethod().name === "m");
+        check("async", mkAsync().length === 3 && mkAsync().name === "af"
+            && JSON.stringify(Object.getOwnPropertyNames(mkAsync())) === '["length","name"]');
+        check("getter", mkGetter().name === "get g" && mkGetter().length === 0);
+        var long = function aVeryLongFunctionNameThatDoesNotFitInlineAnywhereAtAll(q) {};
+        var mkLong = () => function aVeryLongFunctionNameThatDoesNotFitInlineAnywhereAtAll(q) {};
+        check("long-name", mkLong().name === long.name && mkLong().name.length === 54);
+        check("in", "length" in mk() && "name" in mkArrow() && mk().hasOwnProperty("name"));
+        check("descs", JSON.stringify(Object.keys(Object.getOwnPropertyDescriptors(mk()))) === '["length","name","prototype"]');
+        check("tostring", mk().toString() === "function F(a, b, c = 1, ...r) {}");
+        check("bind", mk().bind(null, 1).length === 1 && mk().bind(null).name === "bound F");
+        check("bind-arrow", mkArrow().bind(null).name === "bound " && mkArrow().bind(null, 1, 2, 3).length === 0);
+        check("frozen", !Object.isFrozen(mk()) && Object.isExtensible(mk()));
+        check("not-enum", Object.keys(mk()).length === 0 && JSON.stringify(mk()) === undefined);
+        var forin = []; for (var k in mk()) forin.push(k);
+        check("for-in", forin.length === 0);
+        check("assign", JSON.stringify(Object.assign({}, mk())) === "{}");
+        check("spread", JSON.stringify({ ...mkArrow() }) === "{}");
+        var px = new Proxy(mk(), {});
+        check("proxy", px.length === 2 && px.name === "F"
+            && JSON.stringify(Reflect.ownKeys(px)) === '["length","name","prototype"]');
+        var seen = [];
+        var px2 = new Proxy(mk(), { getOwnPropertyDescriptor(t, k) { seen.push(k); return Reflect.getOwnPropertyDescriptor(t, k); } });
+        Object.getOwnPropertyDescriptors(px2);
+        check("proxy-gopd", seen.join() === "length,name,prototype");
+        check("sealed-check", !Object.isSealed(mkArrow()));
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn shared_closure_slots_writes_stay_per_closure() {
+    let out = lazy_proto_checks(
+        r#"
+        function mk() { return function F(a, b) {}; }
+        function mkArrow() { return (x) => x; }
+        // defineProperty on one closure leaves its siblings alone.
+        var a = mk(), b = mk(), c = mk();
+        Object.defineProperty(a, "name", { value: "renamed" });
+        check("define-name", a.name === "renamed" && b.name === "F" && mk().name === "F");
+        Object.defineProperty(b, "length", { value: 9, writable: true });
+        check("define-length", b.length === 9 && a.length === 2 && c.length === 2 && mk().length === 2);
+        b.length = 10;
+        check("writable-now", b.length === 10 && mk().length === 2);
+        var gd = Object.getOwnPropertyDescriptor(b, "length");
+        check("define-attrs", gd.writable === true && gd.enumerable === false && gd.configurable === true);
+        // Plain assignment to a non-writable property fails (strict: throws).
+        var d = mk();
+        d.name = "nope";
+        check("assign-ignored", d.name === "F");
+        var threw = false;
+        try { (function () { "use strict"; d.length = 5; })(); } catch (e) { threw = e instanceof TypeError; }
+        check("strict-throws", threw && d.length === 2);
+        // Delete, then re-add: the key moves to the end.
+        var e1 = mk(), e2 = mk();
+        check("delete", delete e1.name && !e1.hasOwnProperty("name"));
+        check("deleted-inherits", e1.name === "");
+        check("sibling-kept", e2.name === "F" && e2.hasOwnProperty("name"));
+        e1.name2 = 1;
+        Object.defineProperty(e1, "name", { value: "back", configurable: true });
+        check("readd-order", JSON.stringify(Reflect.ownKeys(e1)) === '["length","prototype","name2","name"]');
+        var e3 = mk();
+        check("delete-length", delete e3.length && e3.length === 0 && mk().length === 2);
+        check("keys-after-delete", JSON.stringify(Reflect.ownKeys(e3)) === '["name","prototype"]');
+        check("delete-absent", delete e2.nothing && JSON.stringify(Reflect.ownKeys(e2)) === '["length","name","prototype"]');
+        // Expando properties.
+        var f1 = mk(), f2 = mk();
+        f1.extra = 7; f1.more = 8;
+        check("expando", f1.extra === 7 && f2.extra === undefined && f1.length === 2 && f1.name === "F");
+        check("expando-keys", JSON.stringify(Reflect.ownKeys(f1)) === '["length","name","prototype","extra","more"]');
+        var a1 = mkArrow(); a1.x = 1;
+        check("arrow-expando", JSON.stringify(Reflect.ownKeys(a1)) === '["length","name","x"]' && mkArrow().x === undefined);
+        // prototype written before ever being read.
+        var g1 = mk(), g2 = mk();
+        g1.prototype = 5;
+        check("proto-write", g1.prototype === 5 && g2.prototype.constructor === g2 && mk().prototype !== g2.prototype);
+        // Freeze / seal / preventExtensions.
+        var h1 = mk(), h2 = mk();
+        Object.freeze(h1);
+        check("freeze", Object.isFrozen(h1) && !Object.isFrozen(h2) && h1.prototype.constructor === h1);
+        var hd = Object.getOwnPropertyDescriptor(h1, "name");
+        check("freeze-attrs", !hd.configurable && !hd.writable && hd.value === "F");
+        check("freeze-sibling", Object.getOwnPropertyDescriptor(h2, "name").configurable === true);
+        var s1 = mkArrow(); Object.seal(s1);
+        check("seal", Object.isSealed(s1) && !Object.isSealed(mkArrow()) && s1.length === 1);
+        var p1 = mk(); Object.preventExtensions(p1); p1.z = 1;
+        check("prevent-ext", p1.z === undefined && !Object.isExtensible(p1) && Object.isExtensible(mk()));
+        // Reflect.defineProperty / deleteProperty.
+        var r1 = mk();
+        check("reflect-define", Reflect.defineProperty(r1, "name", { value: "R" }) && r1.name === "R" && mk().name === "F");
+        check("reflect-delete", Reflect.deleteProperty(r1, "length") && !("length" in mk() === false) && mk().length === 2);
+        // Proxy traps that write through.
+        var t1 = mk();
+        var px = new Proxy(t1, {});
+        Object.defineProperty(px, "name", { value: "P" });
+        check("proxy-define", t1.name === "P" && mk().name === "F");
+        delete px.length;
+        check("proxy-delete", !t1.hasOwnProperty("length") && mk().hasOwnProperty("length"));
+        // Object.setPrototypeOf on a closure keeps its own slots.
+        var sp = mk(); Object.setPrototypeOf(sp, null);
+        check("setproto", sp.name === "F" && sp.length === 2 && Object.getPrototypeOf(mk()) === Function.prototype);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn shared_closure_slots_names_given_at_run_time() {
+    let out = lazy_proto_checks(
+        r#"
+        // SetFunctionName for anonymous functions, computed keys and symbols.
+        function mk() { return function () {}; }
+        function mkA() { return () => {}; }
+        check("anon", mk().name === "" && mkA().name === "");
+        var named = mk();
+        var obj = {};
+        var keys = ["alpha", "beta"];
+        for (var i = 0; i < keys.length; i++) obj[keys[i]] = (0, function () {});
+        var o2 = {};
+        for (var j = 0; j < 3; j++) { var k = "k" + j; o2 = { [k]: function () {}, [k + "a"]: () => 1 }; }
+        check("computed", o2.k2.name === "k2" && o2.k2a.name === "k2a");
+        var sym = Symbol("desc");
+        var o3 = { [sym]: function () {} };
+        check("symbol", o3[sym].name === "[desc]");
+        var fns = [];
+        for (var n = 0; n < 4; n++) fns.push({ ["f" + n]: () => n }["f" + n]);
+        check("loop-computed", fns.map(f => f.name).join() === "f0,f1,f2,f3");
+        var v1 = function () {}; let v2 = () => {}; const v3 = async () => {};
+        check("binding", v1.name === "v1" && v2.name === "v2" && v3.name === "v3");
+        var { d1 = function () {} } = {};
+        check("default", d1.name === "d1");
+        // Classes: static name / length members override.
+        function mkClass(n) {
+            return class C { static name() { return n; } };
+        }
+        check("class-static-name", typeof mkClass(1).name === "function" && mkClass(2).name() === 2);
+        class L { static length = 42; }
+        check("class-static-length", L.length === 42);
+        class M { constructor(a, b) {} }
+        check("class-length", M.length === 2 && M.name === "M");
+        var anonCls = (0, class {});
+        check("anon-class", anonCls.name === "");
+        var namedCls = class {};
+        check("named-class", namedCls.name === "namedCls");
+        // Methods of object literals made in a loop.
+        var ms = [];
+        for (var q = 0; q < 3; q++) ms.push({ meth(a, b) { return q; } });
+        check("methods", ms.every(o => o.meth.name === "meth" && o.meth.length === 2));
+        Object.defineProperty(ms[0].meth, "name", { value: "x" });
+        check("method-rename", ms[1].meth.name === "meth" && ms[0].meth.name === "x");
+        // Function.prototype.toString is unaffected by renames.
+        var ts = function tsf(a) { return a; };
+        Object.defineProperty(ts, "name", { value: "other" });
+        check("tostring-renamed", ts.toString() === "function tsf(a) { return a; }");
+        "#,
+    );
+    assert_eq!(out, "ok");
+}
+
+#[test]
+fn shared_closure_slots_survive_collection() {
+    let mut e = Engine::new();
+    e.eval(
+        r#"
+        var keep = [];
+        for (var i = 0; i < 3000; i++) {
+            var f = function Shared(a, b, c) {};
+            var g = (x) => x;
+            if (i % 7 === 0) keep.push(f, g);
+            if (i % 11 === 0) { f.tag = i; Object.defineProperty(g, "name", { value: "g" + i }); keep.push(f, g); }
+            var junk = { a: [i], b: function () {} };
+        }
+    "#,
+    )
+    .unwrap();
+    e.vm.collect_garbage();
+    let out = e
+        .eval(
+            r#"
+        var ok = true;
+        for (var j = 0; j < keep.length; j++) {
+            var f = keep[j];
+            if (f.name === "Shared") {
+                if (f.length !== 3 || JSON.stringify(Reflect.ownKeys(f).slice(0, 3)) !== '["length","name","prototype"]') ok = "a" + j;
+                if (f.prototype.constructor !== f) ok = "b" + j;
+            } else if (f.name === "g") {
+                if (f.length !== 1 || f.hasOwnProperty("prototype")) ok = "c" + j;
+            } else if (!/^g\d+$/.test(f.name)) ok = "d" + j;
+        }
+        ok
+    "#,
+        )
+        .unwrap();
+    assert_eq!(e.vm.to_string_lossy(&out), "true");
+    e.vm.collect_garbage();
+    let out = e
+        .eval("keep.filter(f => typeof f.tag === 'number').every(f => f.tag % 11 === 0 && f.name === 'Shared')")
+        .unwrap();
+    assert_eq!(e.vm.to_string_lossy(&out), "true");
+}
+
+#[test]
+fn shared_closure_slots_vm_image_round_trip() {
+    use chidori_js::replay::{DriveOutcome, ReplayRuntime};
+    use serde_json::{json, Value as Json};
+    let bundle = r#"
+        const made = [];
+        for (let i = 0; i < 4; i++) made.push(function Shared(a, b) {}, (x) => x);
+        Object.defineProperty(made[2], "name", { value: "renamed" });
+        made[4].extra = 1;
+        delete made[6].length;
+        async function main() {
+            await fetchValue("x");
+            report({
+                names: made.map(f => f.name),
+                lengths: made.map(f => f.length),
+                keys: made.map(f => Reflect.ownKeys(f).join()),
+                protos: made.filter((f, i) => i % 2 === 0).every(f => f.prototype.constructor === f),
+                fresh: [0, 1].map(() => function Shared(a, b) {}).every(f => f.name === "Shared" && f.length === 2),
+            });
+        }
+        main();
+    "#;
+    let effects = ["fetchValue", "report"];
+    let mut rt = ReplayRuntime::record(bundle, &effects);
+    rt.enable_imaging();
+    let mut first = |name: &str, _a: &Json| -> Option<Result<Json, String>> {
+        if name == "fetchValue" {
+            None
+        } else {
+            Some(Ok(json!(null)))
+        }
+    };
+    let op_id = match rt.drive(&mut first).unwrap() {
+        DriveOutcome::Suspended { op_id, .. } => op_id,
+        DriveOutcome::Completed => panic!("did not suspend"),
+    };
+    let journal = rt.journal_bytes();
+    let image = rt.to_image().expect("imageable");
+    drop(rt);
+    let mut rt2 = ReplayRuntime::from_image(&image, bundle, &journal, &effects).expect("restores");
+    let mut reported = Vec::new();
+    let mut second = |name: &str, args: &Json| -> Option<Result<Json, String>> {
+        if name == "report" {
+            reported.push(args[0].clone());
+        }
+        Some(Ok(json!(null)))
+    };
+    let outcome = rt2
+        .provide_and_drive(op_id, Ok(json!(1)), &mut second)
+        .unwrap();
+    assert!(matches!(outcome, DriveOutcome::Completed));
+    assert_eq!(
+        reported,
+        vec![json!({
+            "names": ["Shared", "", "renamed", "", "Shared", "", "Shared", ""],
+            "lengths": [2, 1, 2, 1, 2, 1, 0, 1],
+            "keys": [
+                "length,name,prototype", "length,name",
+                "length,name,prototype", "length,name",
+                "length,name,prototype,extra", "length,name",
+                "name,prototype", "length,name",
+            ],
+            "protos": true,
+            "fresh": true,
+        })]
+    );
+}
+
+#[test]
+fn shared_closure_slots_inline_cache_paths() {
+    let out = lazy_proto_checks(
+        r#"
+        // One read site sees many closures over the same function: the cache
+        // entry recorded for the first must answer for the rest, and for a
+        // closure whose slots became its own.
+        function mk(i) { return function F(a, b) { return i; }; }
+        function readAll(fs) {
+            var s = [];
+            for (var i = 0; i < fs.length; i++) s.push(fs[i].length + ":" + fs[i].name);
+            return s.join();
+        }
+        var fs = [];
+        for (var i = 0; i < 50; i++) fs.push(mk(i));
+        var want = fs.map(() => "2:F").join();
+        check("reads", readAll(fs) === want && readAll(fs) === want);
+        Object.defineProperty(fs[10], "name", { value: "ten" });
+        Object.defineProperty(fs[20], "length", { value: 7 });
+        fs[30].extra = 1;
+        var got = readAll(fs).split(",");
+        check("mixed", got[10] === "2:ten" && got[20] === "7:F" && got[30] === "2:F" && got[11] === "2:F");
+        // Inherited reads through a closure as a prototype-chain level.
+        var objs = fs.map(f => Object.create(f));
+        var inh = objs.map(o => o.name).join();
+        check("inherited", inh.split(",")[10] === "ten" && inh.split(",")[0] === "F");
+        // prototype reads through the same site.
+        var protos = fs.map(f => f.prototype);
+        check("protos", protos.every((p, i) => p.constructor === fs[i]) && new Set(protos).size === 50);
+        // Writes through one site: [[Set]] of the writable `prototype`.
+        var gs = [];
+        for (var j = 0; j < 20; j++) gs.push(mk(j));
+        for (var j = 0; j < 20; j++) gs[j].prototype = { n: j };
+        check("set-proto", gs.every((g, j) => g.prototype.n === j && new g() instanceof g));
+        // Expando writes through one site, then reads.
+        var hs = [];
+        for (var j = 0; j < 20; j++) { var h = mk(j); h.tag = j; hs.push(h); }
+        check("expando", hs.every((h, j) => h.tag === j && h.name === "F" && h.length === 2));
+        check("expando-keys", hs.every(h => Reflect.ownKeys(h).join() === "length,name,prototype,tag"));
+        // Arrow functions through one site.
+        var as = [];
+        for (var j = 0; j < 30; j++) as.push((x, y, z) => j);
+        check("arrows", as.every(a => a.length === 3 && a.name === ""));
+        // Computed-key reads and writes.
+        var k1 = "len" + "gth", k2 = "na" + "me";
+        check("computed", fs.slice(0, 5).every(f => f[k1] === 2 && f[k2] === "F"));
+        var c = mk(0);
+        c[k2] = "ignored";
+        check("computed-write", c.name === "F");
+        // for-in / Object.entries over closures with and without expandos.
+        var keysSeen = [];
+        for (var key in hs[0]) keysSeen.push(key);
+        check("for-in", keysSeen.join() === "tag" && Object.entries(fs[0]).length === 0);
+        "#,
+    );
+    assert_eq!(out, "ok");
+}

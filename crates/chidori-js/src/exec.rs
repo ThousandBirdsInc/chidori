@@ -10739,13 +10739,60 @@ impl Vm {
         upvalues: Vec<Rc<RefCell<Value>>>,
     ) -> JsObject {
         let proto: crate::codecache::FuncRef = proto.into();
+        let kind = proto.kind();
         // `num_params` already holds ExpectedArgumentCount (leading params before
         // the first default/rest), so it is the function's `length` directly.
-        let length = proto.num_params();
-        // Built from the borrowed name: a short one is stored inline, so
-        // most closures make no string allocation for it.
-        let name = Value::str(proto.name());
-        let kind = proto.kind();
+        let length_of = |proto: &crate::codecache::FuncRef| PropertyKind::Data {
+            value: Value::Number(f64::from(proto.num_params())),
+        };
+        // Built from the borrowed name: a short one is stored inline.
+        let name_of = |proto: &crate::codecache::FuncRef| PropertyKind::Data {
+            value: Value::str(proto.name()),
+        };
+        // An ORDINARY function's prototype object is made on first
+        // observation ([`Vm::materialize_prototype`]): its slot holds
+        // [`crate::value::PENDING_PROTOTYPE`] until then. Nothing
+        // distinguishes an object made now from one made later — a fresh
+        // ordinary object whose [[Prototype]] is this realm's
+        // %Object.prototype% and whose one property is `constructor` → F —
+        // so the delay is unobservable, and most closures are never
+        // constructed nor have `.prototype` read.
+        // A closure whose `prototype` is pending (an ordinary function) or
+        // that has none (arrows, methods, async functions) starts with the
+        // same slots as every other closure over its function, and shares
+        // them until one is changed ([`ObjectData::new_fn_shared`]): no slot
+        // buffer and no name string per closure. Generators and classes
+        // have a `prototype` object of their own from the start.
+        let shared_slots = match kind {
+            FuncKind::Normal => Some(3u8),
+            FuncKind::ClassCtor
+            | FuncKind::DerivedCtor
+            | FuncKind::Generator
+            | FuncKind::GeneratorMethod
+            | FuncKind::AsyncGenerator
+            | FuncKind::AsyncGeneratorMethod => None,
+            _ => Some(2u8),
+        };
+        if let Some(len) = shared_slots {
+            proto.closure_slots(|| {
+                crate::codecache::ClosureSlots::new(
+                    [
+                        length_of(&proto),
+                        name_of(&proto),
+                        PropertyKind::Data {
+                            value: crate::value::PENDING_PROTOTYPE,
+                        },
+                    ],
+                    len,
+                )
+            });
+        }
+        // Only for the buffer path below.
+        let (length, name) = if shared_slots.is_none() {
+            (Some(length_of(&proto)), Some(name_of(&proto)))
+        } else {
+            (None, None)
+        };
         let bf = Rc::new(BytecodeFunction {
             proto: proto.into(),
             upvalues,
@@ -10789,9 +10836,6 @@ impl Vm {
                 | FuncKind::AsyncGeneratorMethod
         );
         let has_prototype = ctor_like || generator_like;
-        let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
-        slots.push(hidden(Value::Number(length as f64)));
-        slots.push(hidden(name));
         // A CLASS constructor's `prototype` is read-only (spec
         // ClassDefinitionEvaluation); other functions' are writable.
         let shape = if !has_prototype {
@@ -10801,24 +10845,23 @@ impl Vm {
         } else {
             &shapes.with_prototype
         };
-        // Ordinary (non-arrow, non-method) functions get a fresh `.prototype`
-        // holding `constructor`. A generator/async-generator function's is
-        // an object whose [[Prototype]] is %Generator%/%AsyncGenerator% with
-        // no `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
+        let (Some(length), Some(name)) = (length, name) else {
+            return self.alloc(ObjectData::new_fn_shared(
+                Some(func_proto),
+                shape.clone(),
+                bf,
+            ));
+        };
+        let mut slots = crate::value::spare_slots(2 + usize::from(has_prototype));
+        slots.push(length);
+        slots.push(name);
+        // A class constructor gets a fresh `.prototype` holding
+        // `constructor` (the class definition puts the methods on it right
+        // away). A generator/async-generator function's is an object whose
+        // [[Prototype]] is %Generator%/%AsyncGenerator% with no
+        // `constructor` (spec 27.3.3 / 27.4.3). The back-reference is
         // written once the function object exists.
-        // An ORDINARY function's prototype object is made on first
-        // observation instead ([`Vm::materialize_prototype`]): its slot holds
-        // [`crate::value::PENDING_PROTOTYPE`] until then. Nothing distinguishes an object
-        // made now from one made later — a fresh ordinary object whose
-        // [[Prototype]] is this realm's %Object.prototype% and whose one
-        // property is `constructor` → F — so the delay is unobservable,
-        // and most closures are never constructed nor have `.prototype`
-        // read. Class constructors stay eager (their prototype object
-        // carries the methods, made by the class definition right away).
-        let lazy = kind == FuncKind::Normal;
-        let proto_obj = if lazy {
-            None
-        } else if ctor_like {
+        let proto_obj = if ctor_like {
             Some(self.alloc(ObjectData::new_shaped_one(
                 Some(self.realm.object_proto),
                 shapes.prototype_object.clone(),
@@ -10837,8 +10880,6 @@ impl Vm {
         };
         if let Some(p) = &proto_obj {
             slots.push(hidden(Value::Object(*p)));
-        } else if lazy {
-            slots.push(hidden(crate::value::PENDING_PROTOTYPE));
         }
         let mut data = ObjectData::new_shaped_with(Some(func_proto), shape.clone(), slots, false);
         data.internal = Internal::Function(FunctionInner::Bytecode(bf));

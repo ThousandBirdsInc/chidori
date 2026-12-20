@@ -143,15 +143,14 @@ fn read_slot(b: &ObjectData, slot: u32) -> ChainHit {
     }
 }
 
-/// [`read_slot`] for a [`ChainIc::GUARDED`] slot (anything else misses): a
-/// function's `prototype`, answered unless it is still pending.
+/// [`read_slot`] for a slot the plain read did not find: a
+/// [`ChainIc::GUARDED`] one (a function's `prototype`, answered unless it
+/// is still pending), or one of a closure's shared starting slots.
+/// Anything else misses.
 #[cold]
 #[inline(never)]
 fn guarded_read(b: &ObjectData, slot: u32) -> ChainHit {
-    if slot & ChainIc::GUARDED == 0 {
-        return ChainHit::Miss;
-    }
-    match b.own_kind_at((slot & !ChainIc::GUARDED) as usize) {
+    match b.own_kind_at_or_shared((slot & !ChainIc::GUARDED) as usize) {
         Some(PropertyKind::Data { value, .. }) if !is_pending_prototype(value) => {
             ChainHit::Value(value.clone())
         }
@@ -164,14 +163,12 @@ fn guarded_read(b: &ObjectData, slot: u32) -> ChainHit {
     }
 }
 
-/// [`slot_put`] for a [`ChainIc::GUARDED`] slot (anything else misses).
+/// [`slot_put`] for a slot the plain read did not find (see
+/// [`guarded_read`]).
 #[cold]
 #[inline(never)]
 fn guarded_put(b: &ObjectData, slot: u32, out: &mut Value) -> bool {
-    if slot & ChainIc::GUARDED == 0 {
-        return false;
-    }
-    match b.own_kind_at((slot & !ChainIc::GUARDED) as usize) {
+    match b.own_kind_at_or_shared((slot & !ChainIc::GUARDED) as usize) {
         Some(PropertyKind::Data { value, .. }) if !is_pending_prototype(value) => {
             Value::put_clone(out, value);
             true

@@ -74,6 +74,28 @@ struct FuncSlot {
     pending: RefCell<Option<(usize, Rc<DecodeCtx>)>>,
     /// What creating a closure needs, for a function not yet decoded.
     head: Option<FuncHead>,
+    /// The values a fresh closure's own properties start with, shared by
+    /// every closure over this function until one of them is changed (see
+    /// `ObjectData::new_fn_shared`).
+    closure_slots: std::cell::OnceCell<ClosureSlots>,
+}
+
+/// The starting slots of a closure's own properties: `length`, `name` and
+/// (for an ordinary function) the pending `prototype` marker.
+pub(crate) struct ClosureSlots {
+    slots: [crate::value::PropertyKind; 3],
+    len: u8,
+}
+
+impl ClosureSlots {
+    pub(crate) fn new(slots: [crate::value::PropertyKind; 3], len: u8) -> ClosureSlots {
+        debug_assert!(len <= 3);
+        ClosureSlots { slots, len }
+    }
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[crate::value::PropertyKind] {
+        &self.slots[..usize::from(self.len)]
+    }
 }
 
 /// The part of a function a closure is built from, stored beside its index
@@ -93,6 +115,7 @@ impl FuncRef {
             ready: std::cell::OnceCell::from(proto),
             pending: RefCell::new(None),
             head: None,
+            closure_slots: std::cell::OnceCell::new(),
         }))
     }
 
@@ -125,6 +148,17 @@ impl FuncRef {
     pub fn upvalues(&self) -> &[crate::bytecode::UpvalueSource] {
         self.head()
             .map_or_else(|| self.get().upvalues.as_slice(), |h| h.upvalues.as_slice())
+    }
+    /// The starting slots shared by the closures over this function, made
+    /// by `init` the first time they are asked for.
+    #[inline]
+    pub(crate) fn closure_slots(&self, init: impl FnOnce() -> ClosureSlots) -> &ClosureSlots {
+        self.0.closure_slots.get_or_init(init)
+    }
+    /// The starting slots, once made.
+    #[inline]
+    pub(crate) fn closure_slots_made(&self) -> Option<&ClosureSlots> {
+        self.0.closure_slots.get()
     }
     /// Whether two references name the same function.
     pub fn ptr_eq(a: &FuncRef, b: &FuncRef) -> bool {
@@ -198,13 +232,23 @@ impl std::ops::Deref for ProtoCell {
 
 impl From<FuncRef> for ProtoCell {
     fn from(f: FuncRef) -> ProtoCell {
-        match f.0.ready.get() {
-            Some(p) => ProtoCell::from(p.clone()),
-            None => ProtoCell {
-                ready: std::cell::OnceCell::new(),
-                lazy: Some(f),
+        // The reference is kept even when the function is compiled: a
+        // closure's shared starting slots are reached through it.
+        ProtoCell {
+            ready: match f.0.ready.get() {
+                Some(p) => std::cell::OnceCell::from(p.clone()),
+                None => std::cell::OnceCell::new(),
             },
+            lazy: Some(f),
         }
+    }
+}
+
+impl ProtoCell {
+    /// The function reference this cell was made from, if any.
+    #[inline]
+    pub(crate) fn func_ref(&self) -> Option<&FuncRef> {
+        self.lazy.as_ref()
     }
 }
 
@@ -275,6 +319,7 @@ impl<'de> serde::Deserialize<'de> for FuncRef {
             ready: std::cell::OnceCell::new(),
             pending: RefCell::new(Some((index, ctx))),
             head: Some(head),
+            closure_slots: std::cell::OnceCell::new(),
         })))
     }
 }

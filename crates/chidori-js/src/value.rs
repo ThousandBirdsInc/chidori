@@ -2394,8 +2394,11 @@ pub struct ObjectData {
     /// its prototype is replaced ([`ObjectData::set_proto`]), which is what
     /// invalidates those caches.
     ic_watched: bool,
-    /// Whether the object's ONE property lives in `slot0` (see there).
-    one_inline: bool,
+    /// Where the shaped storage's slots are: the buffer (`SLOTS_BUF`),
+    /// `slot0` for an object's ONE property (`SLOTS_ONE`, see there), or a
+    /// closure's starting slots shared with the other closures over its
+    /// function (`SLOTS_SHARED`, see [`ObjectData::new_fn_shared`]).
+    slots_at: u8,
     /// How many properties were deleted while the object stayed shaped (see
     /// [`SHAPED_DELETES`]). Sits in padding before `internal`.
     shaped_deletes: u8,
@@ -2409,7 +2412,7 @@ pub struct ObjectData {
     /// extensibility check.
     pub privates: Option<Box<IndexMap<u64, PrivateElement>>>,
     /// The single slot of a shaped object that has exactly one property
-    /// (`one_inline`): it sits in bytes of the heap slot that were padding,
+    /// (`SLOTS_ONE`): it sits in bytes of the heap slot that were padding,
     /// so such an object — a function's `prototype` object, a one-field
     /// record, a ref cell — has no slot buffer to allocate, trace and
     /// free. A second property moves it into the buffer with the rest, so
@@ -2418,21 +2421,48 @@ pub struct ObjectData {
     slot0: PropertyKind,
 }
 
+/// [`ObjectData::slots_at`]: the slots are in the buffer.
+const SLOTS_BUF: u8 = 0;
+/// [`ObjectData::slots_at`]: the object's one slot is `slot0`.
+const SLOTS_ONE: u8 = 1;
+/// [`ObjectData::slots_at`]: the slots are the shared starting slots of a
+/// closure's function, read-only; the buffer is empty and unallocated.
+const SLOTS_SHARED: u8 = 2;
+
 /// The live slots of a shaped object: the inline one, or the buffer.
+///
+/// For shared slots ([`SLOTS_SHARED`]) this is the empty buffer: a reader
+/// by position finds no slot there and takes them from
+/// [`ObjectData::shared_slots`] on that (cold) miss, which keeps the paths
+/// every other object takes as they were. [`all_slots!`] is for readers of
+/// the whole list.
 macro_rules! live_slots {
     ($self:ident, $slots:expr) => {
-        if $self.one_inline {
+        if $self.slots_at == SLOTS_ONE {
             std::slice::from_ref(&$self.slot0)
         } else {
             &$slots[..]
         }
     };
 }
+/// Every live slot of a shaped object, shared ones included.
+macro_rules! all_slots {
+    ($self:ident, $slots:expr) => {
+        if $self.slots_at == SLOTS_SHARED {
+            $self.shared_slots()
+        } else {
+            live_slots!($self, $slots)
+        }
+    };
+}
+/// [`live_slots!`] for writing. Never shared slots: every caller makes the
+/// object's own buffer first ([`ObjectData::unshare_slots`]).
 macro_rules! live_slots_mut {
     ($self:ident, $slots:expr) => {
-        if $self.one_inline {
+        if $self.slots_at == SLOTS_ONE {
             std::slice::from_mut(&mut $self.slot0)
         } else {
+            debug_assert_ne!($self.slots_at, SLOTS_SHARED);
             &mut $slots[..]
         }
     };
@@ -2448,7 +2478,7 @@ impl ObjectData {
             extensible: false,
             has_idx_keys: false,
             ic_watched: false,
-            one_inline: false,
+            slots_at: SLOTS_BUF,
             shaped_deletes: 0,
             internal: Internal::Ordinary,
             privates: None,
@@ -2479,7 +2509,7 @@ impl ObjectData {
     /// shape and nothing else.
     #[inline]
     fn is_shell(&self) -> bool {
-        !self.one_inline
+        self.slots_at == SLOTS_BUF
             && self.privates.is_none()
             && matches!(self.internal, Internal::Ordinary)
             && matches!(
@@ -2545,7 +2575,7 @@ impl ObjectData {
             extensible: true,
             has_idx_keys: false,
             ic_watched: false,
-            one_inline: false,
+            slots_at: SLOTS_BUF,
             shaped_deletes: 0,
             internal,
             privates: None,
@@ -2568,7 +2598,7 @@ impl ObjectData {
             extensible: true,
             has_idx_keys: false,
             ic_watched: false,
-            one_inline: false,
+            slots_at: SLOTS_BUF,
             shaped_deletes: 0,
             internal: Internal::Ordinary,
             privates: None,
@@ -2601,7 +2631,7 @@ impl ObjectData {
             extensible: true,
             has_idx_keys,
             ic_watched: false,
-            one_inline: false,
+            slots_at: SLOTS_BUF,
             shaped_deletes: 0,
             internal: Internal::Ordinary,
             privates: None,
@@ -2622,19 +2652,102 @@ impl ObjectData {
         debug_assert_eq!(shape.len(), 1);
         let mut data = ObjectData::new_shaped(proto, shape);
         data.slot0 = kind;
-        data.one_inline = true;
+        data.slots_at = SLOTS_ONE;
         data.has_idx_keys = has_idx_keys;
         data
+    }
+
+    /// A script closure born shaped at `shape` with no slot buffer: its
+    /// slots are its function's shared starting ones
+    /// ([`crate::codecache::FuncRef::closure_slots`]), which must be made
+    /// already, and of the shape's length. They are read in place and
+    /// copied into a buffer of the object's own the first time anything
+    /// may change one of them, or add or remove a property
+    /// ([`Self::unshare_slots`]): until then every closure over the
+    /// function has the same `length`, `name` and pending `prototype`, so
+    /// sharing them is unobservable.
+    pub(crate) fn new_fn_shared(
+        proto: Option<JsObject>,
+        shape: Rc<crate::shape::Shape>,
+        bf: Rc<BytecodeFunction>,
+    ) -> Self {
+        debug_assert_eq!(
+            bf.proto
+                .func_ref()
+                .and_then(|f| f.closure_slots_made())
+                .map(|c| c.as_slice().len()),
+            Some(shape.len())
+        );
+        let mut data = ObjectData::new_shaped(proto, shape);
+        data.internal = Internal::Function(FunctionInner::Bytecode(bf));
+        data.slots_at = SLOTS_SHARED;
+        data
+    }
+
+    /// The shared starting slots of a closure in [`SLOTS_SHARED`] mode;
+    /// none for any other object.
+    #[cold]
+    #[inline(never)]
+    fn shared_slots(&self) -> &[PropertyKind] {
+        if self.slots_at != SLOTS_SHARED {
+            return &[];
+        }
+        match &self.internal {
+            Internal::Function(FunctionInner::Bytecode(bf)) => bf
+                .proto
+                .func_ref()
+                .and_then(|f| f.closure_slots_made())
+                .map_or(&[], |c| c.as_slice()),
+            _ => &[],
+        }
+    }
+
+    /// Give an object whose slots are shared ([`SLOTS_SHARED`]) a buffer of
+    /// its own holding a copy of them, with room for `extra` more; nothing
+    /// for any other object. Every path that may write a slot, or add or
+    /// remove a property, calls this first.
+    #[inline(always)]
+    fn unshare_slots(&mut self, extra: usize) {
+        if self.slots_at == SLOTS_SHARED {
+            self.unshare_slots_now(extra);
+        }
+    }
+
+    /// The slot at `i` that [`live_slots!`] did not have: a shared one.
+    /// Out of range for any other object, as the plain index was.
+    #[cold]
+    #[inline(never)]
+    fn shared_slot(&self, i: usize) -> &PropertyKind {
+        &self.shared_slots()[i]
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unshare_slots_now(&mut self, extra: usize) {
+        let mut buf = {
+            let shared = self.shared_slots();
+            let mut buf = spare_slots(shared.len() + extra);
+            buf.extend(shared.iter().cloned());
+            buf
+        };
+        self.slots_at = SLOTS_BUF;
+        if let PropStorage::Shaped { slots, .. } = &mut self.props {
+            std::mem::swap(slots, &mut buf);
+        }
     }
 
     /// Every slot of a shaped object, leaving it with none (the caller
     /// replaces or resets the shape).
     fn take_slots(&mut self) -> Vec<PropertyKind> {
+        if self.slots_at == SLOTS_SHARED {
+            self.slots_at = SLOTS_BUF;
+            return self.shared_slots().to_vec();
+        }
         let PropStorage::Shaped { slots, .. } = &mut self.props else {
             return Vec::new();
         };
-        if self.one_inline {
-            self.one_inline = false;
+        if self.slots_at == SLOTS_ONE {
+            self.slots_at = SLOTS_BUF;
             let kind = std::mem::replace(
                 &mut self.slot0,
                 PropertyKind::Data {
@@ -2655,7 +2768,7 @@ impl ObjectData {
     #[inline(always)]
     fn push_slot(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
         if let PropStorage::Shaped { slots, .. } = &mut self.props {
-            if !self.one_inline && slots.len() < slots.capacity() {
+            if self.slots_at == SLOTS_BUF && slots.len() < slots.capacity() {
                 slots.push(kind);
                 return;
             }
@@ -2667,12 +2780,14 @@ impl ObjectData {
     /// buffer.
     #[inline(never)]
     fn push_slot_slow(&mut self, kind: PropertyKind, reach: usize, sized: bool) {
+        // A closure's first own property past its starting ones.
+        self.unshare_slots(1);
         let PropStorage::Shaped { slots, .. } = &mut self.props else {
             return;
         };
-        if self.one_inline {
+        if self.slots_at == SLOTS_ONE {
             // The second property: both move to the buffer.
-            self.one_inline = false;
+            self.slots_at = SLOTS_BUF;
             let first = std::mem::replace(
                 &mut self.slot0,
                 PropertyKind::Data {
@@ -2693,7 +2808,7 @@ impl ObjectData {
         if slots.is_empty() && slots.capacity() == 0 {
             // The first property: inline.
             self.slot0 = kind;
-            self.one_inline = true;
+            self.slots_at = SLOTS_ONE;
             return;
         }
         let len = slots.len();
@@ -2761,9 +2876,13 @@ impl ObjectData {
             PropStorage::Dict(m) => m.get(key).map(Property::as_ref),
             PropStorage::Shaped { shape, slots } => {
                 let slots = live_slots!(self, slots);
-                shape
-                    .find(key)
-                    .map(|(slot, _, flags)| PropRef::shaped(&slots[slot as usize], flags))
+                shape.find(key).map(|(slot, _, flags)| {
+                    let kind = match slots.get(slot as usize) {
+                        Some(kind) => kind,
+                        None => self.shared_slot(slot as usize),
+                    };
+                    PropRef::shaped(kind, flags)
+                })
             }
         }
     }
@@ -2774,6 +2893,7 @@ impl ObjectData {
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
+        self.unshare_slots(0);
         match &mut self.props {
             PropStorage::Dict(m) => m.get_mut(key).map(Property::as_mut),
             PropStorage::Shaped { shape, slots } => {
@@ -2798,11 +2918,11 @@ impl ObjectData {
             PropStorage::Shaped { shape, slots } => {
                 let slots = live_slots!(self, slots);
                 let (slot, k, flags) = shape.find(key)?;
-                Some((
-                    slot as usize,
-                    k,
-                    PropRef::shaped(&slots[slot as usize], flags),
-                ))
+                let kind = match slots.get(slot as usize) {
+                    Some(kind) => kind,
+                    None => self.shared_slot(slot as usize),
+                };
+                Some((slot as usize, k, PropRef::shaped(kind, flags)))
             }
         }
     }
@@ -2813,6 +2933,7 @@ impl ObjectData {
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
+        self.unshare_slots(0);
         match &mut self.props {
             PropStorage::Dict(m) => m.get_full_mut(key).map(|(i, k, p)| (i, k, p.as_mut())),
             PropStorage::Shaped { shape, slots } => {
@@ -2845,6 +2966,7 @@ impl ObjectData {
     /// job, exactly as with the raw map.
     #[inline]
     pub fn own_insert(&mut self, key: PropertyKey, prop: Property) -> Option<Property> {
+        self.unshare_slots(1);
         self.has_idx_keys |= key.array_index().is_some();
         match &mut self.props {
             PropStorage::Dict(m) => {
@@ -2867,7 +2989,11 @@ impl ObjectData {
                     }
                     return Some(Property::from_parts(old, old_flags));
                 }
-                let len = if self.one_inline { 1 } else { slots.len() };
+                let len = if self.slots_at == SLOTS_ONE {
+                    1
+                } else {
+                    slots.len()
+                };
                 if crate::shape::Shape::can_append(&key, len) {
                     let next = shape.transition_with(key, flags);
                     let reach = shape.note_step(&next);
@@ -2896,6 +3022,11 @@ impl ObjectData {
     where
         Q: ?Sized + std::hash::Hash + indexmap::Equivalent<PropertyKey>,
     {
+        if self.slots_at == SLOTS_SHARED && !self.own_contains_key(key) {
+            // Deleting an absent key changes nothing.
+            return None;
+        }
+        self.unshare_slots(0);
         if let PropStorage::Shaped { shape, slots } = &mut self.props {
             // Deleting an absent key changes nothing: stay shaped.
             let (slot, _, flags) = shape.find(key)?;
@@ -2909,8 +3040,8 @@ impl ObjectData {
                 self.shaped_deletes += 1;
                 let next = shape.without_slot(slot);
                 *shape = next;
-                let kind = if self.one_inline {
-                    self.one_inline = false;
+                let kind = if self.slots_at == SLOTS_ONE {
+                    self.slots_at = SLOTS_BUF;
                     std::mem::replace(
                         &mut self.slot0,
                         PropertyKind::Data {
@@ -3012,7 +3143,7 @@ impl ObjectData {
         to: &Rc<crate::shape::Shape>,
         value: &Value,
     ) -> Option<Rc<crate::shape::Shape>> {
-        if !self.extensible || self.ic_watched || self.one_inline {
+        if !self.extensible || self.ic_watched || self.slots_at != SLOTS_BUF {
             return None;
         }
         let PropStorage::Shaped { shape, slots } = &mut self.props else {
@@ -3120,6 +3251,7 @@ impl ObjectData {
         match &self.props {
             PropStorage::Shaped { shape, slots } => live_slots!(self, slots)
                 .get(i)
+                .or_else(|| self.shared_slots().get(i))
                 .map(|k| PropRef::shaped(k, shape.flags_at(i as u32))),
             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| p.as_ref()),
         }
@@ -3128,6 +3260,7 @@ impl ObjectData {
     /// Mutable variant of [`Self::own_prop_at`].
     #[inline]
     pub fn own_prop_at_mut(&mut self, i: usize) -> Option<PropMut<'_>> {
+        self.unshare_slots(0);
         match &mut self.props {
             PropStorage::Shaped { shape, slots } => live_slots_mut!(self, slots)
                 .get_mut(i)
@@ -3139,6 +3272,8 @@ impl ObjectData {
     /// The kind (value or accessor pair) at slot `i`, without the
     /// property's attributes: all a cached READ needs, and for a shaped
     /// object one load from the slot buffer with no look at the shape.
+    /// `None` for a closure's shared starting slots: callers treat it as a
+    /// cache miss (see [`Self::own_kind_at_or_shared`]).
     #[inline]
     pub fn own_kind_at(&self, i: usize) -> Option<&PropertyKind> {
         match &self.props {
@@ -3146,7 +3281,7 @@ impl ObjectData {
             // misses there and has it inline.
             PropStorage::Shaped { slots, .. } => match slots.get(i) {
                 Some(k) => Some(k),
-                None if i == 0 && self.one_inline => Some(&self.slot0),
+                None if i == 0 && self.slots_at == SLOTS_ONE => Some(&self.slot0),
                 None => None,
             },
             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
@@ -3161,23 +3296,33 @@ impl ObjectData {
         match &self.props {
             PropStorage::Shaped { slots, .. } => match slots.get(i) {
                 Some(k) => Some(k),
-                None if i == 0 && self.one_inline => Some(&self.slot0),
+                None if i == 0 && self.slots_at == SLOTS_ONE => Some(&self.slot0),
                 None => None,
             },
             PropStorage::Dict(m) => m.get_index(i).map(|(_, p)| &p.kind),
         }
     }
 
+    /// [`Self::own_kind_at`] that also finds a closure's shared starting
+    /// slots ([`SLOTS_SHARED`]), which the cached paths above leave to
+    /// their miss path: the cold half of a cached read.
+    #[inline(never)]
+    pub fn own_kind_at_or_shared(&self, i: usize) -> Option<&PropertyKind> {
+        self.own_kind_at(i).or_else(|| self.shared_slots().get(i))
+    }
+
     /// Mutable variant of [`Self::own_kind_at`] for a SHAPED object (`None`
     /// in dictionary mode). The caller must already know the slot is
     /// writable — a cache that recorded a writable data property under the
     /// object's current shape does, because a shape fixes its attributes.
+    /// `None` for a closure's shared starting slots, which only the
+    /// general write paths change (they give it a buffer first).
     #[inline]
     pub fn own_shaped_kind_at_mut(&mut self, i: usize) -> Option<&mut PropertyKind> {
         match &mut self.props {
             PropStorage::Shaped { slots, .. } => match slots.get_mut(i) {
                 Some(k) => Some(k),
-                None if i == 0 && self.one_inline => Some(&mut self.slot0),
+                None if i == 0 && self.slots_at == SLOTS_ONE => Some(&mut self.slot0),
                 None => None,
             },
             PropStorage::Dict(_) => None,
@@ -3192,7 +3337,10 @@ impl ObjectData {
             PropStorage::Dict(m) => m.get_index(i).map(|(k, p)| (k, p.as_ref())),
             PropStorage::Shaped { shape, slots } => {
                 let (k, flags) = shape.entry_at(i as u32)?;
-                Some((k, PropRef::shaped(live_slots!(self, slots).get(i)?, flags)))
+                let kind = live_slots!(self, slots)
+                    .get(i)
+                    .or_else(|| self.shared_slots().get(i))?;
+                Some((k, PropRef::shaped(kind, flags)))
             }
         }
     }
@@ -3200,6 +3348,7 @@ impl ObjectData {
     /// Mutable variant of [`Self::own_get_index`].
     #[inline]
     pub fn own_get_index_mut(&mut self, i: usize) -> Option<(&PropertyKey, PropMut<'_>)> {
+        self.unshare_slots(0);
         match &mut self.props {
             PropStorage::Dict(m) => m.get_index_mut(i).map(|(k, p)| (k, p.as_mut())),
             PropStorage::Shaped { shape, slots } => {
@@ -3243,6 +3392,8 @@ impl ObjectData {
     pub(crate) fn own_trace(&self, t: &mut crate::gc::Tracer) {
         use crate::gc::Trace;
         match &self.props {
+            // Shared starting slots are not visited: they hold no object
+            // (a number, a string and the pending-prototype marker).
             PropStorage::Shaped { slots, .. } => {
                 for kind in live_slots!(self, slots) {
                     kind.trace(t);
@@ -3261,7 +3412,7 @@ impl ObjectData {
     pub fn own_len(&self) -> usize {
         match &self.props {
             PropStorage::Dict(m) => m.len(),
-            PropStorage::Shaped { slots, .. } => live_slots!(self, slots).len(),
+            PropStorage::Shaped { slots, .. } => all_slots!(self, slots).len(),
         }
     }
 
@@ -3283,7 +3434,7 @@ impl ObjectData {
     pub fn own_is_empty(&self) -> bool {
         match &self.props {
             PropStorage::Dict(m) => m.is_empty(),
-            PropStorage::Shaped { slots, .. } => !self.one_inline && slots.is_empty(),
+            PropStorage::Shaped { slots, .. } => self.slots_at == SLOTS_BUF && slots.is_empty(),
         }
     }
 
@@ -3295,7 +3446,7 @@ impl ObjectData {
             PropStorage::Shaped { shape, slots } if slots.len() <= ITER_WALK_MAX => {
                 OwnIter::Shaped {
                     shape,
-                    slots: live_slots!(self, slots),
+                    slots: all_slots!(self, slots),
                     pos: 0,
                 }
             }
@@ -3315,7 +3466,7 @@ impl ObjectData {
                 OwnKeys::Shaped {
                     shape,
                     pos: 0,
-                    len: live_slots!(self, slots).len() as u32,
+                    len: all_slots!(self, slots).len() as u32,
                 }
             }
             PropStorage::Shaped { shape, .. } => {
@@ -3327,6 +3478,7 @@ impl ObjectData {
     /// Pre-size the storage for `n` additional properties.
     #[inline]
     pub fn own_reserve(&mut self, n: usize) {
+        self.unshare_slots(n);
         match &mut self.props {
             PropStorage::Dict(m) => m.reserve(n),
             PropStorage::Shaped { slots, .. } => slots.reserve(n),
@@ -3356,7 +3508,9 @@ impl ObjectData {
     pub fn own_capacity(&self) -> usize {
         match &self.props {
             PropStorage::Dict(m) => m.capacity(),
-            PropStorage::Shaped { slots, .. } => slots.capacity().max(self.one_inline as usize),
+            PropStorage::Shaped { slots, .. } => {
+                slots.capacity().max(all_slots!(self, slots).len())
+            }
         }
     }
 
@@ -3372,7 +3526,7 @@ impl ObjectData {
             PropStorage::Shaped { shape, slots } => {
                 slots.clear();
                 *shape = shape.root();
-                self.one_inline = false;
+                self.slots_at = SLOTS_BUF;
                 self.slot0 = PropertyKind::Data {
                     value: Value::Undefined,
                 };
