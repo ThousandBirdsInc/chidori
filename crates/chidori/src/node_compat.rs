@@ -592,11 +592,13 @@ pub fn run_suite(suite_dir: &Path) -> Vec<Outcome> {
     // deterministic `fail` instead of stalling the suite for minutes under
     // the 5e9 default. The op budget is deterministic — the same test trips
     // at the same op, so expectations stay stable — unlike a wall-clock
-    // deadline. 30M ops is ~30x any legitimate vendored test. Env mutation is
-    // process-global; the previous value is restored on exit (the same
-    // pattern the engine's own op-budget test uses).
-    let previous_budget = std::env::var("CHIDORI_JS_OP_BUDGET").ok();
-    std::env::set_var("CHIDORI_JS_OP_BUDGET", "30000000");
+    // deadline. 30M ops is ~30x any legitimate vendored test. The override is
+    // scoped to this thread (the in-process runs below execute on it): setting
+    // `CHIDORI_JS_OP_BUDGET` instead would be process-global, so a concurrent
+    // test (or embedder) changing it mid-suite would flip outcomes — a heavy
+    // passing test tripping a smaller budget, or a budget-bounded failure
+    // running under the 5e9 default.
+    let _op_budget = crate::runtime::rust_engine::OpBudgetOverride::set(Some(30_000_000));
 
     let mut outcomes = Vec::with_capacity(files.len());
     for path in files {
@@ -683,10 +685,6 @@ pub fn run_suite(suite_dir: &Path) -> Vec<Outcome> {
             outcome.detail.as_deref().unwrap_or("")
         );
         outcomes.push(outcome);
-    }
-    match previous_budget {
-        Some(value) => std::env::set_var("CHIDORI_JS_OP_BUDGET", value),
-        None => std::env::remove_var("CHIDORI_JS_OP_BUDGET"),
     }
     let _ = std::fs::remove_dir_all(&scratch);
     outcomes

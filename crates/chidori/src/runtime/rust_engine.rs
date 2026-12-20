@@ -483,13 +483,64 @@ struct ExecutionLimits {
     deadline: Option<Duration>,
 }
 
+thread_local! {
+    /// The opcode budget forced by an [`OpBudgetOverride`] on this thread:
+    /// `None` = no override (the env decides), `Some(None)` = disabled,
+    /// `Some(Some(n))` = exactly `n`.
+    static OP_BUDGET_OVERRIDE: std::cell::Cell<Option<Option<u64>>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Scoped, thread-local override of the opcode budget for in-process runs
+/// started on the current thread (`run_module` installs the limits on the
+/// thread it is called from), restored on drop. It exists so an embedder or a
+/// test can bound one run's compute without mutating `CHIDORI_JS_OP_BUDGET`:
+/// that env var is process-global, so setting it races every concurrent run
+/// in the process (a parallel test, a server request) — they would observe a
+/// budget they did not ask for. An OS-isolated run executes in a worker
+/// process and still reads the budget from the worker's environment.
+///
+/// `!Send`: the guard must be dropped on the thread whose override it holds.
+#[allow(dead_code)] // Used by the lib's node-compat runner and tests; dead in the binary build.
+pub(crate) struct OpBudgetOverride {
+    previous: Option<Option<u64>>,
+    _not_send: std::marker::PhantomData<*const ()>,
+}
+
+#[allow(dead_code)] // See the struct.
+impl OpBudgetOverride {
+    /// Force the opcode budget to `budget` (`None` disables it) for runs on
+    /// this thread until the returned guard drops. Nests: dropping restores
+    /// whatever override (or none) was in force before.
+    pub(crate) fn set(budget: Option<u64>) -> Self {
+        let previous = OP_BUDGET_OVERRIDE.with(|cell| cell.replace(Some(budget)));
+        OpBudgetOverride {
+            previous,
+            _not_send: std::marker::PhantomData,
+        }
+    }
+}
+
+impl Drop for OpBudgetOverride {
+    fn drop(&mut self) {
+        OP_BUDGET_OVERRIDE.with(|cell| cell.set(self.previous));
+    }
+}
+
 impl ExecutionLimits {
     fn from_env() -> Self {
-        fn env_u64(key: &str) -> Option<u64> {
-            std::env::var(key)
-                .ok()
-                .and_then(|v| v.trim().parse::<u64>().ok())
+        let mut limits = Self::from_lookup(|key| std::env::var(key).ok());
+        if let Some(forced) = OP_BUDGET_OVERRIDE.with(std::cell::Cell::get) {
+            limits.op_budget = forced;
         }
+        limits
+    }
+
+    /// Parse the limits from `lookup` (the environment, in production) — a
+    /// pure function of its input so the parsing is testable without touching
+    /// process-global state.
+    fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Self {
+        let env_u64 = |key: &str| lookup(key).and_then(|v| v.trim().parse::<u64>().ok());
         let op_budget = match env_u64("CHIDORI_JS_OP_BUDGET").unwrap_or(5_000_000_000) {
             0 => None,
             n => Some(n),
@@ -3660,12 +3711,53 @@ mod tests {
     }
 
     #[test]
+    fn execution_limits_parse_the_op_budget_and_overrides_scope_to_the_thread() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |key: &str| {
+                pairs
+                    .iter()
+                    .find(|(k, _)| *k == key)
+                    .map(|(_, v)| v.to_string())
+            }
+        };
+        assert_eq!(
+            ExecutionLimits::from_lookup(env(&[])).op_budget,
+            Some(5_000_000_000)
+        );
+        assert_eq!(
+            ExecutionLimits::from_lookup(env(&[("CHIDORI_JS_OP_BUDGET", " 42 ")])).op_budget,
+            Some(42)
+        );
+        assert_eq!(
+            ExecutionLimits::from_lookup(env(&[("CHIDORI_JS_OP_BUDGET", "0")])).op_budget,
+            None
+        );
+
+        let outer = OpBudgetOverride::set(Some(7));
+        assert_eq!(ExecutionLimits::from_env().op_budget, Some(7));
+        {
+            let _inner = OpBudgetOverride::set(None);
+            assert_eq!(ExecutionLimits::from_env().op_budget, None);
+            // Another thread never sees this thread's override.
+            std::thread::spawn(|| {
+                assert_eq!(OP_BUDGET_OVERRIDE.with(std::cell::Cell::get), None);
+            })
+            .join()
+            .unwrap();
+        }
+        assert_eq!(ExecutionLimits::from_env().op_budget, Some(7));
+        drop(outer);
+        assert_eq!(OP_BUDGET_OVERRIDE.with(std::cell::Cell::get), None);
+    }
+
+    #[test]
     fn run_agent_opcode_budget_terminates_infinite_loop() {
         // The opcode budget wired into `run_module` must bound pure-JS compute so
         // a runaway loop terminates with an error instead of hanging the host. We
-        // set a modest budget via env (well above any legitimate test agent's op
-        // count, so concurrent tests are unaffected) and run an infinite loop.
-        std::env::set_var("CHIDORI_JS_OP_BUDGET", "5000000");
+        // force a modest budget on this thread only (never via the
+        // process-global env var, which concurrent tests would observe) and
+        // run an infinite loop.
+        let budget = OpBudgetOverride::set(Some(5_000_000));
         let ctx = RuntimeContext::new();
         let dir =
             std::env::temp_dir().join(format!("chidori-rust-budget-{}", uuid::Uuid::new_v4()));
@@ -3683,7 +3775,7 @@ mod tests {
         let tools = Arc::new(ToolRegistry::new());
         let backend = test_backend(ctx, tools);
         let result = run_agent(&path, src, &serde_json::json!({}), &backend);
-        std::env::remove_var("CHIDORI_JS_OP_BUDGET");
+        drop(budget);
 
         let err = result.expect_err("infinite loop should exhaust the opcode budget");
         let msg = err.to_string();
