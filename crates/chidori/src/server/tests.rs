@@ -119,6 +119,7 @@ fn test_state(run_base: PathBuf, agent_path: PathBuf) -> AppState {
         signal_inbox_locks: Arc::new(StdMutex::new(HashMap::new())),
         warm_runs: Arc::new(StdMutex::new(HashMap::new())),
         warm_evict: warm_evict_from_env(),
+        warm_evict_unwind_hook: None,
         lease_owner: Arc::new(format!("chidori-serve-test-{}", uuid::Uuid::new_v4())),
     }
 }
@@ -3323,4 +3324,95 @@ async fn health_reports_run_slot_availability() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["concurrency"]["max_concurrent_sessions"], json!(1));
     assert_eq!(body["concurrency"]["available_run_slots"], json!(1));
+}
+
+/// Regression: a resume that arrives while an EVICTED leg is still
+/// unwinding must not start its replay leg until the old leg has finished
+/// writing. The evicted bridge gives up the park (so the entry no longer
+/// reads as parked) BEFORE the thread unwinds and compacts its paused
+/// artifact; a replay leg started in that window raced those writes — the
+/// stale compaction (empty journal, pending op at the FIRST input) landed
+/// over the resumed leg's progress. The hook holds the old leg mid-unwind
+/// until the resume has either finished (the race) or is observably
+/// waiting for the old leg (the fix), so the outcome is deterministic.
+#[tokio::test]
+async fn warm_evicted_leg_finishes_unwinding_before_replay_resume() {
+    let temp_dir = std::env::temp_dir().join(format!(
+        "chidori-server-warm-evict-race-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let agent_path = write_agent(&temp_dir, TWO_INPUT_AGENT);
+    let run_base = temp_dir.join(".chidori").join("runs");
+    std::fs::create_dir_all(&run_base).unwrap();
+    let mut state = test_state(run_base.clone(), agent_path);
+    state.warm_evict = std::time::Duration::from_millis(50);
+    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let entered_tx = StdMutex::new(entered_tx);
+    let release_rx = StdMutex::new(release_rx);
+    state.warm_evict_unwind_hook = Some(Arc::new(move || {
+        let _ = entered_tx.lock().unwrap().send(());
+        let _ = release_rx.lock().unwrap().recv();
+    }));
+
+    let (_, body) = response_json(
+        create_session(State(state.clone()), Json(warm_create_request("warm-race"))).await,
+    )
+    .await;
+    assert_eq!(body["status"], json!("paused"));
+    let run_id = body["run_id"].as_str().unwrap().to_string();
+
+    // The old leg is evicted and now held between giving up the park and
+    // unwinding into its paused artifact.
+    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
+        .await
+        .unwrap();
+    assert!(!warm_parked(&state, "warm-race"));
+    let old = state
+        .warm_runs
+        .lock()
+        .unwrap()
+        .get("warm-race")
+        .cloned()
+        .expect("evicted entry stays until a resume retires it");
+
+    let resume = tokio::spawn({
+        let state = state.clone();
+        async move { resume_with(&state, "warm-race", "A").await }
+    });
+    while !resume.is_finished() && old.settle_waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    release_tx.send(()).unwrap();
+
+    // The old leg's final outcome is forwarded only after its engine
+    // closure returned: every write it makes is behind this.
+    let old_final = old.outcomes.lock().await.recv().await;
+    assert!(matches!(old_final, Some(Ok(ref r)) if r.paused.is_some()));
+    drop(old);
+
+    let (status, body) = resume.await.unwrap();
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], json!("paused"), "{body}");
+    assert_eq!(body["pending_prompt"], json!("second?"));
+
+    // The durable artifact must describe the resumed leg's pause, not the
+    // evicted leg's stale one.
+    let manifest = crate::runtime::snapshot::SnapshotStore::new(run_base.join(&run_id))
+        .load_manifest()
+        .unwrap();
+    assert_eq!(
+        manifest.pending.as_ref().map(|p| p.seq),
+        Some(2),
+        "durable pause must be the second input"
+    );
+    assert_eq!(manifest.call_log_len, 1);
+
+    let (status, body) = resume_with(&state, "warm-race", "B").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body["status"], json!("completed"));
+    assert_eq!(body["output"], json!({ "a": "A", "b": "B" }));
+
+    let _ = std::fs::remove_dir_all(temp_dir);
 }

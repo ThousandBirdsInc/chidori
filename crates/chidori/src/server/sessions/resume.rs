@@ -17,7 +17,7 @@ use super::super::hardening::acquire_run_slot;
 use super::super::{
     acquire_run_lease, complete_persisted_pending_host_operation, enqueue_signal_to_inbox,
     install_warm_run, load_persisted_host_promises, load_persisted_signal_inbox,
-    load_persisted_vfs, release_warm_run_if_settled, session_view, store_or_500,
+    load_persisted_vfs, release_warm_run_if_settled, retire_warm_run, session_view, store_or_500,
     validate_snapshot_manifest_for_resume, warm_resume_enabled, AppState, HostPromiseCompletion,
 };
 use super::{agent_error_string, apply_run_outcome, arm_signal_timeout, pending_listen_names};
@@ -87,6 +87,14 @@ pub(super) async fn complete_pending_and_resume(
     original: StoredSession,
     call_log: Vec<CallRecord>,
 ) -> Response {
+    // Never read the run's durable state or start this leg while an earlier
+    // leg of the run may still write: an evicted leg keeps persisting its
+    // paused artifact after it gave up the park, and two writers on one run
+    // directory interleave (torn host promise table, a stale compaction
+    // truncating the journal). Callers that mutate durable state before
+    // calling here (`resume_session`) retire first themselves.
+    retire_warm_run(state, &original.id).await;
+
     let input = original.input.clone();
     let host_promises =
         match load_persisted_host_promises(&state.run_base, original.run_id.as_deref()) {
@@ -151,13 +159,15 @@ pub(super) async fn complete_pending_and_resume(
     };
 
     let result = match warm {
-        Some((warm, outcome_tx, bridge)) => {
+        Some((warm, outcome_tx, bridge, live)) => {
             tokio::spawn(async move {
-                let result = tokio::task::spawn_blocking(move || run_leg(Some(bridge)))
-                    .await
-                    .unwrap_or_else(|join_err| {
-                        Err(anyhow::anyhow!("agent run panicked: {join_err}"))
-                    });
+                let result = tokio::task::spawn_blocking(move || {
+                    // Bound first: drops last, after the engine.
+                    let _live = live;
+                    run_leg(Some(bridge))
+                })
+                .await
+                .unwrap_or_else(|join_err| Err(anyhow::anyhow!("agent run panicked: {join_err}")));
                 let _ = outcome_tx.send(result);
             });
             let outcome = {
@@ -323,8 +333,12 @@ pub(in crate::server) async fn resume_session(
             }
             _ => {
                 // Not parked (evicted, unwound, or a racing resume won):
-                // retire the stale entry and take the replay path.
-                state.warm_runs.lock().unwrap().remove(&id);
+                // retire the stale entry and take the replay path — but only
+                // once the old leg has finished unwinding. An evicted leg
+                // gives up the park BEFORE it persists its paused artifact,
+                // so replaying now would race that write.
+                drop(warm);
+                retire_warm_run(&state, &id).await;
             }
         }
     }

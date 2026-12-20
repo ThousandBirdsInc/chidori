@@ -29,8 +29,8 @@ use super::hardening::acquire_run_slot;
 use super::{
     complete_persisted_pending_host_operation, install_warm_run, is_supported_agent_filename,
     is_supported_agent_path, load_persisted_host_promises, load_persisted_vfs,
-    release_warm_run_if_settled, session_view, snapshot_manifest_for_session, store_or_500,
-    warm_resume_enabled, AppState, HostPromiseCompletion,
+    release_warm_run_if_settled, retire_warm_run, session_view, snapshot_manifest_for_session,
+    store_or_500, warm_resume_enabled, AppState, HostPromiseCompletion,
 };
 
 // ---------------------------------------------------------------------------
@@ -246,11 +246,14 @@ pub(super) async fn create_session(
         // outcome — either an input pause surfaced by the bridge (the VM
         // stays parked on its thread for `/resume` to continue in place) or
         // the leg's final result.
-        let (warm, outcome_tx, bridge) = install_warm_run(&state, &id);
+        retire_warm_run(&state, &id).await;
+        let (warm, outcome_tx, bridge, live) = install_warm_run(&state, &id);
         let leg_input = body.input.clone();
         let leg_profile = body.policy_profile.clone();
         tokio::spawn(async move {
             let result = tokio::task::spawn_blocking(move || {
+                // Bound first: drops last, after the engine.
+                let _live = live;
                 let engine =
                     build_engine(&app_state, leg_profile.as_deref()).with_warm_input_bridge(bridge);
                 match replay_from {
@@ -587,9 +590,11 @@ pub(super) async fn cancel_session(
         .unwrap_or_else(|| "session cancelled".to_string());
 
     let active = state.active_sessions.lock().unwrap().remove(&id);
-    // Dropping a warm entry drops its resolution sender: a parked engine
+    // Retiring a warm entry drops its resolution sender: a parked engine
     // thread wakes with `Park` and unwinds, reclaiming the thread and VM.
-    state.warm_runs.lock().unwrap().remove(&id);
+    // Waiting for that unwind (it persists the paused artifact) means no
+    // engine thread is still writing this run once the cancel is recorded.
+    retire_warm_run(&state, &id).await;
     let was_active = active.is_some();
     let active_attempt_number = active.as_ref().and_then(|active| active.attempt_number);
     if let Some(active) = &active {

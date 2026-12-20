@@ -119,6 +119,11 @@ struct AppState {
     /// How long a warm-parked run waits for its resume before evicting itself
     /// back to the unwind path (freeing the thread and VM).
     warm_evict: std::time::Duration,
+    /// Test-only: runs on an evicted engine thread right after its bridge
+    /// gives up the park, before the leg unwinds (lets tests hold the old
+    /// leg mid-unwind to exercise a resume racing the eviction).
+    #[cfg(test)]
+    warm_evict_unwind_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// This server process's identity as a run-lease owner (unique per boot):
     /// resume/signal/approve take the run's single-writer lease under this
     /// name, so a second server over the same run store loses with 409
@@ -129,9 +134,61 @@ struct AppState {
 /// One session's warm run: the channel its parked engine thread listens on
 /// (`Some` exactly while parked at an input pause) and the stream of leg
 /// outcomes — one `RunResult` per pause plus the terminal result.
+///
+/// `leg_live` closes (its sender, the leg's [`WarmLegLive`] guard, drops)
+/// only once the leg's engine closure has fully returned — every durable
+/// write of the leg, including an evicted leg's unwind into the paused
+/// artifact, is behind it. `resolution` going `None` is NOT that point: an
+/// evicted bridge gives up the park first and the thread then unwinds and
+/// persists. Anything that starts another writer on the run (a replay
+/// resume) must wait for `leg_live` via [`retire_warm_run`], or the two legs
+/// interleave writes into one run directory.
 struct WarmRun {
     resolution: StdMutex<Option<std::sync::mpsc::Sender<String>>>,
     outcomes: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<anyhow::Result<RunResult>>>,
+    leg_live: tokio::sync::watch::Receiver<()>,
+    /// Test-only: how many callers are (or were) waiting in
+    /// [`WarmRun::settled`], so a test can observe a resume blocked on an
+    /// unwinding leg without timing assumptions.
+    #[cfg(test)]
+    settle_waiters: std::sync::atomic::AtomicUsize,
+}
+
+impl WarmRun {
+    /// Resolve once the leg's engine thread has returned (immediately if it
+    /// already has). Never resolves earlier: the watch sender is only ever
+    /// dropped, never sent on, so `changed()` returns `Err` exactly at close.
+    fn settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
+        #[cfg(test)]
+        self.settle_waiters
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let mut live = self.leg_live.clone();
+        async move { while live.changed().await.is_ok() {} }
+    }
+}
+
+/// Liveness guard for one warm leg: MOVE it into the blocking closure that
+/// runs the engine (bound first, so it drops after the engine and every
+/// other local, or during a panic unwind). Its drop is what
+/// [`WarmRun::settled`] waits for.
+pub(super) struct WarmLegLive(#[allow(dead_code)] tokio::sync::watch::Sender<()>);
+
+/// Remove `session_id`'s warm entry and wait until its engine leg can no
+/// longer write to the run: a parked leg is woken (its resolution sender is
+/// dropped, so it unwinds with `Park`), and an evicted leg that is still
+/// unwinding is awaited. Call before starting any other leg on the run.
+///
+/// No strong reference to the entry is held across the wait: the bridge
+/// upgrades its weak reference at every new input pause, so holding one
+/// would let a still-running leg park again instead of unwinding.
+async fn retire_warm_run(state: &AppState, session_id: &str) {
+    let Some(warm) = state.warm_runs.lock().unwrap().remove(session_id) else {
+        return;
+    };
+    drop(warm.resolution.lock().unwrap().take());
+    let settled = warm.settled();
+    drop(warm);
+    settled.await;
 }
 
 /// Kill switch: `CHIDORI_WARM_RESUME=0|false|off` restores unwind-and-replay
@@ -157,7 +214,12 @@ fn warm_evict_from_env() -> std::time::Duration {
 /// the exact shape the unwind path returns — and parks the engine thread
 /// awaiting the response. The caller spawns the leg and forwards its final
 /// result into the same outcome channel, so each HTTP request consumes
-/// exactly one outcome.
+/// exactly one outcome. The returned [`WarmLegLive`] must be moved into the
+/// leg's blocking closure.
+///
+/// Any previous entry for the session must already be retired
+/// ([`retire_warm_run`]): replacing it here would forget a leg that may
+/// still be writing.
 fn install_warm_run(
     state: &AppState,
     session_id: &str,
@@ -165,11 +227,16 @@ fn install_warm_run(
     Arc<WarmRun>,
     tokio::sync::mpsc::UnboundedSender<anyhow::Result<RunResult>>,
     crate::runtime::context::WarmInputBridge,
+    WarmLegLive,
 ) {
     let (outcome_tx, outcome_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (live_tx, live_rx) = tokio::sync::watch::channel(());
     let warm = Arc::new(WarmRun {
         resolution: StdMutex::new(None),
         outcomes: tokio::sync::Mutex::new(outcome_rx),
+        leg_live: live_rx,
+        #[cfg(test)]
+        settle_waiters: std::sync::atomic::AtomicUsize::new(0),
     });
     state
         .warm_runs
@@ -186,6 +253,8 @@ fn install_warm_run(
     let bridge_outcomes = outcome_tx.clone();
     let evict = state.warm_evict;
     let bridge_run_base = state.run_base.clone();
+    #[cfg(test)]
+    let evict_hook = state.warm_evict_unwind_hook.clone();
     let bridge = crate::runtime::context::WarmInputBridge::new(move |ctx, pending| {
         use crate::runtime::context::WarmInputWait;
         // The pause becomes externally visible when the outcome surfaces, so
@@ -239,9 +308,15 @@ fn install_warm_run(
         if let Some(warm) = bridge_warm.upgrade() {
             *warm.resolution.lock().unwrap() = None;
         }
+        #[cfg(test)]
+        if matches!(outcome, WarmInputWait::Park) {
+            if let Some(hook) = &evict_hook {
+                hook();
+            }
+        }
         outcome
     });
-    (warm, outcome_tx, bridge)
+    (warm, outcome_tx, bridge, WarmLegLive(live_tx))
 }
 
 /// Drop a session's warm entry when its run settled terminally (or its live
@@ -871,6 +946,8 @@ pub async fn serve(
         signal_inbox_locks: Arc::new(StdMutex::new(HashMap::new())),
         warm_runs: Arc::new(StdMutex::new(HashMap::new())),
         warm_evict: warm_evict_from_env(),
+        #[cfg(test)]
+        warm_evict_unwind_hook: None,
         lease_owner: Arc::new(format!(
             "chidori-serve-{}-{}",
             std::process::id(),
