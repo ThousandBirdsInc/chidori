@@ -1444,7 +1444,7 @@ impl<'a> Encoder<'a> {
             Internal::Iterator(it) => IntImg::Iterator(IterImg {
                 target: it.target.as_ref().map(|t| self.obj_ref(t)),
                 string: it.string.as_ref().map(str_img),
-                index: it.index as u64,
+                index: it.cursor.as_ref().map_or(it.index, |c| c.get()) as u64,
                 kind: iter_kind_tag(it.kind),
                 done: it.done,
             }),
@@ -2544,6 +2544,8 @@ impl<'a> Decoder<'a> {
                 index: it.index as usize,
                 kind: iter_kind_of(it.kind)?,
                 done: it.done,
+                // Registered below, once the target exists.
+                cursor: None,
             })),
             IntImg::ArrayBuffer(b) => Internal::ArrayBuffer(b.clone()),
             IntImg::TypedArray {
@@ -2709,6 +2711,20 @@ pub(crate) fn decode(vm: &mut Vm, img: &VmImage) -> R<()> {
         data.set_proto(proto);
         data.extensible = o.extensible;
         data.internal = internal;
+        // A Map/Set iterator's position is live again from here on.
+        if let Internal::Iterator(st) = &mut data.internal {
+            if let (
+                Some(coll),
+                IterKind::MapKeys
+                | IterKind::MapValues
+                | IterKind::MapEntries
+                | IterKind::SetValues
+                | IterKind::SetEntries,
+            ) = (st.target, st.kind)
+            {
+                st.cursor = Some(vm.coll_cursor(&coll, st.index));
+            }
+        }
         data.privates = privates;
         for (k, p) in props {
             data.own_insert(k, p);

@@ -1031,6 +1031,8 @@ impl Vm {
             rec_families,
             rec_calls: _,
             forin_pool: _,
+            // Weak positions over collections; holds no object.
+            coll_cursors: _,
             forin_hint: _,
             // Shapes, a key and prototype-chain levels: no object is kept
             // alive (a dictionary level is pinned by the epoch).
@@ -1332,6 +1334,7 @@ impl Trace for Internal {
                     index: _,
                     kind: _,
                     done: _,
+                    cursor: _,
                 } = &**it;
                 target.trace(t);
             }

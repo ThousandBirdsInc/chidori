@@ -4016,6 +4016,11 @@ pub struct IterState {
     pub index: usize,
     pub kind: IterKind,
     pub done: bool,
+    /// Map and Set iterators: the position, shared with the collection's
+    /// cursor table so that deleting an entry before it moves it back
+    /// (`Vm::coll_cursor`); `index` is unused for them. `None` for every
+    /// other kind.
+    pub cursor: Option<std::rc::Rc<std::cell::Cell<usize>>>,
 }
 
 /// A `SameValueZero`-keyed map/set key (NaN equal to NaN, +0 equal to -0).

@@ -210,6 +210,17 @@ impl Vm {
         string: Option<JsString>,
         kind: IterKind,
     ) -> Value {
+        let cursor = match (&target, kind) {
+            (
+                Some(t),
+                IterKind::MapKeys
+                | IterKind::MapValues
+                | IterKind::MapEntries
+                | IterKind::SetValues
+                | IterKind::SetEntries,
+            ) => Some(self.coll_cursor(t, 0)),
+            _ => None,
+        };
         Value::Object(self.alloc(ObjectData::new(
             Some(*proto),
             Internal::Iterator(Box::new(IterState {
@@ -219,6 +230,7 @@ impl Vm {
                 index: 0,
                 kind,
                 done: false,
+                cursor,
             })),
         )))
     }
@@ -417,6 +429,9 @@ impl Vm {
                     | IterKind::SetValues
                     | IterKind::SetEntries => {
                         let target = st.target;
+                        // The live position, which a delete before it has
+                        // already moved back (`Vm::coll_removed`).
+                        let idx = st.cursor.as_ref().map_or(idx, |c| c.get());
                         let entry = target.as_ref().and_then(|t| {
                             let tb = t.borrow();
                             match &tb.internal {
@@ -431,7 +446,10 @@ impl Vm {
                         });
                         match entry {
                             Some((k, v)) => {
-                                st.index += 1;
+                                match &st.cursor {
+                                    Some(c) => c.set(idx + 1),
+                                    None => st.index += 1,
+                                }
                                 Some(self.map_entry(kind, k, v))
                             }
                             None => None,

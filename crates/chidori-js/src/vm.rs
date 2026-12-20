@@ -323,6 +323,18 @@ pub struct GlobalLexical {
     pub is_const: bool,
 }
 
+/// See [`Vm::coll_cursors`].
+#[derive(Default)]
+pub(crate) struct CollCursors {
+    by_coll: std::collections::HashMap<
+        usize,
+        Vec<std::rc::Weak<std::cell::Cell<usize>>>,
+        std::hash::BuildHasherDefault<crate::fxhash::FxHasher>,
+    >,
+    added: usize,
+    sweep_at: usize,
+}
+
 pub struct Vm {
     pub realm: Realm,
     pub microtasks: VecDeque<Microtask>,
@@ -603,6 +615,13 @@ pub struct Vm {
     /// enumerators without parking — a pool miss, never a stale key). Pure
     /// perf: only the buffer allocation is reused. Bounded.
     pub(crate) forin_pool: Vec<Vec<crate::value::JsString>>,
+    /// Live Map/Set iteration positions, by collection (`ptr_id`). Storage
+    /// compacts on delete, so a position past a deleted entry must move
+    /// back one, or the entry after it would be skipped; a `clear` sends
+    /// every position back to the start. Iterators and `forEach` hold the
+    /// cells; entries here are weak and swept as they die
+    /// ([`Vm::coll_cursor`]).
+    pub(crate) coll_cursors: RefCell<CollCursors>,
     /// The last guarded for-in step's (object, key, slot) — see
     /// [`ForInHint`]. `Cell` because `for_in_next` publishes it under
     /// `&self`; fully re-verified at every use, cleared at `ForInPop` and
@@ -706,6 +725,7 @@ impl Vm {
             rec_families: Vec::new(),
             rec_calls: Vec::new(),
             forin_pool: Vec::new(),
+            coll_cursors: RefCell::default(),
             forin_hint: std::cell::Cell::new(None),
             keyed_adds: Vec::new(),
             str_finds: Box::new(std::array::from_fn(|_| None)),
@@ -2484,6 +2504,54 @@ impl Vm {
             }
         }
         Ok(out)
+    }
+
+    /// A new iteration position over the Map or Set `coll`, starting at
+    /// `at`, kept right by [`Vm::coll_removed`] while it is alive.
+    pub(crate) fn coll_cursor(&self, coll: &JsObject, at: usize) -> Rc<std::cell::Cell<usize>> {
+        let cell = Rc::new(std::cell::Cell::new(at));
+        let mut t = self.coll_cursors.borrow_mut();
+        // Dead positions (finished or dropped iterators) are swept once as
+        // many have been added as were alive after the last sweep.
+        if t.added >= t.sweep_at {
+            t.by_coll.retain(|_, v| {
+                v.retain(|w| w.strong_count() > 0);
+                !v.is_empty()
+            });
+            let live: usize = t.by_coll.values().map(Vec::len).sum();
+            t.sweep_at = live.max(64);
+            t.added = 0;
+        }
+        t.added += 1;
+        t.by_coll
+            .entry(coll.ptr_id())
+            .or_default()
+            .push(Rc::downgrade(&cell));
+        cell
+    }
+
+    /// The Map or Set `coll` lost the entry at `index` (`None`: all of
+    /// them): move every live position past it back.
+    pub(crate) fn coll_removed(&self, coll: &JsObject, index: Option<usize>) {
+        let mut t = self.coll_cursors.borrow_mut();
+        let id = coll.ptr_id();
+        let Some(v) = t.by_coll.get_mut(&id) else {
+            return;
+        };
+        v.retain(|w| {
+            let Some(c) = w.upgrade() else {
+                return false;
+            };
+            match index {
+                Some(i) if c.get() > i => c.set(c.get() - 1),
+                Some(_) => {}
+                None => c.set(0),
+            }
+            true
+        });
+        if v.is_empty() {
+            t.by_coll.remove(&id);
+        }
     }
 
     /// Whether `key` names an enumerable own property of the non-Proxy

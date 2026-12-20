@@ -380,17 +380,21 @@ fn install_map(vm: &mut Vm) {
     vm.define_method(&proto, "delete", 1, |vm, this, args| {
         let o = map_this(vm, &this)?;
         let removed = if let Internal::Map(m) = &mut o.borrow_mut().internal {
-            m.shift_remove(&MapKey(arg(args, 0))).is_some()
+            m.shift_remove_full(&MapKey(arg(args, 0))).map(|(i, ..)| i)
         } else {
-            false
+            None
         };
-        Ok(Value::Bool(removed))
+        if removed.is_some() {
+            vm.coll_removed(&o, removed);
+        }
+        Ok(Value::Bool(removed.is_some()))
     });
     vm.define_method(&proto, "clear", 0, |vm, this, _a| {
         let o = map_this(vm, &this)?;
         if let Internal::Map(m) = &mut o.borrow_mut().internal {
             m.clear();
         }
+        vm.coll_removed(&o, None);
         Ok(Value::Undefined)
     });
     vm.define_method(&proto, "forEach", 1, |vm, this, args| {
@@ -403,34 +407,21 @@ fn install_map(vm: &mut Vm) {
         // LIVE iteration (no snapshot): entries added during the walk are
         // visited, and a deleted-then-re-added entry moves to the end and is
         // visited AGAIN (it is a fresh entry in the spec's list). The storage
-        // compacts on delete, so a plain numeric cursor would drift: instead
-        // the cursor is re-derived each step from the most recent visited
-        // entry that still sits at (or before) the position it was visited at
-        // — one whose index grew was deleted and re-added, i.e. it no longer
-        // marks the frontier.
-        let mut visited: Vec<(MapKey, usize)> = Vec::new();
+        // compacts on delete, so the position is a registered cursor that a
+        // delete before it moves back (`Vm::coll_removed`).
+        let at = vm.coll_cursor(&o, 0);
         loop {
             let entry = {
                 if let Internal::Map(m) = &o.borrow().internal {
-                    let mut next = 0usize;
-                    for (k, at) in visited.iter().rev() {
-                        if let Some(idx) = m.get_index_of(k) {
-                            if idx <= *at {
-                                next = idx + 1;
-                                break;
-                            }
-                        }
-                    }
-                    m.get_index(next).map(|(k, v)| (k.clone(), v.clone(), next))
+                    m.get_index(at.get()).map(|(k, v)| (k.0.clone(), v.clone()))
                 } else {
                     None
                 }
             };
             match entry {
-                Some((k, v, at)) => {
-                    let kv = k.0.clone();
-                    visited.push((k, at));
-                    vm.call(cb.clone(), this_arg.clone(), &[v, kv, this.clone()])?;
+                Some((k, v)) => {
+                    at.set(at.get() + 1);
+                    vm.call(cb.clone(), this_arg.clone(), &[v, k, this.clone()])?;
                 }
                 None => break,
             }
@@ -511,17 +502,21 @@ fn install_set(vm: &mut Vm) {
     vm.define_method(&proto, "delete", 1, |vm, this, args| {
         let o = set_this(vm, &this)?;
         let removed = if let Internal::Set(s) = &mut o.borrow_mut().internal {
-            s.shift_remove(&MapKey(arg(args, 0))).is_some()
+            s.shift_remove_full(&MapKey(arg(args, 0))).map(|(i, ..)| i)
         } else {
-            false
+            None
         };
-        Ok(Value::Bool(removed))
+        if removed.is_some() {
+            vm.coll_removed(&o, removed);
+        }
+        Ok(Value::Bool(removed.is_some()))
     });
     vm.define_method(&proto, "clear", 0, |vm, this, _a| {
         let o = set_this(vm, &this)?;
         if let Internal::Set(s) = &mut o.borrow_mut().internal {
             s.clear();
         }
+        vm.coll_removed(&o, None);
         Ok(Value::Undefined)
     });
     vm.define_method(&proto, "forEach", 1, |vm, this, args| {
@@ -531,30 +526,19 @@ fn install_set(vm: &mut Vm) {
             return Err(vm.throw_type("Set.prototype.forEach callback is not a function"));
         }
         let this_arg = arg(args, 1);
-        // LIVE iteration with the re-derived cursor — see Map.prototype.forEach
-        // above for why a plain numeric index would drift on delete/re-add.
-        let mut visited: Vec<(MapKey, usize)> = Vec::new();
+        // LIVE iteration with a registered cursor — see Map.prototype.forEach.
+        let at = vm.coll_cursor(&o, 0);
         loop {
             let entry = {
                 if let Internal::Set(s) = &o.borrow().internal {
-                    let mut next = 0usize;
-                    for (k, at) in visited.iter().rev() {
-                        if let Some(idx) = s.get_index_of(k) {
-                            if idx <= *at {
-                                next = idx + 1;
-                                break;
-                            }
-                        }
-                    }
-                    s.get_index(next).map(|(k, _)| (k.clone(), next))
+                    s.get_index(at.get()).map(|(k, _)| k.0.clone())
                 } else {
                     None
                 }
             };
             match entry {
-                Some((k, at)) => {
-                    let v = k.0.clone();
-                    visited.push((k, at));
+                Some(v) => {
+                    at.set(at.get() + 1);
                     vm.call(cb.clone(), this_arg.clone(), &[v.clone(), v, this.clone()])?;
                 }
                 None => break,
@@ -849,8 +833,7 @@ fn set_this(vm: &mut Vm, this: &Value) -> Result<JsObject, Value> {
     }
 }
 
-/// Snapshot the elements of a Set receiver to a `Vec` (no live borrow held).
-/// Iterate `this`'s [[SetData]] LIVE (index-based, like the builtin
+/// Iterate `this`'s [[SetData]] LIVE (a registered cursor, like the builtin
 /// iterators): elements deleted mid-walk by a `has`/`keys` side effect are
 /// skipped, appended ones visited. `f` returns `false` to stop early.
 fn for_each_live_set_key(
@@ -862,21 +845,21 @@ fn for_each_live_set_key(
         Value::Object(o) => *o,
         _ => return Ok(()),
     };
-    let mut i = 0usize;
+    let at = vm.coll_cursor(&o, 0);
     loop {
         let k = {
             if let Internal::Set(s) = &o.borrow().internal {
-                s.get_index(i).map(|(k, _)| k.0.clone())
+                s.get_index(at.get()).map(|(k, _)| k.0.clone())
             } else {
                 None
             }
         };
         match k {
             Some(k) => {
+                at.set(at.get() + 1);
                 if !f(vm, k)? {
                     return Ok(());
                 }
-                i += 1;
             }
             None => return Ok(()),
         }
