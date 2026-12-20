@@ -6017,19 +6017,10 @@ impl Vm {
     pub(crate) fn object_spread(&mut self, target: &Value, src: &Value) -> Result<(), Value> {
         if let Value::Object(t) = target {
             if let Value::Object(s) = src {
-                // An ordinary source whose keys are its shape's plan: the
-                // plan is the key list (shared, not copied into a new one).
-                if let Some(plan) = self.plain_enumerable_keys(s) {
-                    for k in plan.iter() {
-                        let val = self.get_prop(src, k)?;
-                        t.borrow_mut().own_insert(k.clone(), Property::data(val));
-                    }
-                    return Ok(());
-                }
-                for k in self.enumerable_own_keys_dyn(s)? {
-                    let val = self.get_prop(src, &k)?;
+                self.copy_enumerable_own(s, &[], |_, k, val| {
                     t.borrow_mut().own_insert(k, Property::data(val));
-                }
+                    Ok(())
+                })?;
             } else if let Value::String(st) = src {
                 // A string's index properties are its UTF-16 CODE UNITS (an
                 // astral char spreads as two one-unit strings; a lone
@@ -6059,10 +6050,10 @@ impl Vm {
                 // Excluded keys are skipped before ANY source access
                 // (CopyDataProperties step 4.b.i): a proxy source must
                 // not observe a [[GetOwnProperty]]/[[Get]] for them.
-                for k in self.enumerable_own_keys_excluding(s, excluded)? {
-                    let val = self.get_prop(src, &k)?;
+                self.copy_enumerable_own(s, excluded, |_, k, val| {
                     t.borrow_mut().own_insert(k, Property::data(val));
-                }
+                    Ok(())
+                })?;
             } else if let Value::String(st) = src {
                 // A primitive-string source contributes its index keys — one
                 // per UTF-16 code unit (see object_spread above).

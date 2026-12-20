@@ -2497,6 +2497,59 @@ impl Vm {
             .is_some_and(|p| p.enumerable)
     }
 
+    /// CopyDataProperties / the `Object.assign` source loop: for each own
+    /// key of `src` (in `[[OwnPropertyKeys]]` order, minus `excluded`), read
+    /// its descriptor and, if it is still there and enumerable, its value,
+    /// and hand both to `put` — key by key, so a getter or a setter that
+    /// deletes a later key, or makes it non-enumerable, is seen, and a Proxy
+    /// source observes `getOwnPropertyDescriptor`/`get` interleaved.
+    pub(crate) fn copy_enumerable_own(
+        &mut self,
+        src: &JsObject,
+        excluded: &[PropertyKey],
+        mut put: impl FnMut(&mut Vm, PropertyKey, Value) -> Result<(), Value>,
+    ) -> Result<(), Value> {
+        let plan = {
+            let b = src.borrow();
+            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
+                b.own_shape().and_then(|s| s.forin_plan()).cloned()
+            } else {
+                None
+            }
+        };
+        if let Some(plan) = plan {
+            // An ordinary object's own data property is its own [[Get]]:
+            // one lookup gives the descriptor and the value.
+            for k in plan.iter() {
+                if excluded.contains(k) {
+                    continue;
+                }
+                let val = match src.borrow().own_get(k) {
+                    None => continue,
+                    Some(p) if !p.enumerable => continue,
+                    Some(p) => match &p.kind {
+                        PropertyKind::Data { value } => Some(value.clone()),
+                        _ => None,
+                    },
+                };
+                let val = match val {
+                    Some(v) => v,
+                    None => self.get_prop(&Value::Object(*src), k)?,
+                };
+                put(self, k.clone(), val)?;
+            }
+            return Ok(());
+        }
+        for k in self.own_property_keys(src)? {
+            if excluded.contains(&k) || !self.own_key_enumerable(src, &k)? {
+                continue;
+            }
+            let val = self.get_prop(&Value::Object(*src), &k)?;
+            put(self, k, val)?;
+        }
+        Ok(())
+    }
+
     /// Whether `key` is an enumerable own property of `obj` (proxy-aware). Used
     /// by `Object.values`/`entries` so the `[[GetOwnProperty]]` check and the
     /// subsequent `[[Get]]` interleave per key, matching the spec's observable

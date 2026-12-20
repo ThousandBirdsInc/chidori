@@ -1135,35 +1135,21 @@ fn install_object(vm: &mut Vm) {
             let so = vm.to_object(src)?;
             // Copy every enumerable own key (string and symbol), invoking
             // getters on the source and setters on the target. Proxy-aware.
-            // A plain source's keys are its shape's plan, read in place.
-            let plan = vm.plain_enumerable_keys(&so);
-            let listed;
-            let keys: &[PropertyKey] = match &plan {
-                Some(plan) => plan,
-                None => {
-                    listed = vm.enumerable_own_keys_dyn(&so)?;
-                    &listed
-                }
-            };
-            for k in keys {
+            // Key by key: a getter or setter that deletes a later key, or
+            // makes it non-enumerable, is seen before that key is copied.
+            vm.copy_enumerable_own(&so, &[], |vm, k, val| {
                 // Object.assign uses Set(target, key, value, true): a failed
                 // write (read-only / non-extensible target) throws a TypeError.
                 match k {
-                    // `target[name] = source[name]` in strict code is the
-                    // same [[Get]] and [[Set]], and goes through the
-                    // computed-key paths: one probe of a plain source, and
-                    // the cached shape step for a key the target gains.
-                    PropertyKey::Str(name) => {
-                        let name = Value::String(name.clone());
-                        let val = vm.elem_get(&Value::Object(so), &name)?;
-                        vm.elem_set(&Value::Object(target), &name, val, true)?;
-                    }
-                    PropertyKey::Sym(_) => {
-                        let val = vm.get_prop(&Value::Object(so), k)?;
-                        vm.set_prop_strict(&Value::Object(target), k, val)?;
-                    }
+                    // `target[name] = value` in strict code is the same
+                    // [[Set]], and goes through the computed-key path: the
+                    // cached shape step for a key the target gains.
+                    PropertyKey::Str(name) => vm
+                        .elem_set(&Value::Object(target), &Value::String(name), val, true)
+                        .map(|_| ()),
+                    PropertyKey::Sym(_) => vm.set_prop_strict(&Value::Object(target), &k, val),
                 }
-            }
+            })?;
         }
         Ok(Value::Object(target))
     });

@@ -708,3 +708,42 @@ fn typed_array_elements_are_enumerable_own_properties() {
         r#"{"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} [["0",7],["1",8]] [0,0]"#
     );
 }
+
+#[test]
+fn copy_data_properties_rereads_each_descriptor() {
+    // CopyDataProperties and Object.assign read each key's descriptor just
+    // before copying it: a getter that deletes a later key, or makes it
+    // non-enumerable, keeps it out of the copy.
+    assert_eq!(
+        run(r#"
+            const s = Symbol('s');
+            function mk() {
+                const o = { get a() {
+                    delete this.b;
+                    delete this[s];
+                    Object.defineProperty(this, 'c', {enumerable: false});
+                    return 1;
+                }, b: 2, c: 3, d: 4 };
+                o[s] = 5;
+                return o;
+            }
+            const {...rest} = mk();
+            const out = [Object.assign({}, mk()), {...mk()}, rest];
+            out.map(o => Reflect.ownKeys(o).map(String).join()).join(' ')
+        "#),
+        "a,d a,d a,d"
+    );
+    // A Proxy source sees getOwnPropertyDescriptor and get interleaved.
+    assert_eq!(
+        run(r#"
+            const log = [];
+            const p = new Proxy({a: 1, b: 2}, {
+                getOwnPropertyDescriptor(t, k) { log.push('gopd ' + k); return Reflect.getOwnPropertyDescriptor(t, k); },
+                get(t, k) { log.push('get ' + k); return t[k]; },
+            });
+            Object.assign({}, p); ({...p});
+            log.join()
+        "#),
+        "gopd a,get a,gopd b,get b,gopd a,get a,gopd b,get b"
+    );
+}
