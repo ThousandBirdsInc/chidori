@@ -373,14 +373,30 @@ impl DetachedAgentHub {
             &entry.state.lock().unwrap().descriptor.clone(),
         );
         // A pooled VM thread (see `chidori_js::threads`).
-        chidori_js::threads::spawn(AGENT_THREAD_STACK_BYTES, move || {
-            supervise_detached(hub(), &entry);
+        let worker_entry = entry.clone();
+        let spawned = spawn_agent_thread(move || {
+            supervise_detached(hub(), &worker_entry);
+            let mut state = worker_entry.state.lock().unwrap();
+            state.thread_live = false;
+            state.live_ctx = None;
+            worker_entry.signal.notify_all();
+        });
+        if let Err(err) = spawned {
+            // No thread will ever clear the claim taken above, so release it
+            // here: otherwise the agent reads as driven forever and no later
+            // send, stop, or timer re-drive would start it again. The
+            // descriptor stays `running` (with no driver), which is exactly
+            // the state the timer's driverless re-drive and `send`'s wake
+            // path recover from.
             let mut state = entry.state.lock().unwrap();
             state.thread_live = false;
             state.live_ctx = None;
+            drop(state);
             entry.signal.notify_all();
-        })
-        .map_err(|err| format!("chidori.agents.spawn: spawning agent thread: {err}"))?;
+            return Err(format!(
+                "chidori.agents.spawn: spawning agent thread: {err}"
+            ));
+        }
         Ok(())
     }
 
@@ -1152,6 +1168,35 @@ fn persist_descriptor(factory: &RunStoreFactory, descriptor: &AgentDescriptor) {
     let store = factory.store_for(&descriptor.run_id);
     if let Ok(bytes) = serde_json::to_vec_pretty(descriptor) {
         let _ = store.put_blob(AGENT_DESCRIPTOR_FILE, &bytes);
+    }
+}
+
+/// Start a detached agent's supervision closure on a pooled VM thread.
+fn spawn_agent_thread(f: impl FnOnce() + Send + 'static) -> std::io::Result<()> {
+    #[cfg(test)]
+    if test_hooks::take_injected_spawn_failure() {
+        return Err(std::io::Error::other("injected thread spawn failure"));
+    }
+    chidori_js::threads::spawn(AGENT_THREAD_STACK_BYTES, f).map(drop)
+}
+
+/// Test-only fault injection for paths that are otherwise unreachable in a
+/// test process (the OS refusing a thread).
+#[cfg(test)]
+mod test_hooks {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FAIL_NEXT_SPAWN: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Make the next agent-thread spawn on THIS thread fail.
+    pub(super) fn fail_next_spawn() {
+        FAIL_NEXT_SPAWN.with(|cell| cell.set(true));
+    }
+
+    pub(super) fn take_injected_spawn_failure() -> bool {
+        FAIL_NEXT_SPAWN.with(|cell| cell.replace(false))
     }
 }
 
@@ -1966,6 +2011,70 @@ mod tests {
         let outcome = wait_for_settled(&parts, &agent_name);
         assert_eq!(outcome["status"], json!("completed"), "{outcome}");
         assert_eq!(outcome["output"], json!({ "got": { "speed": "slow" } }));
+
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    #[test]
+    fn a_failed_agent_thread_spawn_does_not_strand_the_agent() {
+        // If the agent's thread cannot be started, `start_thread` must give
+        // back its `thread_live` claim. Otherwise the agent looks driven
+        // forever: a later send would not wake it and it would never run.
+        let dir = test_dir("spawn-failure");
+        write_module(
+            &dir,
+            "worker.ts",
+            r#"
+            export async function agent() {
+                const msg = await chidori.signal("go");
+                return { got: msg.payload };
+            }
+            "#,
+        );
+        let agent_name = unique("unstarted");
+        let path = dir.join("agent.ts");
+        let src = r#"
+            export async function agent() {
+                try {
+                    await chidori.agents.spawn("services/worker.ts", {}, { name: "__NAME__" });
+                    return { error: null };
+                } catch (err) {
+                    return { error: String(err) };
+                }
+            }
+        "#
+        .replace("__NAME__", &agent_name);
+        std::fs::write(&path, &src).unwrap();
+
+        let ctx = RuntimeContext::new();
+        let backend = test_backend(ctx.clone(), &dir);
+        test_hooks::fail_next_spawn();
+        let output = run_agent(&path, &src, &json!({}), &backend).unwrap();
+        // Disarm in case the spawn never reached the hook.
+        let _ = test_hooks::take_injected_spawn_failure();
+        assert!(
+            output["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("injected thread spawn failure")),
+            "{output}"
+        );
+
+        // The claim was released: the agent is not reported as live, and a
+        // send wakes it (status `running`, no driver) to completion.
+        let parts = install_parts_from(&backend, &ctx).unwrap();
+        let status = hub().status(&parts, &agent_name).unwrap();
+        assert_eq!(status["live"], json!(false), "{status}");
+        hub()
+            .send(
+                &parts,
+                &agent_name,
+                "go",
+                json!({ "n": 1 }),
+                json!({ "kind": "test" }),
+            )
+            .unwrap();
+        let outcome = wait_for_settled(&parts, &agent_name);
+        assert_eq!(outcome["status"], json!("completed"), "{outcome}");
+        assert_eq!(outcome["output"], json!({ "got": { "n": 1 } }));
 
         let _ = std::fs::remove_dir_all(dir);
     }
