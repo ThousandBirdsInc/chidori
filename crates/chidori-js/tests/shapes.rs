@@ -764,3 +764,21 @@ fn json_stringify_orders_index_keys_first() {
         r#"{"0":1,"length":3} {"1":3,"2":2,"x":1} {"2":"v","length":3} {"nested":{"1":3,"2":2,"x":1}}"#
     );
 }
+
+#[test]
+fn json_stringify_asks_a_bigint_member_for_to_json() {
+    // SerializeJSONProperty looks up toJSON on a BigInt value too, so a
+    // BigInt.prototype.toJSON serializes a BigInt member of a plain object;
+    // without one it is still a TypeError.
+    assert_eq!(
+        run(r#"
+            const plain = (() => { try { JSON.stringify({a: 1n}); return 'no error'; }
+                                   catch (e) { return e.constructor.name; } })();
+            BigInt.prototype.toJSON = function () { return this.toString() + 'n'; };
+            const out = [plain, JSON.stringify({a: 1n, b: [2n]}), JSON.stringify(3n)].join(' ');
+            delete BigInt.prototype.toJSON;
+            out
+        "#),
+        r#"TypeError {"a":"1n","b":["2n"]} "3n""#
+    );
+}

@@ -1740,9 +1740,9 @@ fn json_fast_value(
 ) -> Result<Option<bool>, Value> {
     Ok(match value {
         Value::Undefined | Value::Uninitialized | Value::Hole | Value::Symbol(_) => Some(false),
-        Value::BigInt(_) => {
-            return Err(vm.throw_type("Do not know how to serialize a BigInt"));
-        }
+        // A BigInt may have a `toJSON` on its prototype chain: the generic
+        // walk asks for it, and throws when there is none.
+        Value::BigInt(_) => None,
         Value::Null => {
             out.extend_from_slice(b"null");
             Some(true)
