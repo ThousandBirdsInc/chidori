@@ -3123,7 +3123,11 @@ mod tests {
         // attempt. The clean restart discards its log, so the retry re-runs
         // the spawn live — which only works if the failed attempt's child was
         // reaped and its registered name released. The child runs once per
-        // supervisor attempt.
+        // supervisor attempt: spawn is asynchronous and the runtime does not
+        // promise a spawned child runs before its spawner fails (a child that
+        // is reaped before it starts is a legitimate outcome — the clean
+        // restart discards the spawn record with the rest of the log), so the
+        // supervisor waits for the child's "ran" message before going on.
         let attempts = Arc::new(AtomicUsize::new(0));
         let child_runs = Arc::new(AtomicUsize::new(0));
         let mut registry = ToolRegistry::new();
@@ -3143,6 +3147,7 @@ mod tests {
             r#"
             export async function agent() {
                 await chidori.tool("child_ran", {});
+                await chidori.actors.send("parent", "ran", null);
                 return { ok: true };
             }
             "#,
@@ -3153,6 +3158,7 @@ mod tests {
             &r#"
             export async function agent() {
                 const kid = await chidori.actors.spawn("__CHILD__", {}, { name: "kid" });
+                await chidori.receive("ran");
                 const { n } = await chidori.tool("attempt", {});
                 if (n < 2) throw new Error("supervisor transient failure " + n);
                 const outcome = await chidori.actors.join(kid.pid);
