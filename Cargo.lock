@@ -456,6 +456,7 @@ dependencies = [
  "oxc",
  "serde",
  "serde_json",
+ "smallvec",
  "temporal_rs",
  "unicode-normalization",
 ]

@@ -4894,7 +4894,7 @@ impl Vm {
             }
         }
         // Wire the body's upvalues to the caller frame's live cells.
-        let mut upvalues: Vec<Rc<RefCell<Value>>> = Vec::new();
+        let mut upvalues = crate::value::Upvalues::new();
         for uv in &compiled.proto.upvalues {
             let idx = match *uv {
                 UpvalueSource::ParentCell(i) => i as usize,
@@ -5704,7 +5704,7 @@ impl Vm {
             Const::Func(p) => p.clone(),
             _ => return Err(self.throw_type("internal: bad closure const")),
         };
-        let upvalues = proto
+        let upvalues: crate::value::Upvalues = proto
             .upvalues()
             .iter()
             .map(|src| match src {
@@ -6017,6 +6017,15 @@ impl Vm {
     pub(crate) fn object_spread(&mut self, target: &Value, src: &Value) -> Result<(), Value> {
         if let Value::Object(t) = target {
             if let Value::Object(s) = src {
+                // An ordinary source whose keys are its shape's plan: the
+                // plan is the key list (shared, not copied into a new one).
+                if let Some(plan) = self.plain_enumerable_keys(s) {
+                    for k in plan.iter() {
+                        let val = self.get_prop(src, k)?;
+                        t.borrow_mut().own_insert(k.clone(), Property::data(val));
+                    }
+                    return Ok(());
+                }
                 for k in self.enumerable_own_keys_dyn(s)? {
                     let val = self.get_prop(src, &k)?;
                     t.borrow_mut().own_insert(k, Property::data(val));
@@ -10736,8 +10745,9 @@ impl Vm {
     pub fn make_closure(
         &self,
         proto: impl Into<crate::codecache::FuncRef>,
-        upvalues: Vec<Rc<RefCell<Value>>>,
+        upvalues: impl Into<crate::value::Upvalues>,
     ) -> JsObject {
+        let upvalues = upvalues.into();
         let proto: crate::codecache::FuncRef = proto.into();
         let kind = proto.kind();
         // `num_params` already holds ExpectedArgumentCount (leading params before

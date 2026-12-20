@@ -717,7 +717,7 @@ impl Vm {
                     crate::bytecode::FuncKind::Normal,
                 ))
                 .into(),
-                upvalues: Vec::new(),
+                upvalues: crate::value::Upvalues::new(),
                 home_object: None,
                 is_class_ctor: false,
                 captured_with: Vec::new(),
@@ -2433,6 +2433,18 @@ impl Vm {
         self.enumerable_own_keys_excluding(o, &[])
     }
 
+    /// The enumerable own keys of an ordinary object whose properties are
+    /// all enumerable and whose shape has a key plan: exactly the plan's
+    /// keys, in its order (as in `enumerable_own_string_keys`). `None` for
+    /// every other object.
+    pub(crate) fn plain_enumerable_keys(&self, o: &JsObject) -> Option<Rc<[PropertyKey]>> {
+        let b = o.borrow();
+        if !matches!(b.internal, Internal::Ordinary) || !b.all_own_enumerable() {
+            return None;
+        }
+        b.own_shape()?.forin_plan().cloned()
+    }
+
     /// Own enumerable keys, skipping `excluded` BEFORE any per-key descriptor
     /// access (CopyDataProperties: a proxy source must not observe a
     /// [[GetOwnProperty]] for an excluded key).
@@ -2441,20 +2453,12 @@ impl Vm {
         o: &JsObject,
         excluded: &[PropertyKey],
     ) -> Result<Vec<PropertyKey>, Value> {
-        {
-            // As in `enumerable_own_string_keys`: an ordinary object with
-            // every property enumerable and a key plan has exactly the
-            // plan's keys, in its order.
-            let b = o.borrow();
-            if matches!(b.internal, Internal::Ordinary) && b.all_own_enumerable() {
-                if let Some(plan) = b.own_shape().and_then(|s| s.forin_plan()) {
-                    return Ok(plan
-                        .iter()
-                        .filter(|k| !excluded.contains(k))
-                        .cloned()
-                        .collect());
-                }
-            }
+        if let Some(plan) = self.plain_enumerable_keys(o) {
+            return Ok(plan
+                .iter()
+                .filter(|k| !excluded.contains(k))
+                .cloned()
+                .collect());
         }
         let keys = self.own_property_keys(o)?;
         let is_proxy = matches!(o.borrow().internal, Internal::Proxy(_));

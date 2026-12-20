@@ -637,6 +637,10 @@ pub(crate) struct KeyedAdd {
 /// enough that one write in five took that path.
 const KEYED_ADDS: usize = 1024;
 
+/// The prototype chain an add plan checked: at most [`IC_MAX_DEPTH`]
+/// objects, held in place.
+type AddChain = smallvec::SmallVec<[JsObject; IC_MAX_DEPTH]>;
+
 /// The table index for a write of `key` to an object at `shape`: the shape's
 /// number ([`crate::shape::Shape::id`], not its address, so the spread does
 /// not depend on the allocator) mixed with the key's length and its first
@@ -1126,7 +1130,7 @@ impl Vm {
         o: &JsObject,
         key: &PropertyKey,
         ic: Option<&IcEntry>,
-    ) -> Option<(Rc<crate::shape::Shape>, Vec<JsObject>)> {
+    ) -> Option<(Rc<crate::shape::Shape>, AddChain)> {
         let plain = match key {
             PropertyKey::Str(name) => plain_key(name),
             PropertyKey::Sym(_) => false,
@@ -1145,7 +1149,7 @@ impl Vm {
             }
             (from, b.proto)
         };
-        let mut chain = Vec::new();
+        let mut chain = AddChain::new();
         while let Some(c) = cur {
             let next = {
                 let b = c.borrow();

@@ -205,6 +205,32 @@ fn inline_repr(s: &str) -> Option<Repr> {
     }
 }
 
+/// The inline representation of WELL-FORMED UTF-16 `units`, encoded with no
+/// intermediate `String`; `None` when the UTF-8 encoding is longer than
+/// [`INLINE_CAP`] bytes.
+fn inline_from_units(units: &[u16]) -> Option<Repr> {
+    let mut buf = [0u8; INLINE_CAP];
+    let mut len = 0;
+    for c in char::decode_utf16(units.iter().copied()) {
+        let c = c.unwrap_or(char::REPLACEMENT_CHARACTER);
+        let end = len + c.len_utf8();
+        if end > INLINE_CAP {
+            return None;
+        }
+        c.encode_utf8(&mut buf[len..end]);
+        len = end;
+    }
+    let ascii = if buf[..len].is_ascii() {
+        INLINE_ASCII
+    } else {
+        0
+    };
+    Some(Repr::Inline {
+        meta: len as u8 | ascii,
+        buf,
+    })
+}
+
 /// Zero-allocation assembly of a short well-formed string from well-formed
 /// PIECES — a flat string's bytes, ASCII digits — straight into the inline
 /// representation. Nothing is re-validated piece by piece (the pieces are
@@ -464,6 +490,14 @@ impl JsString {
     /// Takes the `Utf8` arm when the result is well-formed.
     pub fn from_code_units(units: &[u16]) -> Self {
         if crate::wtf8::is_well_formed(units) {
+            // A short result (`s[i]`, `charAt`, a few units) is encoded
+            // straight into the inline representation: no `String` to
+            // allocate and free on the way.
+            if units.len() <= INLINE_CAP {
+                if let Some(r) = inline_from_units(units) {
+                    return JsString(r);
+                }
+            }
             // Well-formed ⇒ `from_utf16` cannot fail. The unit count is the
             // input length — record it rather than rediscovering it later
             // (inline strings recount on demand: ≤14 bytes).
@@ -4188,13 +4222,22 @@ pub enum NativeKind {
     FunctionCall,
 }
 
+/// How many captured cells a closure holds without a buffer of their own:
+/// most closures capture one or two bindings.
+pub const UPVALUES_INLINE: usize = 2;
+
+/// A closure's captured cells (see [`BytecodeFunction::upvalues`]).
+pub type Upvalues = smallvec::SmallVec<[Rc<RefCell<Value>>; UPVALUES_INLINE]>;
+
 #[derive(Clone)]
 pub struct BytecodeFunction {
     /// The compiled function. One read from the on-disk cache is decoded the
     /// first time anything looks inside it, normally its first call.
     pub proto: crate::codecache::ProtoCell,
-    /// Captured variables (closure environment), one cell per upvalue descriptor.
-    pub upvalues: Vec<Rc<RefCell<Value>>>,
+    /// Captured variables (closure environment), one cell per upvalue
+    /// descriptor. Up to [`UPVALUES_INLINE`] are held in place, in the
+    /// function's own allocation.
+    pub upvalues: Upvalues,
     /// For methods: the object the method was defined on (used by `super`).
     pub home_object: Option<JsObject>,
     /// For class constructors only.

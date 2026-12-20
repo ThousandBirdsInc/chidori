@@ -2170,7 +2170,7 @@ impl<'a> Decoder<'a> {
                 img.proto.path, img.proto.unit
             ))
         })?;
-        let mut upvalues = Vec::with_capacity(img.upvalues.len());
+        let mut upvalues = crate::value::Upvalues::with_capacity(img.upvalues.len());
         for c in &img.upvalues {
             upvalues.push(self.cell(c)?);
         }

@@ -656,7 +656,7 @@ impl Vm {
         };
         let bf = Rc::new(BytecodeFunction {
             proto: proto.into(),
-            upvalues: Vec::new(),
+            upvalues: crate::value::Upvalues::new(),
             home_object: None,
             is_class_ctor: false,
             captured_with: Vec::new(),

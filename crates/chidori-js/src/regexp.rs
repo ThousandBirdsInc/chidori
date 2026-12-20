@@ -1585,7 +1585,9 @@ impl Regex {
         };
         // One capture buffer for the whole search, cleared per start
         // position (a failed attempt may leave captures behind).
-        let mut caps: Caps = vec![None; self.group_count + 1];
+        // Made at the first attempt: a search the first-unit scan ends
+        // early allocates nothing.
+        let mut caps: Caps = Vec::new();
         // A search (not a sticky match, which is tried at `start` only)
         // for a pattern whose matches all begin with one of a known set of
         // ASCII code units starts attempts only where one of them is.
@@ -1602,7 +1604,11 @@ impl Regex {
             if at > input.len() {
                 return Ok(None);
             }
-            caps.fill(None);
+            if caps.is_empty() {
+                caps = vec![None; self.group_count + 1];
+            } else {
+                caps.fill(None);
+            }
             let attempt = ctx.match_node(&self.root, at, &mut caps, &|pos, _caps| Some(pos));
             // A blown budget poisons the whole attempt, whichever way it came
             // out: a `None` may be a match we never got to, and a `Some` may
@@ -2636,7 +2642,9 @@ impl Vm {
             }
         };
         let hidden = |value: Value| PropertyKind::Data { value };
-        let slots = vec![
+        // A dead RegExp's buffer when one is at hand.
+        let mut slots = crate::value::spare_slots(4);
+        slots.extend([
             // Hidden brand marker.
             hidden(Value::Bool(true)),
             // Internal source/flags strings used by exec to re-parse per call.
@@ -2644,7 +2652,7 @@ impl Vm {
             hidden(Value::str(flags)),
             // The writable lastIndex data property.
             hidden(Value::Number(0.0)),
-        ];
+        ]);
         let o = self.alloc(ObjectData::new_shaped_with(
             Some(self.realm.regexp_proto),
             shape,

@@ -320,14 +320,22 @@ pub fn kernelize_function(
 /// `u32::MAX` sentinels ("no finally", "no delegation return") are filtered.
 /// This must cover EVERY variant carrying a code index — a missed one would
 /// let the pass treat a jumped-into loop as single-entry.
-fn op_targets(op: &Op) -> Vec<u32> {
-    let mut out = Vec::new();
-    op_targets_into(op, &mut out);
+/// An op has at most two (a `try`'s catch and finally), so they are held in
+/// place.
+fn op_targets(op: &Op) -> smallvec::SmallVec<[u32; 2]> {
+    let mut out = smallvec::SmallVec::new();
+    op_targets_each(op, |t| out.push(t));
     out
 }
 
 /// [`op_targets`], appended to `out` (no allocation of its own).
 pub(crate) fn op_targets_into(op: &Op, out: &mut Vec<u32>) {
+    op_targets_each(op, |t| out.push(t));
+}
+
+/// [`op_targets`], each passed to `f`.
+#[inline]
+fn op_targets_each(op: &Op, mut f: impl FnMut(u32)) {
     match op {
         Op::Jump(t)
         | Op::JumpIfTrue(t)
@@ -336,23 +344,23 @@ pub(crate) fn op_targets_into(op: &Op, out: &mut Vec<u32>) {
         | Op::JumpIfFalsyPeek(t)
         | Op::JumpIfTruthyPeek(t)
         | Op::JumpIfNullishPeek(t)
-        | Op::JumpIfNullishDropUnder(t) => out.push(*t),
+        | Op::JumpIfNullishDropUnder(t) => f(*t),
         Op::CmpBranchFalse { target, .. }
         | Op::CmpBranchTrue { target, .. }
         | Op::CmpLocalConstBranchFalse { target, .. }
         | Op::CmpLocalConstBranchTrue { target, .. }
         | Op::CmpCellConstBranchFalse { target, .. }
         | Op::CmpCellConstBranchTrue { target, .. }
-        | Op::CompletionJump { target, .. } => out.push(*target),
+        | Op::CompletionJump { target, .. } => f(*target),
         Op::PushTryHandler { catch, finally } => {
             if *catch != u32::MAX {
-                out.push(*catch);
+                f(*catch);
             }
             if *finally != u32::MAX {
-                out.push(*finally);
+                f(*finally);
             }
         }
-        Op::MarkDelegationHandler(t) if *t != u32::MAX => out.push(*t),
+        Op::MarkDelegationHandler(t) if *t != u32::MAX => f(*t),
         _ => {}
     }
 }

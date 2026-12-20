@@ -1459,7 +1459,7 @@ impl Trace for BytecodeFunction {
             captured_with,
             captured_priv_env: _,
         } = self;
-        upvalues.trace(t);
+        upvalues.as_slice().trace(t);
         home_object.trace(t);
         captured_with.trace(t);
     }

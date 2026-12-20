@@ -64,6 +64,9 @@ jit = [
 native = ["dep:chidori-native"]
 
 [dependencies]
+# A closure's captured cells are held inline (most capture one or two), so a
+# closure is one allocation, not two. Already in the tree through oxc.
+smallvec = { version = "1", features = ["union"] }
 chidori-native = { path = "../chidori-native", version = "0.5.0", optional = true }
 # Front end only: we consume the oxc AST and write no lexer/parser of our own.
 # Parser + semantic analysis — deliberately NO `transformer` / `codegen`:
