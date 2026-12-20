@@ -174,6 +174,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0165 | Mark a batch of objects at a time, touching their memory first | Instructions −0.3%, mark time −15 to −19%, CPU time −1 to −3% (noisy) |
 | 0166 | Copy cached property, cell and element reads straight into the register | Instructions +0.3%, data writes −2.1%, CPU time about −1% (4 of 4 rounds, within noise) |
 | 0167 | Write captured bindings in the register loop | Instructions −0.6%, CPU time about −1% |
+| 0168 | Make an ordinary function's prototype object when it is first used | Instructions −0.14%, heap objects −5.8%, GC time −6% |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.
