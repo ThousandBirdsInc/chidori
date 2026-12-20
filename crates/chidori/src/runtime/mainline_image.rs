@@ -555,6 +555,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// An image holds the state of the code that took it: a frame's locals by
+    /// slot and its resume point by instruction. An imported module edited
+    /// between pause and resume (edit-and-resume) can keep every count the
+    /// unit digest looked at while moving its locals to other slots, so the
+    /// image must be refused and the run re-executed, exactly as with the
+    /// flag off.
+    #[test]
+    fn an_edited_import_is_not_restored_from_an_image() {
+        let _flag = FLAG_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let agent = r#"
+            import { ask } from "./helper.ts";
+            export async function agent(input, chidori) {
+                return await ask(input, chidori);
+            }
+        "#;
+        let before = r#"
+            export async function ask(input, chidori) {
+                let a, b;
+                b = input.q;
+                a = input.p;
+                const answer = await chidori.input("Approve?");
+                return [a, b, answer].join(",");
+            }
+        "#;
+        // Same names, constants and length; `a` and `b` trade slots.
+        let after = before.replace("let a, b;", "let b, a;");
+
+        let run = |flag_on: bool, dir: &Path| -> RunResult {
+            let _flag = if flag_on {
+                FlagGuard::on()
+            } else {
+                FlagGuard::off()
+            };
+            std::fs::create_dir_all(dir).unwrap();
+            let base = dir.join("runs");
+            let path = dir.join("agent.ts");
+            std::fs::write(&path, agent).unwrap();
+            std::fs::write(dir.join("helper.ts"), before).unwrap();
+            let input = serde_json::json!({ "p": "P", "q": "Q" });
+            let paused = engine(dir, &base).run_pausable(&path, &input).unwrap();
+            let pending = paused.paused.clone().expect("the agent pauses on input()");
+            std::fs::write(dir.join("helper.ts"), &after).unwrap();
+            let mut log = paused.call_log.clone().into_records();
+            log.push(delivery(pending.seq, &pending.prompt, "yes"));
+            engine(dir, &base)
+                .run_replay_pausable_with_host_promises_and_vfs_preserving_run_id(
+                    &path,
+                    &input,
+                    log,
+                    Vec::new(),
+                    crate::runtime::vfs::Vfs::new(),
+                    paused.run_id.clone(),
+                )
+                .unwrap()
+        };
+
+        let dir = scratch("mainline-image-edited-import");
+        let imaged = run(true, &dir.join("imaged"));
+        let replayed = run(false, &dir.join("replayed"));
+        assert_eq!(replayed.output, serde_json::json!("P,Q,yes"));
+        assert_eq!(imaged.output, replayed.output);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Flag off is the default, and the default must be the old path exactly:
     /// no image written, no image read, and the pause still unwinds.
     #[test]

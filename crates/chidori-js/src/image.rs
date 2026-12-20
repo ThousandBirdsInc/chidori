@@ -141,6 +141,16 @@ impl Fnv {
     }
 }
 
+impl std::io::Write for Fnv {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        Fnv::write(self, bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Compilation units
 // ---------------------------------------------------------------------------
@@ -201,11 +211,16 @@ fn resolve_proto(root: &Rc<FuncProto>, path: &[u32]) -> Option<Rc<FuncProto>> {
     Some(cur)
 }
 
-/// Structural digest of a unit's proto tree — op counts, const shapes, cell
-/// and upvalue counts. Two compilations of the same source agree; a compiler
-/// change or a different source does not.
+/// Digest of a unit's proto tree — the engine build, then each function's
+/// instructions, constants, and cell and upvalue counts. Two compilations of
+/// the same source by the same build agree. Anything else must not: a frame
+/// in the image names its resume point by instruction index and its locals
+/// by slot, so an edit that keeps every count but moves a local to another
+/// slot (or another build's compiler) would otherwise resume the old state
+/// in the new code.
 fn unit_digest(root: &Rc<FuncProto>) -> u64 {
     let mut h = Fnv::new();
+    h.str(env!("CHIDORI_JS_BUILD_ID"));
     let mut stack = vec![root.clone()];
     let mut seen: HashSet<usize> = HashSet::new();
     while let Some(proto) = stack.pop() {
@@ -214,6 +229,9 @@ fn unit_digest(root: &Rc<FuncProto>) -> u64 {
         }
         h.str(&proto.name);
         h.u64(proto.code.len() as u64);
+        // Writing into the hasher cannot fail; an op that does not encode
+        // (none does) leaves only a shorter digest.
+        let _ = bincode::serialize_into(&mut h, &proto.code);
         h.u32(proto.num_locals);
         h.u32(proto.num_cells);
         h.u32(proto.num_params);
