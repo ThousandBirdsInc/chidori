@@ -690,3 +690,21 @@ fn cached_keyed_adds_follow_ordinary_set() {
         r#"alpha|beta|gamma_long_property_name|d;1395;5;0;zeta;0;0;0;0;0;3;a;a;no;42;_i;own;inherited;kappa;1,3,length,-0,b;1;n;zero;2;0;40;39;{"k0":0,"k1":1,"k2":2};n1999;1234"#
     );
 }
+
+#[test]
+fn typed_array_elements_are_enumerable_own_properties() {
+    // Integer-indexed elements are enumerable own data properties
+    // (10.4.5.1): every EnumerableOwnProperties / CopyDataProperties user
+    // must see them, not only Object.keys.
+    assert_eq!(
+        run(r#"
+            const ta = new Uint8Array([7, 8]);
+            const {...rest} = ta;
+            [JSON.stringify(ta), JSON.stringify({...ta}),
+             JSON.stringify(Object.assign({}, ta)), JSON.stringify(rest),
+             JSON.stringify(Object.entries(ta)),
+             JSON.stringify(Object.values(new Float64Array(2)))].join(' ')
+        "#),
+        r#"{"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} {"0":7,"1":8} [["0",7],["1",8]] [0,0]"#
+    );
+}

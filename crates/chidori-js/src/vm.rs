@@ -2477,28 +2477,24 @@ impl Vm {
                     _ => false,
                 }
             } else {
-                let b = o.borrow();
-                match b.own_get(&k) {
-                    Some(p) => p.enumerable,
-                    None => match &b.internal {
-                        Internal::Array(arr) => k
-                            .array_index()
-                            .and_then(|i| arr.get(i as usize))
-                            .map(|v| !matches!(v, Value::Hole))
-                            .unwrap_or(false),
-                        Internal::StringObj(s) => k
-                            .array_index()
-                            .map(|i| (i as usize) < s.len_utf16())
-                            .unwrap_or(false),
-                        _ => false,
-                    },
-                }
+                self.ordinary_own_key_enumerable(o, &k)
             };
             if enumerable {
                 out.push(k);
             }
         }
         Ok(out)
+    }
+
+    /// Whether `key` names an enumerable own property of the non-Proxy
+    /// `obj`: a stored property, or one an exotic object supplies (array
+    /// and typed-array elements, string indices, module exports).
+    fn ordinary_own_key_enumerable(&self, obj: &JsObject, key: &PropertyKey) -> bool {
+        if let Some(p) = obj.borrow().own_get(key) {
+            return p.enumerable;
+        }
+        crate::builtins::fundamental::own_property_descriptor(self, obj, key)
+            .is_some_and(|p| p.enumerable)
     }
 
     /// Whether `key` is an enumerable own property of `obj` (proxy-aware). Used
@@ -2516,22 +2512,7 @@ impl Vm {
                 _ => false,
             });
         }
-        let b = obj.borrow();
-        Ok(match b.own_get(key) {
-            Some(p) => p.enumerable,
-            None => match &b.internal {
-                Internal::Array(arr) => key
-                    .array_index()
-                    .and_then(|i| arr.get(i as usize))
-                    .map(|v| !matches!(v, Value::Hole))
-                    .unwrap_or(false),
-                Internal::StringObj(s) => key
-                    .array_index()
-                    .map(|i| (i as usize) < s.len_utf16())
-                    .unwrap_or(false),
-                _ => false,
-            },
-        })
+        Ok(self.ordinary_own_key_enumerable(obj, key))
     }
 
     /// `Object.keys` of an ordinary object whose shape has a key plan
