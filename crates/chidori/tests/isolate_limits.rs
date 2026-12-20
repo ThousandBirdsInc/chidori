@@ -190,6 +190,34 @@ fn every_worker_thread_is_confined() {
     );
 }
 
+/// The worker runs untrusted code, so it must not inherit the parent's
+/// credentials: host-only secrets and provider keys stay in the parent.
+#[test]
+fn the_worker_environment_holds_no_host_credentials() {
+    let agent = write_agent(
+        "env",
+        r#"
+        import { run } from "chidori:agent";
+        run(async () => ({}));
+        "#,
+    );
+    let out = run_isolated(
+        &agent,
+        &[
+            ("CHIDORI_ISOLATE_SELFTEST", "env"),
+            ("CHIDORI_SECRET_ENV", "{}"),
+            ("OPENAI_API_KEY", "sk-test-not-a-real-key"),
+            ("AWS_SECRET_ACCESS_KEY", "test-not-a-real-key"),
+        ],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let _ = fs::remove_dir_all(agent.parent().unwrap());
+    assert!(
+        stderr.contains("env-clean"),
+        "the worker inherited a host credential; stderr={stderr}"
+    );
+}
+
 #[test]
 fn filesystem_writes_are_blocked_when_confined() {
     // Probe a file create once the sandbox is in place. The OS filesystem-write

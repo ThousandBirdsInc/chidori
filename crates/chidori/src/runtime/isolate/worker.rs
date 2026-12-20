@@ -488,6 +488,22 @@ fn run_selftest(mode: &str, sandbox: &crate::runtime::isolate::sandbox::SandboxO
             eprintln!("isolate-selftest: exec-memory-not-blocked");
             std::process::exit(94);
         }
+        // The worker's environment must hold no host credential: the
+        // supervisor starts it from `worker_env`, not its own environment.
+        "env" => {
+            let leaked: Vec<String> = std::env::vars_os()
+                .map(|(k, _)| k.to_string_lossy().into_owned())
+                .filter(|k| {
+                    k == "CHIDORI_SECRET_ENV" || k.ends_with("_API_KEY") || k.starts_with("AWS_")
+                })
+                .collect();
+            if leaked.is_empty() {
+                eprintln!("isolate-selftest: env-clean");
+                std::process::exit(0);
+            }
+            eprintln!("isolate-selftest: env-leaked {leaked:?}");
+            std::process::exit(92);
+        }
         // Every thread of the worker — not only the one that applied them —
         // must carry the seccomp filter and be out of the network namespace
         // it started in (each thread's `unshare` makes its own, empty one): a

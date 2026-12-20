@@ -172,6 +172,11 @@ fn spawn_worker() -> Result<SpawnedWorker> {
         SANDBOX_NOTES_RELAYED.swap(true, std::sync::atomic::Ordering::Relaxed);
     let mut child = Command::new(&exe)
         .arg("__run-worker")
+        // The worker runs untrusted code: it starts from an empty environment
+        // plus what it reads to run JavaScript, never the parent's
+        // credentials (see `worker_env`).
+        .env_clear()
+        .envs(worker_env(std::env::vars_os()))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -194,6 +199,57 @@ fn spawn_worker() -> Result<SpawnedWorker> {
         from_child,
         spawned_at: Instant::now(),
     })
+}
+
+/// The environment an isolate worker starts with, out of the parent's.
+///
+/// The worker computes JavaScript and nothing else: every credential-bearing
+/// effect (providers, HTTP with secret substitution, MCP, app data, the run
+/// store) is brokered to this process. So it gets the `CHIDORI_*` settings
+/// that shape a run (limits, determinism, the guest-visible
+/// `CHIDORI_AGENT_ENV`, diagnostics) and a few process basics — and not the
+/// host-only secret carriers (`CHIDORI_SECRET_ENV`, `CHIDORI_APP_DATA`,
+/// `CHIDORI_MCP_CONFIG`, the run store), any variable whose name says it holds
+/// a key, token, secret or password, or anything else (provider API keys,
+/// cloud credentials). Were the sandbox ever escaped, the process environment
+/// is the first thing read.
+pub(crate) fn worker_env(
+    vars: impl Iterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
+) -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
+    const BASICS: &[&str] = &[
+        "PATH",
+        "LANG",
+        "TZ",
+        "GLIBC_TUNABLES",
+        "RUST_BACKTRACE",
+        "RUST_LIB_BACKTRACE",
+        "RUST_LOG",
+        "LLVM_PROFILE_FILE",
+    ];
+    const HOST_ONLY: &[&str] = &[
+        "CHIDORI_SECRET_ENV",
+        "CHIDORI_APP_DATA",
+        "CHIDORI_MCP_CONFIG",
+        "CHIDORI_RUN_STORE",
+        "CHIDORI_DB_PATH",
+        "CHIDORI_RUN_DB",
+    ];
+    vars.filter(|(name, _)| {
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        if BASICS.contains(&name) || name.starts_with("LC_") {
+            return true;
+        }
+        let Some(rest) = name.strip_prefix("CHIDORI_") else {
+            return false;
+        };
+        let credential = ["KEY", "TOKEN", "SECRET", "PASSWORD", "CREDENTIAL"]
+            .iter()
+            .any(|w| rest.contains(w));
+        !credential && !HOST_ONLY.iter().any(|h| name.starts_with(h))
+    })
+    .collect()
 }
 
 /// Shared post-broker teardown: disarm the watchdog, close the pipes, reap the
@@ -655,4 +711,43 @@ fn exit_cause(status: &std::process::ExitStatus) -> Option<String> {
 #[cfg(not(unix))]
 fn exit_cause(_status: &std::process::ExitStatus) -> Option<String> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::worker_env;
+
+    #[test]
+    fn worker_env_keeps_run_settings_and_drops_credentials() {
+        let parent = [
+            ("CHIDORI_JS_OP_BUDGET", "100"),
+            ("CHIDORI_AGENT_ENV", "{\"A\":\"__CHIDORI_SECRET__x__\"}"),
+            ("CHIDORI_ISOLATE", "off"),
+            ("GLIBC_TUNABLES", "glibc.malloc.hugetlb=1"),
+            ("LC_ALL", "C"),
+            ("CHIDORI_SECRET_ENV", "{}"),
+            ("CHIDORI_APP_DATA", "{}"),
+            ("CHIDORI_MCP_CONFIG", "{}"),
+            ("CHIDORI_RUN_STORE_SECRET_ACCESS_KEY", "s"),
+            ("CHIDORI_ANTHROPIC_COMPAT_KEY", "k"),
+            ("CHIDORI_API_KEY", "k"),
+            ("ANTHROPIC_API_KEY", "k"),
+            ("AWS_SESSION_TOKEN", "t"),
+            ("HOME", "/root"),
+        ];
+        let kept: Vec<String> = worker_env(parent.iter().map(|(k, v)| (k.into(), v.into())))
+            .into_iter()
+            .map(|(k, _)| k.into_string().unwrap())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                "CHIDORI_JS_OP_BUDGET",
+                "CHIDORI_AGENT_ENV",
+                "CHIDORI_ISOLATE",
+                "GLIBC_TUNABLES",
+                "LC_ALL"
+            ]
+        );
+    }
 }
