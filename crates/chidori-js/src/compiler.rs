@@ -1024,6 +1024,14 @@ struct FnCtx {
     /// the active call (outer frames) rather than the definition site.
     cur_pos: u32,
     consts: Vec<Const>,
+    /// The string constants of `consts[..str_indexed]`, each at its first
+    /// index ([`Compiler::intern_str`]); built once the table is long.
+    str_index: std::collections::HashMap<
+        JsString,
+        u32,
+        std::hash::BuildHasherDefault<crate::fxhash::FxHasher>,
+    >,
+    str_indexed: usize,
     scopes: Vec<Scope>,
     num_cells: u32,
     upvalues: Vec<UpvalueSource>,
@@ -1145,6 +1153,8 @@ impl FnCtx {
             pos: Vec::new(),
             cur_pos: 0,
             consts: Vec::new(),
+            str_index: Default::default(),
+            str_indexed: 0,
             scopes: Vec::new(),
             num_cells: 0,
             upvalues: Vec::new(),
@@ -1511,13 +1521,28 @@ impl Compiler {
     }
 
     fn intern_str(&mut self, js: JsString) -> u32 {
-        // Dedup string constants.
+        // Dedup string constants: the first equal string's index. A short
+        // table is scanned; a long one is looked up in an index of its
+        // strings, brought up to date first (constants are only appended).
+        const SCAN_MAX: usize = 16;
         let c = self.cur();
-        for (i, k) in c.consts.iter().enumerate() {
-            if let Const::String(existing) = k {
-                if *existing == js {
-                    return i as u32;
+        if c.consts.len() <= SCAN_MAX {
+            for (i, k) in c.consts.iter().enumerate() {
+                if let Const::String(existing) = k {
+                    if *existing == js {
+                        return i as u32;
+                    }
                 }
+            }
+        } else {
+            for (i, k) in c.consts.iter().enumerate().skip(c.str_indexed) {
+                if let Const::String(s) = k {
+                    c.str_index.entry(s.clone()).or_insert(i as u32);
+                }
+            }
+            c.str_indexed = c.consts.len();
+            if let Some(&i) = c.str_index.get(&js) {
+                return i;
             }
         }
         c.consts.push(Const::String(js));
@@ -2273,7 +2298,11 @@ impl Compiler {
         // torn down — the linker needs these to share export cells, and they are
         // the module's stable cells (filled in place, never Rc-replaced).
         let cell_of_name = self.capture_toplevel_cells();
-        self.cur().stable_cells = cell_of_name.values().copied().collect();
+        // Sorted: the map's order varies from run to run, and the compiled
+        // function should not.
+        let mut stable: Vec<u32> = cell_of_name.values().copied().collect();
+        stable.sort_unstable();
+        self.cur().stable_cells = stable;
         self.emit(Op::LoadUndefined);
         self.emit(Op::Return);
         self.exit_scope();

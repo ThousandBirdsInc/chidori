@@ -141,3 +141,60 @@ fn the_directory_is_filled_once_and_survives_garbage() {
     assert_eq!(e.vm.to_string_lossy(&v), "42");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Compiling the same source twice gives the same bytes, so a cache file
+/// depends only on the source and the build.
+#[test]
+fn compiling_twice_encodes_the_same_bytes() {
+    let a = encode(&compile_script(PROGRAM).unwrap(), PROGRAM).unwrap();
+    let b = encode(&compile_script(PROGRAM).unwrap(), PROGRAM).unwrap();
+    assert!(a == b, "script encodings differ");
+
+    // A module's top-level bindings (its stable cells) come from a map
+    // whose order varies from one compile to the next.
+    let mut src = String::new();
+    for i in 0..64 {
+        src.push_str(&format!("let v{i} = {i};\n"));
+    }
+    src.push_str("export function sum() { return v0 + v63; }\n");
+    let module = |src: &str| {
+        let m = chidori_js::compiler::compile_module(src).expect("compiles");
+        encode(&m.proto, src).expect("encodes")
+    };
+    let first = module(&src);
+    for _ in 0..4 {
+        assert!(module(&src) == first, "module encodings differ");
+    }
+}
+
+/// A function with many string constants keeps one entry per distinct
+/// string, at its first use.
+#[test]
+fn string_constants_are_deduplicated_in_long_tables() {
+    let mut body = String::new();
+    for round in 0..2 {
+        for i in 0..40 {
+            body.push_str(&format!("o.p{i} = {round};\n"));
+        }
+    }
+    let src = format!("var o = {{}};\n{body}o.p0 + o.p39");
+    let proto = compile_script(&src).unwrap();
+    let strings: Vec<String> = proto
+        .consts
+        .iter()
+        .filter_map(|k| match k {
+            chidori_js::bytecode::Const::String(s) => Some(s.as_str().to_string()),
+            _ => None,
+        })
+        .collect();
+    let mut distinct = strings.clone();
+    distinct.sort();
+    distinct.dedup();
+    assert_eq!(strings.len(), distinct.len(), "duplicates in {strings:?}");
+    for i in 0..40 {
+        assert!(strings.contains(&format!("p{i}")), "p{i} missing");
+    }
+    let mut e = Engine::new();
+    let v = e.eval(&src).unwrap();
+    assert_eq!(e.vm.to_string_lossy(&v), "2");
+}

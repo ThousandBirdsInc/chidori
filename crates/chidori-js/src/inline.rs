@@ -175,7 +175,12 @@ struct Decls {
 
 /// The unit-wide state of a rewrite.
 struct Unit {
-    callees: HashMap<usize, Rc<Callee>>,
+    /// Each function declaration found so far, by address: what copying it
+    /// takes, or `None` when it is not worth copying. Filled when its
+    /// parent's declarations are first looked at (in the first round,
+    /// before anything in the parent's subtree was rewritten), so only
+    /// functions some scope declares are examined.
+    callees: HashMap<usize, Option<Rc<Callee>>>,
     /// Which functions' copies each function holds (by address): a copy
     /// keeps its function alive, so no function may come to hold a copy of
     /// itself through others.
@@ -228,8 +233,7 @@ pub fn inline_tree(root: &mut FuncProto) {
         fresh: HashMap::default(),
         made: HashMap::default(),
     };
-    snapshot(root, &mut unit);
-    if unit.callees.is_empty() {
+    if children(root).next().is_none() {
         return;
     }
     // Each round expands the calls the copies of the last one brought in
@@ -269,18 +273,6 @@ fn children(f: &FuncProto) -> impl Iterator<Item = &Rc<FuncProto>> {
         Const::Func(c) => Some(c.get()),
         _ => None,
     })
-}
-
-fn snapshot(f: &FuncProto, unit: &mut Unit) {
-    for c in children(f) {
-        let addr = Rc::as_ptr(c) as usize;
-        if let std::collections::hash_map::Entry::Vacant(e) = unit.callees.entry(addr) {
-            if let Some(callee) = callee_of(c, addr) {
-                e.insert(Rc::new(callee));
-            }
-        }
-        snapshot(c, unit);
-    }
 }
 
 fn fix_exits(f: &mut FuncProto, pcmaps: &HashMap<usize, Vec<u32>>) {
@@ -378,7 +370,7 @@ fn level_of(f: &FuncProto, unit: &mut Unit) -> Level {
     }
 }
 
-fn decls_of(f: &FuncProto, unit: &Unit) -> Decls {
+fn decls_of(f: &FuncProto, unit: &mut Unit) -> Decls {
     let mut cells: HashMap<u32, Option<Rc<Callee>>> = HashMap::default();
     let mut locals: HashMap<u32, Option<Rc<Callee>>> = HashMap::default();
     let mut globals: HashMap<String, Option<Rc<Callee>>> = HashMap::default();
@@ -387,10 +379,18 @@ fn decls_of(f: &FuncProto, unit: &Unit) -> Decls {
         let Some(Const::Func(child)) = f.consts.get(k as usize) else {
             continue;
         };
+        if !matches!(
+            w[1],
+            Op::StoreCell(_) | Op::StoreLocal(_) | Op::DefineGlobalFunc { .. }
+        ) {
+            continue;
+        }
+        let addr = Rc::as_ptr(child.get()) as usize;
         let callee = unit
             .callees
-            .get(&(Rc::as_ptr(child.get()) as usize))
-            .cloned();
+            .entry(addr)
+            .or_insert_with(|| callee_of(child.get(), addr).map(Rc::new))
+            .clone();
         match w[1] {
             Op::StoreCell(c) => {
                 // A cell stored twice has no one function to copy.
@@ -504,7 +504,7 @@ fn ends_flow(op: &ROp) -> bool {
 
 /// Visit every register field of a copyable op (`None` for an op a copy
 /// may not hold). Range operands (`at`) shift with their base.
-fn regs_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u16)) -> Option<()> {
+fn regs_mut(op: &mut ROp, f: &mut impl FnMut(&mut u16)) -> Option<()> {
     match op {
         ROp::Charge | ROp::Jmp { .. } | ROp::RetUndef | ROp::RetCompletion => {}
         // A `catch`-only handler (`copyable` turns away a `finally`).
@@ -698,7 +698,8 @@ fn read_only_params(code: &[ROp], num_locals: u32) -> Vec<bool> {
 /// one reading a register range, counts as a read, as does any operand of
 /// an op not listed as writing its first one only.
 fn unread_after(code: &[ROp], switches: &[SwitchTable], start: usize, r: u16) -> bool {
-    let mut seen = vec![false; code.len()];
+    // At most `budget` ops are visited: a short list is the visited set.
+    let mut seen: Vec<usize> = Vec::with_capacity(64);
     let mut work = vec![start];
     let mut s = Vec::new();
     let mut budget = 64;
@@ -706,10 +707,10 @@ fn unread_after(code: &[ROp], switches: &[SwitchTable], start: usize, r: u16) ->
         let Some(op) = code.get(pc) else {
             return false;
         };
-        if seen[pc] {
+        if seen.contains(&pc) {
             continue;
         }
-        seen[pc] = true;
+        seen.push(pc);
         budget -= 1;
         if budget == 0 {
             return false;
@@ -782,7 +783,7 @@ fn unread_after(code: &[ROp], switches: &[SwitchTable], start: usize, r: u16) ->
 }
 
 /// Visit every const-table index of an op.
-fn consts_mut(op: &mut ROp, f: &mut dyn FnMut(&mut u32)) {
+fn consts_mut(op: &mut ROp, f: &mut impl FnMut(&mut u32)) {
     match op {
         ROp::Const { idx: k, .. }
         | ROp::AddK { konst: k, .. }
@@ -1141,7 +1142,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     let mut inline_pos: Vec<(u32, u32)> = std::mem::take(&mut reg.inline_pos).into_vec();
     let first_site = inlines.len() as u32;
     // An expanded call's own op (the guard's fallback) stays a call.
-    let mut fallback = std::collections::HashSet::new();
+    let mut fallback = vec![false; reg.code.len() + 1];
     for op in reg.code.iter() {
         if let ROp::InlineCall { fail, .. }
         | ROp::InlineCallUp { fail, .. }
@@ -1152,7 +1153,9 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             while matches!(reg.code.get(f), Some(ROp::Mov { .. })) {
                 f += 1;
             }
-            fallback.insert(f);
+            if let Some(x) = fallback.get_mut(f) {
+                *x = true;
+            }
         }
     }
     let targeted = targeted(&reg.code, &switches, &reg.kernel_resume);
@@ -1164,11 +1167,19 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
     // Per callee: where each of its constants went in the caller's table.
     let mut const_map: HashMap<usize, Vec<u32>> = HashMap::default();
     let mut tpl_map: HashMap<(usize, u32), u32> = HashMap::default();
+    // Per-site scratch, reused from one call to the next.
+    let mut args: Vec<u16> = Vec::new();
+    let mut ups: Vec<(u32, u32)> = Vec::new();
+    let mut ws: Vec<(u32, (usize, u32))> = Vec::new();
+    let mut srcs: Vec<(usize, u16)> = Vec::new();
+    let mut dsts: Vec<u16> = Vec::new();
+    let mut renamed: Vec<Option<u16>> = Vec::new();
+    let mut at: Vec<u32> = Vec::new();
     for pc in 0..reg.code.len() {
         // The argument registers; a dying temp is tagged `TAKE`.
         let mut is_new = false;
-        let (dst, func, this, has_this, args): (u16, u16, u16, bool, Vec<u16>) = match &reg.code[pc]
-        {
+        args.clear();
+        let (dst, func, this, has_this): (u16, u16, u16, bool) = match &reg.code[pc] {
             ROp::New {
                 dst,
                 ctor,
@@ -1176,13 +1187,8 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                 argc,
             } => {
                 is_new = true;
-                (
-                    *dst,
-                    *ctor,
-                    0,
-                    false,
-                    (*at..*at + *argc).map(|r| r | TAKE).collect(),
-                )
+                args.extend((*at..*at + *argc).map(|r| r | TAKE));
+                (*dst, *ctor, 0, false)
             }
             ROp::Call {
                 dst,
@@ -1191,32 +1197,26 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
                 at,
                 argc,
                 has_this,
-            } => (
-                *dst,
-                *func,
-                *this,
-                *has_this,
-                (*at..*at + *argc).map(|r| r | TAKE).collect(),
-            ),
+            } => {
+                args.extend((*at..*at + *argc).map(|r| r | TAKE));
+                (*dst, *func, *this, *has_this)
+            }
             ROp::CallRegs {
                 dst,
                 func,
                 this,
-                args,
+                args: regs,
                 argc_this,
                 ..
-            } => (
-                *dst,
-                *func,
-                *this,
-                argc_this & 0x80 != 0,
-                args[..(argc_this & 0x7f).min(3) as usize].to_vec(),
-            ),
+            } => {
+                args.extend_from_slice(&regs[..(argc_this & 0x7f).min(3) as usize]);
+                (*dst, *func, *this, argc_this & 0x80 != 0)
+            }
             _ => continue,
         };
         // After the first round, only a call in a copy can be new.
         let within = reg.pos[pc] & INLINE_POS != 0;
-        if fallback.contains(&pc) || (unit.round > 0 && !within) {
+        if fallback.get(pc) == Some(&true) || (unit.round > 0 && !within) {
             continue;
         }
         if let Some(fr) = &fresh {
@@ -1328,11 +1328,11 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         // The callee's upvalues, read through the caller's (or, for a
         // callee declared in the caller, the caller's own cells); one the
         // caller lacks is added to it when its parent can supply it.
-        let mut ups: Vec<(u32, u32)> = Vec::new();
+        ups.clear();
         // Every variable the copy reads is the caller's own cell or one of
         // its upvalues; one it lacks is added (with what each enclosing
         // function needs to hand it on).
-        let mut ws: Vec<(u32, (usize, u32))> = Vec::new();
+        ws.clear();
         for &i in &plan.used_ups {
             match cp
                 .upvalues
@@ -1346,7 +1346,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         if ws.len() != plan.used_ups.len() {
             continue;
         }
-        for (i, w) in ws {
+        for &(i, w) in &ws {
             if w.0 == depth {
                 ups.push((i, UP_CELL | w.1));
                 continue;
@@ -1370,11 +1370,10 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         // branch landing among them or on the call) need only run for the
         // original call: the copy reads each one's source instead, a
         // register of the caller it writes nothing to.
-        let mut args = args;
         let moved;
         {
-            let mut srcs: Vec<(usize, u16)> = Vec::new();
-            let mut dsts: Vec<u16> = Vec::new();
+            srcs.clear();
+            dsts.clear();
             let mut b = pc;
             while b > 0 && !targeted[b] {
                 let ROp::Mov { dst, src } = reg.code[b - 1] else {
@@ -1425,7 +1424,8 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         // for the original call, should a cut run it).
         let read_first =
             |l: u16| l < cp.entry_init && (cp.entry_init > 64 || cp.entry_mask >> l & 1 != 0);
-        let mut renamed: Vec<Option<u16>> = vec![None; cp.ro_params.len()];
+        renamed.clear();
+        renamed.resize(cp.ro_params.len(), None);
         for op in &cp.code {
             if let ROp::Arg { dst, idx } = *op {
                 if cp.ro_params.get(dst as usize) == Some(&true) && !read_first(dst) {
@@ -1440,9 +1440,13 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         let this_reg = has_this.then_some(this & !TAKE);
         let code = &cp.code;
         let n = code.len();
-        let mut body: Vec<ROp> = Vec::new();
-        let mut bpos: Vec<u32> = Vec::new();
-        let mut at: Vec<u32> = vec![0; n + 1];
+        // Room for the copy, its leading `Undef`s and its returns' pops.
+        let room = n + cp.num_locals as usize + 8;
+        let mut body: Vec<ROp> = Vec::with_capacity(room);
+        let mut bpos: Vec<u32> = Vec::with_capacity(room);
+        inline_pos.reserve(room);
+        at.clear();
+        at.resize(n + 1, 0);
         let mark = |inline_pos: &mut Vec<(u32, u32)>, cpc: usize| -> u32 {
             let cpos = cp.pos.get(cpc).copied().unwrap_or(NO_POS);
             inline_pos.push((site, cpos));
@@ -1683,7 +1687,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
             addr: cp.addr,
             proto: std::cell::OnceCell::new(),
             cell_ups: ups.iter().filter(|u| u.1 & UP_CELL != 0).count(),
-            ups: ups.into_boxed_slice(),
+            ups: ups.as_slice().into(),
             call_pos: reg.pos[pc],
             seen: Default::default(),
             seen_at: Default::default(),

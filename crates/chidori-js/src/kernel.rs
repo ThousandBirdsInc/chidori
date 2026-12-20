@@ -105,8 +105,11 @@ pub fn kernelize(mut code: Vec<Op>, consts: &[Const]) -> (Vec<Op>, Vec<Kernel>) 
     // header, keeping the furthest back-edge, so a loop with several continue
     // paths gets ONE region covering all of them.
     let mut regions: Vec<(usize, usize)> = Vec::new(); // (start, end) inclusive
+    let mut targets: Vec<u32> = Vec::new();
     for (ip, op) in code.iter().enumerate() {
-        for t in op_targets(op) {
+        targets.clear();
+        op_targets_into(op, &mut targets);
+        for &t in &targets {
             let t = t as usize;
             if t <= ip {
                 match regions.iter_mut().find(|(s, _)| *s == t) {
@@ -133,10 +136,14 @@ pub fn kernelize(mut code: Vec<Op>, consts: &[Const]) -> (Vec<Op>, Vec<Kernel>) 
         // interior. (The region start is the loop entry and is fine — jumps
         // and fallthrough arrive at the header, which is the kernel op.)
         let jumps_into_interior = code.iter().enumerate().any(|(ip, op)| {
-            (ip < start || ip > end)
-                && op_targets(op)
-                    .iter()
-                    .any(|&t| (t as usize) > start && (t as usize) <= end)
+            if start <= ip && ip <= end {
+                return false;
+            }
+            targets.clear();
+            op_targets_into(op, &mut targets);
+            targets
+                .iter()
+                .any(|&t| (t as usize) > start && (t as usize) <= end)
         });
         if jumps_into_interior {
             continue;
@@ -556,8 +563,11 @@ fn translate(
     self_ret_bool: bool,
 ) -> (Option<Kernel>, Vec<u32>, Vec<u32>, Vec<u32>) {
     let mut is_target = vec![false; region.len()];
+    let mut targets: Vec<u32> = Vec::new();
     for op in region {
-        for t in op_targets(op) {
+        targets.clear();
+        op_targets_into(op, &mut targets);
+        for &t in &targets {
             let rel = (t as usize).wrapping_sub(base_ip as usize);
             if rel < region.len() {
                 is_target[rel] = true;

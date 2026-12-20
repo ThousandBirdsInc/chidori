@@ -359,7 +359,7 @@ pub fn thread_jumps(code: &mut [Op]) {
 /// re-running over fused code is a no-op for the patterns it recognizes.
 /// A fused op keeps the source position of its window's head (`pos` stays
 /// index-parallel to the returned code).
-pub fn fuse_code(code: Vec<Op>, pos: Vec<u32>) -> (Vec<Op>, Vec<u32>) {
+pub fn fuse_code(mut code: Vec<Op>, pos: Vec<u32>) -> (Vec<Op>, Vec<u32>) {
     debug_assert_eq!(pos.len(), code.len());
     let n = code.len();
     if n < 2 {
@@ -369,17 +369,14 @@ pub fn fuse_code(code: Vec<Op>, pos: Vec<u32>) -> (Vec<Op>, Vec<u32>) {
     // 1. Mark every instruction that is the target of some jump/handler. A window
     //    may not be fused if anything jumps into its interior.
     let mut is_target = vec![false; n];
-    {
-        // for_each_ip needs &mut; clone targets out without mutating `code`.
-        let mut tmp = code.clone();
-        for op in &mut tmp {
-            for_each_ip(op, |t| {
-                let i = *t as usize;
-                if i < n {
-                    is_target[i] = true;
-                }
-            });
-        }
+    // `for_each_ip` hands out `&mut`; this visit only reads.
+    for op in &mut code {
+        for_each_ip(op, |t| {
+            let i = *t as usize;
+            if i < n {
+                is_target[i] = true;
+            }
+        });
     }
 
     // 2. Single forward pass: emit fused or copied ops, recording where each old
@@ -408,7 +405,9 @@ pub fn fuse_code(code: Vec<Op>, pos: Vec<u32>) -> (Vec<Op>, Vec<u32>) {
             continue;
         }
         old_to_new[i] = out.len() as u32;
-        out.push(code[i].clone());
+        // Moved out: a window only ever reads ops at or after its head, and
+        // this one is past.
+        out.push(std::mem::replace(&mut code[i], Op::Nop));
         out_pos.push(pos[i]);
         i += 1;
     }
