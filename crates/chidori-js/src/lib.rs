@@ -34,6 +34,7 @@ pub mod fxhash;
 pub mod gc;
 pub mod generator;
 pub mod host;
+pub mod hugepage_malloc;
 mod ic;
 pub mod image;
 pub mod inline;

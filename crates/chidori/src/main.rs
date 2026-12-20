@@ -752,6 +752,12 @@ enum CheckpointAction {
 }
 
 fn main() {
+    // Re-exec once with glibc's huge-page malloc tunable (Linux/glibc only;
+    // opt out with CHIDORI_NO_HUGEPAGES=1). Must run before anything else:
+    // before threads, output, and the isolate worker's sandbox below. Worker
+    // children inherit GLIBC_TUNABLES, so they never re-exec themselves.
+    chidori_js::hugepage_malloc::start_with_hugepage_malloc();
+
     let cli = Cli::parse();
 
     // The isolate worker speaks a binary frame protocol over stdout, so it must

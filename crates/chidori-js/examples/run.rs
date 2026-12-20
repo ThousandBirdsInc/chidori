@@ -8,6 +8,12 @@ use chidori_js::Engine;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 fn main() {
+    // This example is the benchmark driver for the engine's perf gates, so it
+    // starts the way the shipped `chidori` binary does: re-exec'd once with
+    // glibc's huge-page malloc tunable (see `chidori_js::hugepage_malloc`;
+    // CHIDORI_NO_HUGEPAGES=1 measures without it).
+    chidori_js::hugepage_malloc::start_with_hugepage_malloc();
+
     let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
     let mut e = Engine::new();
     // CHIDORI_RUN_OP_BUDGET=<n> installs an op budget, as every production
