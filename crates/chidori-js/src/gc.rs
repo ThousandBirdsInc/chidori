@@ -147,6 +147,40 @@ fn bump_slot_epoch() {
     SLOT_EPOCH.with(|e| e.set(e.get().wrapping_add(1)));
 }
 
+/// Read, for each slot of a batch about to be torn down, what the teardown
+/// will read first (the slot itself and the start of its buffers), in one
+/// short loop: those reads do not depend on one another, so they are under
+/// way together, where the teardown loop, whose every step calls into the
+/// drop code, would wait for each in turn. Only reads.
+#[inline]
+fn touch_slots(batch: &[&'static GcBox]) {
+    let mut touched = 0;
+    for slot in batch {
+        if let Ok(b) = slot.cell.try_borrow() {
+            touched ^= b.trace_touch();
+        }
+    }
+    std::hint::black_box(touched);
+}
+
+/// Dead objects dropped at a time where the allocator is not about to reuse
+/// their slots ([`Vm::purge_stale`], [`Vm::release_heap`]).
+const DROP_BATCH: usize = 64;
+
+/// Replace the contents of each of `slots` with an empty object, a batch at
+/// a time ([`touch_slots`]). `slots` must already be off the object list
+/// (flagged free), so no dead object counts as live while a destructor runs.
+fn drop_contents(slots: &[&'static GcBox]) {
+    for batch in slots.chunks(DROP_BATCH) {
+        touch_slots(batch);
+        for slot in batch {
+            if let Ok(mut b) = slot.cell.try_borrow_mut() {
+                *b = ObjectData::dead();
+            }
+        }
+    }
+}
+
 /// Move a batch of free slots into `into`, allocating a new chunk when the
 /// thread pool is empty.
 fn refill(into: &mut Vec<&'static GcBox>) {
@@ -563,6 +597,7 @@ impl Vm {
             }
             end - start + 1
         };
+        touch_slots(&batch[..n]);
         // Not under the borrow of the lists: destructors run here.
         for slot in &batch[..n] {
             if let Ok(mut b) = slot.cell.try_borrow_mut() {
@@ -909,13 +944,21 @@ impl Vm {
             let mut lists = self.gc_lists.borrow_mut();
             (std::mem::take(&mut lists.stale), lists.free.len())
         };
-        for i in range.start..range.end.min(len) {
-            // One slot at a time, and not under the borrow of the lists: a
+        let end = range.end.min(len);
+        let mut i = range.start;
+        while i < end {
+            // A batch at a time, and not under the borrow of the lists: a
             // destructor runs here.
-            let slot = self.gc_lists.borrow().free[i];
-            if let Ok(mut b) = slot.cell.try_borrow_mut() {
-                *b = ObjectData::dead();
-            }
+            let n = (end - i).min(DROP_BATCH);
+            let batch = {
+                let lists = self.gc_lists.borrow();
+                let taken = &lists.free[i..i + n];
+                let mut batch = [taken[0]; DROP_BATCH];
+                batch[..n].copy_from_slice(taken);
+                batch
+            };
+            drop_contents(&batch[..n]);
+            i += n;
         }
     }
 
@@ -924,6 +967,7 @@ impl Vm {
     pub(crate) fn release_heap(&mut self) {
         self.purge_stale();
         let mut lists = std::mem::take(&mut *self.gc_lists.borrow_mut());
+        let first_released = lists.free.len();
         // In two steps, as in a collection: every slot is flagged free
         // before the first destructor runs, and each object is then dropped
         // where it sits (moving them all out first took a copy of the
@@ -940,12 +984,8 @@ impl Vm {
                 false
             }
         });
-        for o in &lists.objects {
-            if let Ok(mut b) = o.0.cell.try_borrow_mut() {
-                *b = ObjectData::dead();
-            }
-        }
         lists.free.extend(lists.objects.drain(..).map(|o| o.0));
+        drop_contents(&lists.free[first_released..]);
         // Compiled code outlives a VM in the per-thread source caches, and its
         // inline caches may name dictionary-mode objects of this heap.
         crate::value::bump_dict_epoch();
