@@ -189,6 +189,13 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0180 | Map and Set walks keep their place through a delete | Correctness fix |
 | 0181 | JSON.stringify lists integer keys first | Correctness fix |
 | 0182 | JSON.stringify asks a BigInt member for toJSON | Correctness fix |
+| 0183 | Actors: register in the hub before the thread runs | Race fix |
+| 0184 | Agents: release the thread claim when the thread fails to start | Race fix |
+| 0185 | Server: replay resume waits for an evicted warm leg | Race fix |
+| 0186 | Actor test waits for its child before the supervisor fails | Test fix |
+| 0187 | Op-budget overrides are scoped to the thread | Test fix |
+| 0188 | Native tier: machine-checked templates match the interpreter | Proof |
+| 0189 | GC tears down dead objects in batches | Performance (about −1%) |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

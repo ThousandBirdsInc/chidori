@@ -1,0 +1,407 @@
+From bb1771cf4da3be883d2e7a9cabf141f9a511ef23 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 14:24:20 +0000
+Subject: [PATCH] server: a replay resume waits for an evicted warm leg to
+ finish unwinding
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+An evicted warm-parked leg gives up the park (its resolution goes None,
+so the entry no longer reads as parked) BEFORE its engine thread unwinds
+and compacts its paused artifact (manifest, journal, host promise table).
+A /resume arriving in that window took the replay path immediately, so
+two legs wrote into one run directory: torn reads of the non-atomically
+rewritten host promise table (the intermittent non-`paused` first resume
+in warm_park_evicts_and_session_stays_resumable), and the old leg's stale
+compaction landing over the resumed leg's progress — journal truncated
+and the durable pause rolled back to the first input. The single-writer
+lease never covered the evicted leg, so this is a production race, not a
+test artifact.
+
+Each warm leg now carries a liveness guard (a watch sender moved into its
+blocking closure, dropped only after the engine returns, also on panic).
+`retire_warm_run` removes the entry, wakes a parked leg, and awaits that
+guard without holding a strong ref. The resume fallback, the shared
+`complete_pending_and_resume` tail (before it reads durable state),
+create, and cancel retire through it, so no new leg starts — and no
+cancel is recorded — while an old leg can still write.
+
+Regression test `warm_evicted_leg_finishes_unwinding_before_replay_resume`
+holds the evicted leg mid-unwind via a test-only hook until the resume has
+either finished (pre-fix: durable pause is seq 1, fails deterministically)
+or is observably waiting on the old leg (fixed: seq 2).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori/src/server/mod.rs             | 81 ++++++++++++++++-
+ crates/chidori/src/server/sessions.rs        | 15 ++--
+ crates/chidori/src/server/sessions/resume.rs | 32 +++++--
+ crates/chidori/src/server/tests.rs           | 92 ++++++++++++++++++++
+ 4 files changed, 204 insertions(+), 16 deletions(-)
+
+diff --git a/crates/chidori/src/server/mod.rs b/crates/chidori/src/server/mod.rs
+index aee759f..336ea14 100644
+--- a/crates/chidori/src/server/mod.rs
++++ b/crates/chidori/src/server/mod.rs
+@@ -119,6 +119,11 @@ struct AppState {
+     /// How long a warm-parked run waits for its resume before evicting itself
+     /// back to the unwind path (freeing the thread and VM).
+     warm_evict: std::time::Duration,
++    /// Test-only: runs on an evicted engine thread right after its bridge
++    /// gives up the park, before the leg unwinds (lets tests hold the old
++    /// leg mid-unwind to exercise a resume racing the eviction).
++    #[cfg(test)]
++    warm_evict_unwind_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+     /// This server process's identity as a run-lease owner (unique per boot):
+     /// resume/signal/approve take the run's single-writer lease under this
+     /// name, so a second server over the same run store loses with 409
+@@ -129,9 +134,61 @@ struct AppState {
+ /// One session's warm run: the channel its parked engine thread listens on
+ /// (`Some` exactly while parked at an input pause) and the stream of leg
+ /// outcomes — one `RunResult` per pause plus the terminal result.
++///
++/// `leg_live` closes (its sender, the leg's [`WarmLegLive`] guard, drops)
++/// only once the leg's engine closure has fully returned — every durable
++/// write of the leg, including an evicted leg's unwind into the paused
++/// artifact, is behind it. `resolution` going `None` is NOT that point: an
++/// evicted bridge gives up the park first and the thread then unwinds and
++/// persists. Anything that starts another writer on the run (a replay
++/// resume) must wait for `leg_live` via [`retire_warm_run`], or the two legs
++/// interleave writes into one run directory.
+ struct WarmRun {
+     resolution: StdMutex<Option<std::sync::mpsc::Sender<String>>>,
+     outcomes: tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<anyhow::Result<RunResult>>>,
++    leg_live: tokio::sync::watch::Receiver<()>,
++    /// Test-only: how many callers are (or were) waiting in
++    /// [`WarmRun::settled`], so a test can observe a resume blocked on an
++    /// unwinding leg without timing assumptions.
++    #[cfg(test)]
++    settle_waiters: std::sync::atomic::AtomicUsize,
++}
++
++impl WarmRun {
++    /// Resolve once the leg's engine thread has returned (immediately if it
++    /// already has). Never resolves earlier: the watch sender is only ever
++    /// dropped, never sent on, so `changed()` returns `Err` exactly at close.
++    fn settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
++        #[cfg(test)]
++        self.settle_waiters
++            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
++        let mut live = self.leg_live.clone();
++        async move { while live.changed().await.is_ok() {} }
++    }
++}
++
++/// Liveness guard for one warm leg: MOVE it into the blocking closure that
++/// runs the engine (bound first, so it drops after the engine and every
++/// other local, or during a panic unwind). Its drop is what
++/// [`WarmRun::settled`] waits for.
++pub(super) struct WarmLegLive(#[allow(dead_code)] tokio::sync::watch::Sender<()>);
++
++/// Remove `session_id`'s warm entry and wait until its engine leg can no
++/// longer write to the run: a parked leg is woken (its resolution sender is
++/// dropped, so it unwinds with `Park`), and an evicted leg that is still
++/// unwinding is awaited. Call before starting any other leg on the run.
++///
++/// No strong reference to the entry is held across the wait: the bridge
++/// upgrades its weak reference at every new input pause, so holding one
++/// would let a still-running leg park again instead of unwinding.
++async fn retire_warm_run(state: &AppState, session_id: &str) {
++    let Some(warm) = state.warm_runs.lock().unwrap().remove(session_id) else {
++        return;
++    };
++    drop(warm.resolution.lock().unwrap().take());
++    let settled = warm.settled();
++    drop(warm);
++    settled.await;
+ }
+ 
+ /// Kill switch: `CHIDORI_WARM_RESUME=0|false|off` restores unwind-and-replay
+@@ -157,7 +214,12 @@ fn warm_evict_from_env() -> std::time::Duration {
+ /// the exact shape the unwind path returns — and parks the engine thread
+ /// awaiting the response. The caller spawns the leg and forwards its final
+ /// result into the same outcome channel, so each HTTP request consumes
+-/// exactly one outcome.
++/// exactly one outcome. The returned [`WarmLegLive`] must be moved into the
++/// leg's blocking closure.
++///
++/// Any previous entry for the session must already be retired
++/// ([`retire_warm_run`]): replacing it here would forget a leg that may
++/// still be writing.
+ fn install_warm_run(
+     state: &AppState,
+     session_id: &str,
+@@ -165,11 +227,16 @@ fn install_warm_run(
+     Arc<WarmRun>,
+     tokio::sync::mpsc::UnboundedSender<anyhow::Result<RunResult>>,
+     crate::runtime::context::WarmInputBridge,
++    WarmLegLive,
+ ) {
+     let (outcome_tx, outcome_rx) = tokio::sync::mpsc::unbounded_channel();
++    let (live_tx, live_rx) = tokio::sync::watch::channel(());
+     let warm = Arc::new(WarmRun {
+         resolution: StdMutex::new(None),
+         outcomes: tokio::sync::Mutex::new(outcome_rx),
++        leg_live: live_rx,
++        #[cfg(test)]
++        settle_waiters: std::sync::atomic::AtomicUsize::new(0),
+     });
+     state
+         .warm_runs
+@@ -186,6 +253,8 @@ fn install_warm_run(
+     let bridge_outcomes = outcome_tx.clone();
+     let evict = state.warm_evict;
+     let bridge_run_base = state.run_base.clone();
++    #[cfg(test)]
++    let evict_hook = state.warm_evict_unwind_hook.clone();
+     let bridge = crate::runtime::context::WarmInputBridge::new(move |ctx, pending| {
+         use crate::runtime::context::WarmInputWait;
+         // The pause becomes externally visible when the outcome surfaces, so
+@@ -239,9 +308,15 @@ fn install_warm_run(
+         if let Some(warm) = bridge_warm.upgrade() {
+             *warm.resolution.lock().unwrap() = None;
+         }
++        #[cfg(test)]
++        if matches!(outcome, WarmInputWait::Park) {
++            if let Some(hook) = &evict_hook {
++                hook();
++            }
++        }
+         outcome
+     });
+-    (warm, outcome_tx, bridge)
++    (warm, outcome_tx, bridge, WarmLegLive(live_tx))
+ }
+ 
+ /// Drop a session's warm entry when its run settled terminally (or its live
+@@ -871,6 +946,8 @@ pub async fn serve(
+         signal_inbox_locks: Arc::new(StdMutex::new(HashMap::new())),
+         warm_runs: Arc::new(StdMutex::new(HashMap::new())),
+         warm_evict: warm_evict_from_env(),
++        #[cfg(test)]
++        warm_evict_unwind_hook: None,
+         lease_owner: Arc::new(format!(
+             "chidori-serve-{}-{}",
+             std::process::id(),
+diff --git a/crates/chidori/src/server/sessions.rs b/crates/chidori/src/server/sessions.rs
+index d9e58d2..751dc5c 100644
+--- a/crates/chidori/src/server/sessions.rs
++++ b/crates/chidori/src/server/sessions.rs
+@@ -29,8 +29,8 @@ use super::hardening::acquire_run_slot;
+ use super::{
+     complete_persisted_pending_host_operation, install_warm_run, is_supported_agent_filename,
+     is_supported_agent_path, load_persisted_host_promises, load_persisted_vfs,
+-    release_warm_run_if_settled, session_view, snapshot_manifest_for_session, store_or_500,
+-    warm_resume_enabled, AppState, HostPromiseCompletion,
++    release_warm_run_if_settled, retire_warm_run, session_view, snapshot_manifest_for_session,
++    store_or_500, warm_resume_enabled, AppState, HostPromiseCompletion,
+ };
+ 
+ // ---------------------------------------------------------------------------
+@@ -246,11 +246,14 @@ pub(super) async fn create_session(
+         // outcome — either an input pause surfaced by the bridge (the VM
+         // stays parked on its thread for `/resume` to continue in place) or
+         // the leg's final result.
+-        let (warm, outcome_tx, bridge) = install_warm_run(&state, &id);
++        retire_warm_run(&state, &id).await;
++        let (warm, outcome_tx, bridge, live) = install_warm_run(&state, &id);
+         let leg_input = body.input.clone();
+         let leg_profile = body.policy_profile.clone();
+         tokio::spawn(async move {
+             let result = tokio::task::spawn_blocking(move || {
++                // Bound first: drops last, after the engine.
++                let _live = live;
+                 let engine =
+                     build_engine(&app_state, leg_profile.as_deref()).with_warm_input_bridge(bridge);
+                 match replay_from {
+@@ -587,9 +590,11 @@ pub(super) async fn cancel_session(
+         .unwrap_or_else(|| "session cancelled".to_string());
+ 
+     let active = state.active_sessions.lock().unwrap().remove(&id);
+-    // Dropping a warm entry drops its resolution sender: a parked engine
++    // Retiring a warm entry drops its resolution sender: a parked engine
+     // thread wakes with `Park` and unwinds, reclaiming the thread and VM.
+-    state.warm_runs.lock().unwrap().remove(&id);
++    // Waiting for that unwind (it persists the paused artifact) means no
++    // engine thread is still writing this run once the cancel is recorded.
++    retire_warm_run(&state, &id).await;
+     let was_active = active.is_some();
+     let active_attempt_number = active.as_ref().and_then(|active| active.attempt_number);
+     if let Some(active) = &active {
+diff --git a/crates/chidori/src/server/sessions/resume.rs b/crates/chidori/src/server/sessions/resume.rs
+index b77f003..d18abc3 100644
+--- a/crates/chidori/src/server/sessions/resume.rs
++++ b/crates/chidori/src/server/sessions/resume.rs
+@@ -17,7 +17,7 @@ use super::super::hardening::acquire_run_slot;
+ use super::super::{
+     acquire_run_lease, complete_persisted_pending_host_operation, enqueue_signal_to_inbox,
+     install_warm_run, load_persisted_host_promises, load_persisted_signal_inbox,
+-    load_persisted_vfs, release_warm_run_if_settled, session_view, store_or_500,
++    load_persisted_vfs, release_warm_run_if_settled, retire_warm_run, session_view, store_or_500,
+     validate_snapshot_manifest_for_resume, warm_resume_enabled, AppState, HostPromiseCompletion,
+ };
+ use super::{agent_error_string, apply_run_outcome, arm_signal_timeout, pending_listen_names};
+@@ -87,6 +87,14 @@ pub(super) async fn complete_pending_and_resume(
+     original: StoredSession,
+     call_log: Vec<CallRecord>,
+ ) -> Response {
++    // Never read the run's durable state or start this leg while an earlier
++    // leg of the run may still write: an evicted leg keeps persisting its
++    // paused artifact after it gave up the park, and two writers on one run
++    // directory interleave (torn host promise table, a stale compaction
++    // truncating the journal). Callers that mutate durable state before
++    // calling here (`resume_session`) retire first themselves.
++    retire_warm_run(state, &original.id).await;
++
+     let input = original.input.clone();
+     let host_promises =
+         match load_persisted_host_promises(&state.run_base, original.run_id.as_deref()) {
+@@ -151,13 +159,15 @@ pub(super) async fn complete_pending_and_resume(
+     };
+ 
+     let result = match warm {
+-        Some((warm, outcome_tx, bridge)) => {
++        Some((warm, outcome_tx, bridge, live)) => {
+             tokio::spawn(async move {
+-                let result = tokio::task::spawn_blocking(move || run_leg(Some(bridge)))
+-                    .await
+-                    .unwrap_or_else(|join_err| {
+-                        Err(anyhow::anyhow!("agent run panicked: {join_err}"))
+-                    });
++                let result = tokio::task::spawn_blocking(move || {
++                    // Bound first: drops last, after the engine.
++                    let _live = live;
++                    run_leg(Some(bridge))
++                })
++                .await
++                .unwrap_or_else(|join_err| Err(anyhow::anyhow!("agent run panicked: {join_err}")));
+                 let _ = outcome_tx.send(result);
+             });
+             let outcome = {
+@@ -323,8 +333,12 @@ pub(in crate::server) async fn resume_session(
+             }
+             _ => {
+                 // Not parked (evicted, unwound, or a racing resume won):
+-                // retire the stale entry and take the replay path.
+-                state.warm_runs.lock().unwrap().remove(&id);
++                // retire the stale entry and take the replay path — but only
++                // once the old leg has finished unwinding. An evicted leg
++                // gives up the park BEFORE it persists its paused artifact,
++                // so replaying now would race that write.
++                drop(warm);
++                retire_warm_run(&state, &id).await;
+             }
+         }
+     }
+diff --git a/crates/chidori/src/server/tests.rs b/crates/chidori/src/server/tests.rs
+index 12886e0..b7a4f90 100644
+--- a/crates/chidori/src/server/tests.rs
++++ b/crates/chidori/src/server/tests.rs
+@@ -119,6 +119,7 @@ fn test_state(run_base: PathBuf, agent_path: PathBuf) -> AppState {
+         signal_inbox_locks: Arc::new(StdMutex::new(HashMap::new())),
+         warm_runs: Arc::new(StdMutex::new(HashMap::new())),
+         warm_evict: warm_evict_from_env(),
++        warm_evict_unwind_hook: None,
+         lease_owner: Arc::new(format!("chidori-serve-test-{}", uuid::Uuid::new_v4())),
+     }
+ }
+@@ -3324,3 +3325,94 @@ async fn health_reports_run_slot_availability() {
+     assert_eq!(body["concurrency"]["max_concurrent_sessions"], json!(1));
+     assert_eq!(body["concurrency"]["available_run_slots"], json!(1));
+ }
++
++/// Regression: a resume that arrives while an EVICTED leg is still
++/// unwinding must not start its replay leg until the old leg has finished
++/// writing. The evicted bridge gives up the park (so the entry no longer
++/// reads as parked) BEFORE the thread unwinds and compacts its paused
++/// artifact; a replay leg started in that window raced those writes — the
++/// stale compaction (empty journal, pending op at the FIRST input) landed
++/// over the resumed leg's progress. The hook holds the old leg mid-unwind
++/// until the resume has either finished (the race) or is observably
++/// waiting for the old leg (the fix), so the outcome is deterministic.
++#[tokio::test]
++async fn warm_evicted_leg_finishes_unwinding_before_replay_resume() {
++    let temp_dir = std::env::temp_dir().join(format!(
++        "chidori-server-warm-evict-race-{}",
++        uuid::Uuid::new_v4()
++    ));
++    let agent_path = write_agent(&temp_dir, TWO_INPUT_AGENT);
++    let run_base = temp_dir.join(".chidori").join("runs");
++    std::fs::create_dir_all(&run_base).unwrap();
++    let mut state = test_state(run_base.clone(), agent_path);
++    state.warm_evict = std::time::Duration::from_millis(50);
++    let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
++    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
++    let entered_tx = StdMutex::new(entered_tx);
++    let release_rx = StdMutex::new(release_rx);
++    state.warm_evict_unwind_hook = Some(Arc::new(move || {
++        let _ = entered_tx.lock().unwrap().send(());
++        let _ = release_rx.lock().unwrap().recv();
++    }));
++
++    let (_, body) = response_json(
++        create_session(State(state.clone()), Json(warm_create_request("warm-race"))).await,
++    )
++    .await;
++    assert_eq!(body["status"], json!("paused"));
++    let run_id = body["run_id"].as_str().unwrap().to_string();
++
++    // The old leg is evicted and now held between giving up the park and
++    // unwinding into its paused artifact.
++    tokio::task::spawn_blocking(move || entered_rx.recv().unwrap())
++        .await
++        .unwrap();
++    assert!(!warm_parked(&state, "warm-race"));
++    let old = state
++        .warm_runs
++        .lock()
++        .unwrap()
++        .get("warm-race")
++        .cloned()
++        .expect("evicted entry stays until a resume retires it");
++
++    let resume = tokio::spawn({
++        let state = state.clone();
++        async move { resume_with(&state, "warm-race", "A").await }
++    });
++    while !resume.is_finished() && old.settle_waiters.load(std::sync::atomic::Ordering::SeqCst) == 0
++    {
++        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
++    }
++    release_tx.send(()).unwrap();
++
++    // The old leg's final outcome is forwarded only after its engine
++    // closure returned: every write it makes is behind this.
++    let old_final = old.outcomes.lock().await.recv().await;
++    assert!(matches!(old_final, Some(Ok(ref r)) if r.paused.is_some()));
++    drop(old);
++
++    let (status, body) = resume.await.unwrap();
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(body["status"], json!("paused"), "{body}");
++    assert_eq!(body["pending_prompt"], json!("second?"));
++
++    // The durable artifact must describe the resumed leg's pause, not the
++    // evicted leg's stale one.
++    let manifest = crate::runtime::snapshot::SnapshotStore::new(run_base.join(&run_id))
++        .load_manifest()
++        .unwrap();
++    assert_eq!(
++        manifest.pending.as_ref().map(|p| p.seq),
++        Some(2),
++        "durable pause must be the second input"
++    );
++    assert_eq!(manifest.call_log_len, 1);
++
++    let (status, body) = resume_with(&state, "warm-race", "B").await;
++    assert_eq!(status, StatusCode::OK);
++    assert_eq!(body["status"], json!("completed"));
++    assert_eq!(body["output"], json!({ "a": "A", "b": "B" }));
++
++    let _ = std::fs::remove_dir_all(temp_dir);
++}
+-- 
+2.43.0
+

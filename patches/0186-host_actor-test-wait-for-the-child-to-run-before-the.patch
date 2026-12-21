@@ -1,0 +1,63 @@
+From b26f4e8f57c72af17d88be5fe779e444cfa51719 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 14:39:37 +0000
+Subject: [PATCH] host_actor test: wait for the child to run before the
+ supervisor fails
+
+clean_restart_reaps_children_and_releases_their_names asserted the
+named child runs once per supervisor attempt, but the first attempt
+threw right after spawn. Spawn is asynchronous and the runtime never
+promised a spawned child runs before its spawner fails: a child reaped
+before it starts is a legitimate outcome (the clean restart discards
+the spawn record along with the rest of the attempt's log, so nothing
+dangles). Under parallel load the reap sometimes won, giving
+child_runs == 1.
+
+The child now sends "ran" to its parent and the supervisor receives it
+before calling the failing tool, so each attempt deterministically runs
+its child. The test still checks that the restart reaps the first
+child, releases its registered name (the retry's live re-spawn of
+"kid" succeeds), and re-runs it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori/src/runtime/host_actor.rs | 8 +++++++-
+ 1 file changed, 7 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori/src/runtime/host_actor.rs b/crates/chidori/src/runtime/host_actor.rs
+index 9fec706..0ccf212 100644
+--- a/crates/chidori/src/runtime/host_actor.rs
++++ b/crates/chidori/src/runtime/host_actor.rs
+@@ -3123,7 +3123,11 @@ mod tests {
+         // attempt. The clean restart discards its log, so the retry re-runs
+         // the spawn live — which only works if the failed attempt's child was
+         // reaped and its registered name released. The child runs once per
+-        // supervisor attempt.
++        // supervisor attempt: spawn is asynchronous and the runtime does not
++        // promise a spawned child runs before its spawner fails (a child that
++        // is reaped before it starts is a legitimate outcome — the clean
++        // restart discards the spawn record with the rest of the log), so the
++        // supervisor waits for the child's "ran" message before going on.
+         let attempts = Arc::new(AtomicUsize::new(0));
+         let child_runs = Arc::new(AtomicUsize::new(0));
+         let mut registry = ToolRegistry::new();
+@@ -3143,6 +3147,7 @@ mod tests {
+             r#"
+             export async function agent() {
+                 await chidori.tool("child_ran", {});
++                await chidori.actors.send("parent", "ran", null);
+                 return { ok: true };
+             }
+             "#,
+@@ -3153,6 +3158,7 @@ mod tests {
+             &r#"
+             export async function agent() {
+                 const kid = await chidori.actors.spawn("__CHILD__", {}, { name: "kid" });
++                await chidori.receive("ran");
+                 const { n } = await chidori.tool("attempt", {});
+                 if (n < 2) throw new Error("supervisor transient failure " + n);
+                 const outcome = await chidori.actors.join(kid.pid);
+-- 
+2.43.0
+

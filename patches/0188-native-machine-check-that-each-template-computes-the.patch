@@ -1,0 +1,4679 @@
+From 66c7b9863407e5172768a772cf5d26897e9f1bf5 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 02:59:24 +0000
+Subject: [PATCH] native: machine-check that each template computes the
+ interpreter's op
+
+The interpreter is the specification. New crate chidori-kspec holds the
+scalar ops the kernel interpreter now calls (add/sub/mul/div/neg, cmp,
+truthy, flag), the NOp register ops built on them (step), and the native
+tier's run protocol (run). chidori-js lowers its KOps to NOps field by
+field and tests the lowering and its own register routing against run.
+
+chidori-native gains:
+- tier: the NOp -> template translation for both processors (moved out
+  of chidori-js), with the theorem, the composition argument and the
+  trusted assumptions written out;
+- emu: value-level x86-64 and arm64 emulators of the template set, the
+  semantics the proofs are stated against. It is now the one emulator
+  the differential tests use: fuzz.rs and x86_model.rs reach it through
+  tests/x86_common (emulate / emulate_from keep their signatures), and
+  a64.rs calls it directly;
+- Kani harnesses: for every NOp shape on both processors, with symbolic
+  registers, constants, window, budget and entry selector, and one
+  harness per arithmetic op, comparison, polarity and jump target, the
+  emitted code reaches the op step says with the window step leaves
+  (arithmetic as an uninterpreted function, comparisons exact, NaN and
+  signed zeros included); plus whole programs end to end against run.
+  255 harnesses, all verified; times in tier::proofs.
+
+To make the model checker able to follow the code, emitter storage is a
+fixed array under cfg(kani) (store), arm64 operand fields are kept apart
+from opcodes until into_code, emulator faults are recorded instead of
+returned, and NOp is repr(u8) with each constant at offset 8.
+
+TRUSTED_BASE.md re-blessed: the only change is chidori-kspec's
+forbid(unsafe_code) crate lint.
+
+No miscompile was found. Removing the jp from Eq's branch is caught.
+Interpreter speed is unchanged on the console bench.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ Cargo.lock                                    |    6 +
+ Cargo.toml                                    |    1 +
+ TRUSTED_BASE.md                               |    6 +-
+ crates/chidori-js/Cargo.toml                  |    3 +
+ crates/chidori-js/src/bytecode.rs             |   23 +-
+ crates/chidori-js/src/exec.rs                 |  109 +-
+ crates/chidori-js/src/native.rs               |  565 ++++---
+ crates/chidori-kspec/Cargo.toml               |   11 +
+ crates/chidori-kspec/src/lib.rs               |  435 ++++++
+ crates/chidori-native/Cargo.toml              |    3 +
+ crates/chidori-native/README.md               |    3 +-
+ crates/chidori-native/src/a64.rs              |  109 +-
+ crates/chidori-native/src/asm.rs              |   91 +-
+ crates/chidori-native/src/check.rs            |    4 +-
+ crates/chidori-native/src/emu.rs              |  672 +++++++++
+ crates/chidori-native/src/lib.rs              |   21 +-
+ crates/chidori-native/src/store.rs            |  125 ++
+ crates/chidori-native/src/tier.rs             | 1295 +++++++++++++++++
+ crates/chidori-native/tests/a64.rs            |  189 +--
+ crates/chidori-native/tests/fuzz.rs           |    3 +-
+ crates/chidori-native/tests/x86_common/mod.rs |  191 +--
+ crates/chidori-native/tests/x86_model.rs      |    2 +-
+ 22 files changed, 3117 insertions(+), 750 deletions(-)
+ create mode 100644 crates/chidori-kspec/Cargo.toml
+ create mode 100644 crates/chidori-kspec/src/lib.rs
+ create mode 100644 crates/chidori-native/src/emu.rs
+ create mode 100644 crates/chidori-native/src/store.rs
+ create mode 100644 crates/chidori-native/src/tier.rs
+
+diff --git a/Cargo.lock b/Cargo.lock
+index d9bf5a3..7dd8747 100644
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -435,6 +435,7 @@ name = "chidori-js"
+ version = "0.5.0"
+ dependencies = [
+  "bincode",
++ "chidori-kspec",
+  "chidori-native",
+  "cranelift-codegen",
+  "cranelift-frontend",
+@@ -461,10 +462,15 @@ dependencies = [
+  "unicode-normalization",
+ ]
+ 
++[[package]]
++name = "chidori-kspec"
++version = "0.5.0"
++
+ [[package]]
+ name = "chidori-native"
+ version = "0.5.0"
+ dependencies = [
++ "chidori-kspec",
+  "libc",
+ ]
+ 
+diff --git a/Cargo.toml b/Cargo.toml
+index 718e014..1348b56 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -2,6 +2,7 @@
+ members = [
+     "crates/chidori",
+     "crates/chidori-js",
++    "crates/chidori-kspec",
+     "crates/chidori-native",
+     "crates/chidori-wasm",
+     "crates/test262-runner",
+diff --git a/TRUSTED_BASE.md b/TRUSTED_BASE.md
+index 3fb74c1..30ac8c6 100644
+--- a/TRUSTED_BASE.md
++++ b/TRUSTED_BASE.md
+@@ -61,7 +61,7 @@ As in Rattle's threat model, nothing checks these at run time:
+ Totals:
+ 
+ - build script: 1
+-- crate lint: 3
++- crate lint: 4
+ - extern block: 1
+ - global allocator: 4
+ - unsafe block: 30
+@@ -110,6 +110,10 @@ Totals:
+ 
+ - unsafe block: `return unsafe { std::str::from_utf8_unchecked(bytes) }` `dffa87de50fa9a08`
+ 
++### `crates/chidori-kspec/src/lib.rs`
++
++- crate lint: `#![forbid(unsafe_code)]` `1ac66e371b73deac`
++
+ ### `crates/chidori-native/src/lib.rs`
+ 
+ - crate lint: `#![deny(unsafe_code)]` `be5a8b421668d4e0`
+diff --git a/crates/chidori-js/Cargo.toml b/crates/chidori-js/Cargo.toml
+index 8dd2f9d..9458bb1 100644
+--- a/crates/chidori-js/Cargo.toml
++++ b/crates/chidori-js/Cargo.toml
+@@ -68,6 +68,9 @@ native = ["dep:chidori-native"]
+ # closure is one allocation, not two. Already in the tree through oxc.
+ smallvec = { version = "1", features = ["union"] }
+ chidori-native = { path = "../chidori-native", version = "0.5.0", optional = true }
++# Reference semantics of the kernel register ops: the interpreter calls it,
++# and the native tier is proved against it. Safe, no_std, no dependencies.
++chidori-kspec = { path = "../chidori-kspec", version = "0.5.0" }
+ # Front end only: we consume the oxc AST and write no lexer/parser of our own.
+ # Parser + semantic analysis — deliberately NO `transformer` / `codegen`:
+ # TypeScript and JSX are compiled straight from their AST to bytecode
+diff --git a/crates/chidori-js/src/bytecode.rs b/crates/chidori-js/src/bytecode.rs
+index 3485567..fd43d2b 100644
+--- a/crates/chidori-js/src/bytecode.rs
++++ b/crates/chidori-js/src/bytecode.rs
+@@ -841,6 +841,22 @@ pub enum CmpOp {
+ }
+ 
+ impl CmpOp {
++    /// The comparison on numbers, as the kernel reference semantics
++    /// (`chidori_kspec`) names it. The kernel interpreter compares through
++    /// this (`exec::knum_cmp`) and the native tier lowers through it, so
++    /// the mapping is shared, not twinned.
++    #[inline(always)]
++    pub fn num(self) -> chidori_kspec::Cmp {
++        use chidori_kspec::Cmp;
++        match self {
++            CmpOp::Eq | CmpOp::StrictEq => Cmp::Eq,
++            CmpOp::Ne | CmpOp::StrictNe => Cmp::Ne,
++            CmpOp::Lt => Cmp::Lt,
++            CmpOp::Gt => Cmp::Gt,
++            CmpOp::Le => Cmp::Le,
++            CmpOp::Ge => Cmp::Ge,
++        }
++    }
+     /// One of `==`, `!=`, `===`, `!==`.
+     #[inline(always)]
+     pub fn is_equality(self) -> bool {
+@@ -1545,10 +1561,11 @@ pub enum Op {
+ /// the compiler, eliminating the per-access bounds check (measured at 12–17%
+ /// of kernel-owned workloads) with zero `unsafe`. Translation guarantees every
+ /// register index is `< n_regs ≤ KWIN`, so the mask never changes a valid
+-/// index; it only removes the panic branch.
+-pub const KWIN: usize = 32;
++/// index; it only removes the panic branch. The reference semantics of the
++/// kernel ops (`chidori_kspec`) owns the constant.
++pub const KWIN: usize = chidori_kspec::KWIN;
+ /// `KWIN - 1`, the index mask (KWIN is a power of two).
+-pub const KWIN_MASK: usize = KWIN - 1;
++pub const KWIN_MASK: usize = chidori_kspec::KWIN_MASK;
+ 
+ /// The kernel register machine's instruction set: unboxed `f64` registers, no
+ /// operand stack, no heap values. Produced by `kernel.rs` from an eligible
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index 916778a..e5bb139 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -8,6 +8,7 @@ use std::rc::Rc;
+ use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN_MASK};
+ use crate::value::*;
+ use crate::vm::*;
++use chidori_kspec as kspec;
+ 
+ /// The outcome of a [`crate::reg::ROp::Switch`] for `v`: the arm of the
+ /// first case constant strictly equal to it, or the default. Only a number
+@@ -1586,10 +1587,10 @@ impl Vm {
+                 KOp::Const { dst, k } => w[dst as usize & KWIN_MASK] = k,
+                 KOp::Add { dst, a, b } => {
+                     w[dst as usize & KWIN_MASK] =
+-                        w[a as usize & KWIN_MASK] + w[b as usize & KWIN_MASK]
++                        kspec::add(w[a as usize & KWIN_MASK], w[b as usize & KWIN_MASK])
+                 }
+                 KOp::AddK { dst, a, k } => {
+-                    w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k
++                    w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k)
+                 }
+                 KOp::Arith { kind, dst, a, b } => {
+                     w[dst as usize & KWIN_MASK] =
+@@ -1599,7 +1600,9 @@ impl Vm {
+                     w[dst as usize & KWIN_MASK] =
+                         number_arith_raw(w[a as usize & KWIN_MASK], k, kind)
+                 }
+-                KOp::Neg { dst, src } => w[dst as usize & KWIN_MASK] = -w[src as usize & KWIN_MASK],
++                KOp::Neg { dst, src } => {
++                    w[dst as usize & KWIN_MASK] = kspec::neg(w[src as usize & KWIN_MASK])
++                }
+                 KOp::BitNot { dst, src } => {
+                     w[dst as usize & KWIN_MASK] =
+                         !crate::vm::to_int32(w[src as usize & KWIN_MASK]) as f64
+@@ -1705,12 +1708,11 @@ impl Vm {
+                     }
+                 }
+                 KOp::CmpSet { cmp, dst, a, b } => {
+-                    w[dst as usize & KWIN_MASK] =
+-                        if knum_cmp(cmp, w[a as usize & KWIN_MASK], w[b as usize & KWIN_MASK]) {
+-                            1.0
+-                        } else {
+-                            0.0
+-                        }
++                    w[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
++                        cmp,
++                        w[a as usize & KWIN_MASK],
++                        w[b as usize & KWIN_MASK],
++                    ))
+                 }
+                 KOp::BoolNot { dst, src } => {
+                     w[dst as usize & KWIN_MASK] = if knum_truthy(w[src as usize & KWIN_MASK]) {
+@@ -1763,11 +1765,11 @@ impl Vm {
+                         kind,
+                     );
+                     w[d2 as usize & KWIN_MASK] =
+-                        w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
++                        kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
+                     pc += 1;
+                 }
+                 KOp::AddKBr { dst, a, k, target } => {
+-                    w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k;
++                    w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k);
+                     branch!(target)
+                 }
+                 KOp::ArithKAdd {
+@@ -1782,7 +1784,7 @@ impl Vm {
+                     w[dst as usize & KWIN_MASK] =
+                         number_arith_raw(w[a as usize & KWIN_MASK], k, kind);
+                     w[d2 as usize & KWIN_MASK] =
+-                        w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
++                        kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
+                     pc += 1;
+                 }
+                 // Fused `i < a.length` header test: LoadLen's semantics (and
+@@ -1824,7 +1826,7 @@ impl Vm {
+                         None => branch!(bail),
+                     }
+                     w[d2 as usize & KWIN_MASK] =
+-                        w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
++                        kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
+                     pc += 1;
+                 }
+                 // Fused `a[i] <op> …` (the dot-product second load feeding
+@@ -2328,10 +2330,10 @@ impl Vm {
+                         KOp::Const { dst, k } => w[dst as usize & KWIN_MASK] = k,
+                         KOp::Add { dst, a, b } => {
+                             w[dst as usize & KWIN_MASK] =
+-                                w[a as usize & KWIN_MASK] + w[b as usize & KWIN_MASK]
++                                kspec::add(w[a as usize & KWIN_MASK], w[b as usize & KWIN_MASK])
+                         }
+                         KOp::AddK { dst, a, k } => {
+-                            w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k
++                            w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k)
+                         }
+                         KOp::Arith { kind, dst, a, b } => {
+                             w[dst as usize & KWIN_MASK] = number_arith_raw(
+@@ -2345,7 +2347,7 @@ impl Vm {
+                                 number_arith_raw(w[a as usize & KWIN_MASK], k, kind)
+                         }
+                         KOp::Neg { dst, src } => {
+-                            w[dst as usize & KWIN_MASK] = -w[src as usize & KWIN_MASK]
++                            w[dst as usize & KWIN_MASK] = kspec::neg(w[src as usize & KWIN_MASK])
+                         }
+                         KOp::BitNot { dst, src } => {
+                             w[dst as usize & KWIN_MASK] =
+@@ -2387,15 +2389,11 @@ impl Vm {
+                             }
+                         }
+                         KOp::CmpSet { cmp, dst, a, b } => {
+-                            w[dst as usize & KWIN_MASK] = if knum_cmp(
++                            w[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
+                                 cmp,
+                                 w[a as usize & KWIN_MASK],
+                                 w[b as usize & KWIN_MASK],
+-                            ) {
+-                                1.0
+-                            } else {
+-                                0.0
+-                            }
++                            ))
+                         }
+                         KOp::BoolNot { dst, src } => {
+                             w[dst as usize & KWIN_MASK] =
+@@ -2432,11 +2430,11 @@ impl Vm {
+                                 kind,
+                             );
+                             w[d2 as usize & KWIN_MASK] =
+-                                w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
++                                kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
+                             pc += 1;
+                         }
+                         KOp::AddKBr { dst, a, k, target } => {
+-                            w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k;
++                            w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k);
+                             branch!(target)
+                         }
+                         KOp::ArithKAdd {
+@@ -2451,7 +2449,7 @@ impl Vm {
+                             w[dst as usize & KWIN_MASK] =
+                                 number_arith_raw(w[a as usize & KWIN_MASK], k, kind);
+                             w[d2 as usize & KWIN_MASK] =
+-                                w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
++                                kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
+                             pc += 1;
+                         }
+                         KOp::SelfCall {
+@@ -11833,7 +11831,7 @@ fn callee_cell_writes_alias(
+ /// kernels are pure (registers only; cell flushes happen after the executor
+ /// returns), so a caller with a generic path re-runs there, and one without
+ /// throws a catchable internal error. Never a process abort.
+-enum FnKernelOut {
++pub(crate) enum FnKernelOut {
+     Ret(Value),
+     Interrupted,
+     BadOp,
+@@ -11845,7 +11843,7 @@ enum FnKernelOut {
+ /// entry and the prepared-callback path ([`Vm::exec_prepared_kernel`]).
+ /// Returns `Interrupted` when the cooperative interrupt flag latched on a
+ /// back-edge poll — the caller owns the budget-zeroing unwind.
+-fn exec_fn_kernel_code(
++pub(crate) fn exec_fn_kernel_code(
+     code: &[KOp],
+     regs: &mut [f64; KWIN],
+     interrupt: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+@@ -11877,10 +11875,10 @@ fn exec_fn_kernel_code(
+             KOp::Const { dst, k } => regs[dst as usize & KWIN_MASK] = k,
+             KOp::Add { dst, a, b } => {
+                 regs[dst as usize & KWIN_MASK] =
+-                    regs[a as usize & KWIN_MASK] + regs[b as usize & KWIN_MASK]
++                    kspec::add(regs[a as usize & KWIN_MASK], regs[b as usize & KWIN_MASK])
+             }
+             KOp::AddK { dst, a, k } => {
+-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k
++                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k)
+             }
+             KOp::Arith { kind, dst, a, b } => {
+                 regs[dst as usize & KWIN_MASK] = number_arith_raw(
+@@ -11894,7 +11892,7 @@ fn exec_fn_kernel_code(
+                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind)
+             }
+             KOp::Neg { dst, src } => {
+-                regs[dst as usize & KWIN_MASK] = -regs[src as usize & KWIN_MASK]
++                regs[dst as usize & KWIN_MASK] = kspec::neg(regs[src as usize & KWIN_MASK])
+             }
+             KOp::BitNot { dst, src } => {
+                 regs[dst as usize & KWIN_MASK] =
+@@ -11939,15 +11937,11 @@ fn exec_fn_kernel_code(
+                 }
+             }
+             KOp::CmpSet { cmp, dst, a, b } => {
+-                regs[dst as usize & KWIN_MASK] = if knum_cmp(
++                regs[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
+                     cmp,
+                     regs[a as usize & KWIN_MASK],
+                     regs[b as usize & KWIN_MASK],
+-                ) {
+-                    1.0
+-                } else {
+-                    0.0
+-                }
++                ))
+             }
+             KOp::BoolNot { dst, src } => {
+                 regs[dst as usize & KWIN_MASK] = if knum_truthy(regs[src as usize & KWIN_MASK]) {
+@@ -11988,11 +11982,11 @@ fn exec_fn_kernel_code(
+                     kind,
+                 );
+                 regs[d2 as usize & KWIN_MASK] =
+-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
++                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
+                 pc += 1;
+             }
+             KOp::AddKBr { dst, a, k, target } => {
+-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k;
++                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k);
+                 branch!(target)
+             }
+             KOp::ArithKAdd {
+@@ -12007,7 +12001,7 @@ fn exec_fn_kernel_code(
+                 regs[dst as usize & KWIN_MASK] =
+                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind);
+                 regs[d2 as usize & KWIN_MASK] =
+-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
++                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
+                 pc += 1;
+             }
+             KOp::Ret { src, boolean } => {
+@@ -12087,10 +12081,10 @@ fn run_callee_window(
+             KOp::Const { dst, k } => regs[dst as usize & KWIN_MASK] = k,
+             KOp::Add { dst, a, b } => {
+                 regs[dst as usize & KWIN_MASK] =
+-                    regs[a as usize & KWIN_MASK] + regs[b as usize & KWIN_MASK]
++                    kspec::add(regs[a as usize & KWIN_MASK], regs[b as usize & KWIN_MASK])
+             }
+             KOp::AddK { dst, a, k } => {
+-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k
++                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k)
+             }
+             KOp::Arith { kind, dst, a, b } => {
+                 regs[dst as usize & KWIN_MASK] = number_arith_raw(
+@@ -12104,7 +12098,7 @@ fn run_callee_window(
+                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind)
+             }
+             KOp::Neg { dst, src } => {
+-                regs[dst as usize & KWIN_MASK] = -regs[src as usize & KWIN_MASK]
++                regs[dst as usize & KWIN_MASK] = kspec::neg(regs[src as usize & KWIN_MASK])
+             }
+             KOp::BitNot { dst, src } => {
+                 regs[dst as usize & KWIN_MASK] =
+@@ -12149,15 +12143,11 @@ fn run_callee_window(
+                 }
+             }
+             KOp::CmpSet { cmp, dst, a, b } => {
+-                regs[dst as usize & KWIN_MASK] = if knum_cmp(
++                regs[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
+                     cmp,
+                     regs[a as usize & KWIN_MASK],
+                     regs[b as usize & KWIN_MASK],
+-                ) {
+-                    1.0
+-                } else {
+-                    0.0
+-                }
++                ))
+             }
+             KOp::BoolNot { dst, src } => {
+                 regs[dst as usize & KWIN_MASK] = if knum_truthy(regs[src as usize & KWIN_MASK]) {
+@@ -12196,11 +12186,11 @@ fn run_callee_window(
+                     kind,
+                 );
+                 regs[d2 as usize & KWIN_MASK] =
+-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
++                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
+                 pc += 1;
+             }
+             KOp::AddKBr { dst, a, k, target } => {
+-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k;
++                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k);
+                 branch!(target)
+             }
+             KOp::ArithKAdd {
+@@ -12215,7 +12205,7 @@ fn run_callee_window(
+                 regs[dst as usize & KWIN_MASK] =
+                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind);
+                 regs[d2 as usize & KWIN_MASK] =
+-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
++                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
+                 pc += 1;
+             }
+             KOp::Ret { src, boolean: _ } => {
+@@ -12251,20 +12241,13 @@ fn run_callee_window(
+ /// comparisons are false on NaN, and `==` gives NaN != NaN, +0 == -0.
+ #[inline]
+ fn knum_cmp(cmp: CmpOp, a: f64, b: f64) -> bool {
+-    match cmp {
+-        CmpOp::Eq | CmpOp::StrictEq => a == b,
+-        CmpOp::Ne | CmpOp::StrictNe => a != b,
+-        CmpOp::Lt => a < b,
+-        CmpOp::Gt => a > b,
+-        CmpOp::Le => a <= b,
+-        CmpOp::Ge => a >= b,
+-    }
++    kspec::cmp(cmp.num(), a, b)
+ }
+ 
+ /// ToBoolean restricted to `Number`: false for `0`, `-0`, and NaN.
+ #[inline]
+ fn knum_truthy(x: f64) -> bool {
+-    x != 0.0 && !x.is_nan()
++    kspec::truthy(x)
+ }
+ 
+ /// Kernel Math dispatch — every arm is the SAME core its builtin uses, so a
+@@ -12471,9 +12454,9 @@ fn number_arith(x: f64, y: f64, kind: ArithKind) -> Value {
+ pub(crate) fn number_arith_raw(x: f64, y: f64, kind: ArithKind) -> f64 {
+     use crate::vm::{to_int32, to_uint32};
+     match kind {
+-        ArithKind::Sub => x - y,
+-        ArithKind::Mul => x * y,
+-        ArithKind::Div => x / y,
++        ArithKind::Sub => kspec::sub(x, y),
++        ArithKind::Mul => kspec::mul(x, y),
++        ArithKind::Div => kspec::div(x, y),
+         ArithKind::Mod => js_mod(x, y),
+         // `**` shares Math.pow's spec special cases (pow(±1, ±Inf) is NaN,
+         // pow(x, ±0) is 1 even for NaN x), which `f64::powf` does not honor.
+diff --git a/crates/chidori-js/src/native.rs b/crates/chidori-js/src/native.rs
+index 67c60dd..8aec43e 100644
+--- a/crates/chidori-js/src/native.rs
++++ b/crates/chidori-js/src/native.rs
+@@ -1,13 +1,16 @@
+ //! Template native tier for numeric kernels (`native` feature; design
+ //! phase 3a spike).
+ //!
+-//! This module is SAFE code: it translates a kernel's [`KOp`] program into
+-//! bytes with the template emitter in `chidori-native` and hands them to
+-//! that crate's loader, which runs its checker before mapping anything. A
+-//! translation bug here can produce a wrong number, never a memory error:
+-//! whatever bytes come out, the checker only lets through code that stays
+-//! inside the kernel's `f64` register window and returns within its poll
+-//! budget.
++//! This module is SAFE code: it maps a kernel's [`KOp`] program onto the
++//! reference ops of `chidori-kspec` ([`lower`], field for field) and hands
++//! them to `chidori-native`, which translates them to templates, runs its
++//! checker and maps the result. A translation bug can produce a wrong
++//! number, never a memory error: whatever bytes come out, the checker only
++//! lets through code that stays inside the kernel's `f64` register window
++//! and returns within its poll budget. That the numbers are right is
++//! proved in `chidori-native` (`tier::proofs`) against
++//! [`chidori_kspec::step`], whose arithmetic and comparisons are the very
++//! functions the kernel interpreter calls.
+ //!
+ //! Protocol (the same one the Cranelift tier uses): native code runs from
+ //! kernel pc 0 and returns the index of the first op it does not implement
+@@ -16,13 +19,14 @@
+ //! back-edges it returns `POLL | target` so safe code can check the
+ //! interrupt flag and re-enter at `target`.
+ 
+-use crate::bytecode::{CmpOp, KOp, KWIN, KWIN_MASK};
++use crate::bytecode::KOp;
+ use crate::exec::ArithKind;
+-use chidori_native::{Arith, Asm, Cc, Label, Unit};
++use chidori_kspec::{Bin, NOp};
++use chidori_native::Unit;
+ use std::cell::OnceCell;
+ 
+ /// Set in the return value when the code stopped at a back-edge poll.
+-pub const POLL: u32 = 0x8000_0000;
++pub const POLL: u32 = chidori_native::tier::POLL;
+ /// Taken back-edges between interrupt polls (the interpreter's cadence).
+ pub const POLL_BUDGET: u64 = 256;
+ 
+@@ -50,316 +54,301 @@ impl std::fmt::Debug for TemplateCache {
+     }
+ }
+ 
+-fn slot(r: u16) -> u32 {
+-    (r as usize & KWIN_MASK) as u32
+-}
+-
+-fn arith_of(kind: ArithKind) -> Option<Arith> {
++/// The IEEE ops among the arithmetic kinds; the rest (`%`, `**`, bitwise)
++/// stay with the interpreter.
++fn bin(kind: ArithKind) -> Option<Bin> {
+     match kind {
+-        ArithKind::Sub => Some(Arith::Sub),
+-        ArithKind::Mul => Some(Arith::Mul),
+-        ArithKind::Div => Some(Arith::Div),
++        ArithKind::Sub => Some(Bin::Sub),
++        ArithKind::Mul => Some(Bin::Mul),
++        ArithKind::Div => Some(Bin::Div),
+         _ => None,
+     }
+ }
+ 
+-struct Emit {
+-    a: Asm,
+-    /// one label per kernel pc, plus one past the end
+-    labels: Vec<Label>,
+-    /// out-of-line `spend; jz poll; jmp target` for conditional back-edges
+-    stubs: Vec<(Label, u16)>,
+-    /// poll exits, one per distinct back-edge target
+-    polls: Vec<(u16, Label)>,
+-}
+-
+-impl Emit {
+-    fn poll(&mut self, t: u16) -> Label {
+-        if let Some(&(_, l)) = self.polls.iter().find(|(pt, _)| *pt == t) {
+-            return l;
+-        }
+-        let l = self.a.label();
+-        self.polls.push((t, l));
+-        l
++/// The reference op a kernel op is, field for field; [`NOp::Other`] for
++/// every op the native tier leaves to the interpreter. What the native
++/// tier compiles, and what its proofs are about, is the result.
++pub fn lower(op: &KOp) -> NOp {
++    match *op {
++        KOp::Mov { dst, src } => NOp::Mov { dst, src },
++        KOp::Mov2 { d1, s1, d2, s2 } => NOp::Mov2 { d1, s1, d2, s2 },
++        KOp::Const { dst, k } => NOp::Const { dst, k },
++        KOp::Add { dst, a, b } => NOp::Bin {
++            op: Bin::Add,
++            dst,
++            a,
++            b,
++        },
++        KOp::AddK { dst, a, k } => NOp::BinK {
++            op: Bin::Add,
++            dst,
++            a,
++            k,
++        },
++        KOp::AddKBr { dst, a, k, target } => NOp::AddKBr { dst, a, k, target },
++        KOp::Arith { kind, dst, a, b } => match bin(kind) {
++            Some(op) => NOp::Bin { op, dst, a, b },
++            None => NOp::Other,
++        },
++        KOp::ArithK { kind, dst, a, k } => match bin(kind) {
++            Some(op) => NOp::BinK { op, dst, a, k },
++            None => NOp::Other,
++        },
++        KOp::ArithAdd {
++            kind,
++            dst,
++            a,
++            b,
++            d2,
++            a2,
++            b2,
++        } => match bin(kind) {
++            Some(op) => NOp::BinAdd {
++                op,
++                dst,
++                a,
++                b,
++                d2,
++                a2,
++                b2,
++            },
++            None => NOp::Other,
++        },
++        KOp::ArithKAdd {
++            kind,
++            dst,
++            a,
++            k,
++            d2,
++            a2,
++            b2,
++        } => match bin(kind) {
++            Some(op) => NOp::BinKAdd {
++                op,
++                dst,
++                a,
++                k,
++                d2,
++                a2,
++                b2,
++            },
++            None => NOp::Other,
++        },
++        KOp::Neg { dst, src } => NOp::Neg { dst, src },
++        KOp::BrFalsy { src, target } => NOp::BrFalsy { src, target },
++        KOp::BrTruthy { src, target } => NOp::BrTruthy { src, target },
++        KOp::CmpSet { cmp, dst, a, b } => NOp::CmpSet {
++            cmp: cmp.num(),
++            dst,
++            a,
++            b,
++        },
++        KOp::Br { target } => NOp::Br { target },
++        KOp::BrCmp {
++            cmp,
++            a,
++            b,
++            if_true,
++            target,
++        } => NOp::BrCmp {
++            cmp: cmp.num(),
++            a,
++            b,
++            if_true,
++            target,
++        },
++        KOp::BrCmpK {
++            cmp,
++            a,
++            k,
++            if_true,
++            target,
++        } => NOp::BrCmpK {
++            cmp: cmp.num(),
++            a,
++            k,
++            if_true,
++            target,
++        },
++        // Element access, calls, `Exit`, ...
++        _ => NOp::Other,
+     }
++}
+ 
+-    /// Unconditional jump from `pc` to kernel pc `t`.
+-    fn jump(&mut self, pc: usize, t: u16) {
+-        if t as usize <= pc {
+-            let poll = self.poll(t);
+-            self.a.spend();
+-            self.a.jcc(Cc::E, poll);
+-        }
+-        self.a.jmp(self.labels[t as usize]);
+-    }
++/// Translate `code` and load it. `None` when nothing in it is worth
++/// running natively, a target is malformed, or the loader declines.
++pub fn compile(code: &[KOp]) -> Option<Unit> {
++    let ops: Vec<NOp> = code.iter().map(lower).collect();
++    chidori_native::tier::compile(&ops)
++}
+ 
+-    /// Where a conditional branch from `pc` to `t` should jump.
+-    fn dest(&mut self, pc: usize, t: u16) -> Label {
+-        if t as usize <= pc {
+-            let l = self.a.label();
+-            self.stubs.push((l, t));
+-            l
+-        } else {
+-            self.labels[t as usize]
+-        }
+-    }
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::bytecode::{CmpOp, KWIN};
++    use crate::exec::{exec_fn_kernel_code, FnKernelOut};
+ 
+-    /// `xmm0 = a`, `xmm1 = b` are loaded; branch to `t` when
+-    /// `cmp(a, b) == if_true`, with IEEE unordered semantics (every
+-    /// comparison with NaN is false except `!=`).
+-    fn cond(&mut self, pc: usize, cmp: CmpOp, if_true: bool, t: u16) {
+-        let d = self.dest(pc, t);
+-        self.cond_to(cmp, if_true, d);
+-    }
++    struct Rng(u64);
+ 
+-    /// As [`Emit::cond`], to an explicit label.
+-    fn cond_to(&mut self, cmp: CmpOp, if_true: bool, d: Label) {
+-        let a = &mut self.a;
+-        match cmp {
+-            CmpOp::Lt | CmpOp::Le => a.cmp10(),
+-            _ => a.cmp01(),
++    impl Rng {
++        fn next(&mut self) -> u64 {
++            self.0 ^= self.0 << 13;
++            self.0 ^= self.0 >> 7;
++            self.0 ^= self.0 << 17;
++            self.0
+         }
+-        match (cmp, if_true) {
+-            (CmpOp::Lt | CmpOp::Gt, true) => a.jcc(Cc::A, d),
+-            (CmpOp::Lt | CmpOp::Gt, false) => a.jcc(Cc::Be, d),
+-            (CmpOp::Le | CmpOp::Ge, true) => a.jcc(Cc::Ae, d),
+-            (CmpOp::Le | CmpOp::Ge, false) => a.jcc(Cc::B, d),
+-            (CmpOp::Eq | CmpOp::StrictEq, true) | (CmpOp::Ne | CmpOp::StrictNe, false) => {
+-                let skip = a.label();
+-                a.jcc(Cc::P, skip);
+-                a.jcc(Cc::E, d);
+-                a.bind(skip);
+-            }
+-            (CmpOp::Eq | CmpOp::StrictEq, false) | (CmpOp::Ne | CmpOp::StrictNe, true) => {
+-                a.jcc(Cc::Ne, d);
+-                a.jcc(Cc::P, d);
++        fn below(&mut self, n: u64) -> u64 {
++            self.next() % n
++        }
++        fn reg(&mut self) -> u16 {
++            self.below(6) as u16
++        }
++        fn f64(&mut self) -> f64 {
++            match self.below(8) {
++                0 => f64::NAN,
++                1 => f64::INFINITY,
++                2 => -0.0,
++                3 => 0.0,
++                4 => f64::from_bits(self.next()),
++                _ => (self.below(41) as f64 - 20.0) / 4.0,
+             }
+         }
+-    }
+-}
+-
+-/// Translate `code` and load it. `None` when nothing in it is worth
+-/// running natively, a target is malformed, or the loader declines.
+-pub fn compile(code: &[KOp]) -> Option<Unit> {
+-    let n = code.len();
+-    if n == 0 || n > u16::MAX as usize {
+-        return None;
+-    }
+-    let in_range = |t: u16| (t as usize) < n;
+-    let mut a = Asm::new();
+-    let labels: Vec<Label> = (0..=n).map(|_| a.label()).collect();
+-    let mut e = Emit {
+-        a,
+-        labels,
+-        stubs: Vec::new(),
+-        polls: Vec::new(),
+-    };
+-    // Entry dispatch: re-entry after a poll lands on a back-edge target.
+-    let mut entries: Vec<u16> = Vec::new();
+-    for (pc, op) in code.iter().enumerate() {
+-        let t = match *op {
+-            KOp::Br { target }
+-            | KOp::AddKBr { target, .. }
+-            | KOp::BrCmp { target, .. }
+-            | KOp::BrCmpK { target, .. }
+-            | KOp::BrFalsy { target, .. }
+-            | KOp::BrTruthy { target, .. } => target,
+-            _ => continue,
+-        };
+-        if !in_range(t) {
+-            return None;
++        fn kind(&mut self) -> ArithKind {
++            [ArithKind::Sub, ArithKind::Mul, ArithKind::Div][self.below(3) as usize]
+         }
+-        if t as usize <= pc && t != 0 && !entries.contains(&t) {
+-            entries.push(t);
++        fn cmp(&mut self) -> CmpOp {
++            [
++                CmpOp::Eq,
++                CmpOp::Ne,
++                CmpOp::StrictEq,
++                CmpOp::StrictNe,
++                CmpOp::Lt,
++                CmpOp::Gt,
++                CmpOp::Le,
++                CmpOp::Ge,
++            ][self.below(8) as usize]
+         }
+     }
+-    for &t in &entries {
+-        e.a.cmp_entry(t as u32);
+-        e.a.jcc(Cc::E, e.labels[t as usize]);
+-    }
+-    let mut native_ops = 0usize;
+-    for (pc, op) in code.iter().enumerate() {
+-        e.a.bind(e.labels[pc]);
+-        native_ops += 1;
+-        match *op {
+-            KOp::Mov { dst, src } => {
+-                e.a.load0(slot(src));
+-                e.a.store0(slot(dst));
+-            }
+-            KOp::Mov2 { d1, s1, d2, s2 } => {
+-                e.a.load0(slot(s1));
+-                e.a.store0(slot(d1));
+-                e.a.load0(slot(s2));
+-                e.a.store0(slot(d2));
+-                // skip the landing-pad copy of the second op
+-                e.a.jmp(e.labels[(pc + 2).min(n)]);
+-            }
+-            KOp::Const { dst, k } => {
+-                e.a.const0(k);
+-                e.a.store0(slot(dst));
+-            }
+-            KOp::Add { dst, a, b } => {
+-                e.a.load0(slot(a));
+-                e.a.load1(slot(b));
+-                e.a.arith(Arith::Add);
+-                e.a.store0(slot(dst));
+-            }
+-            KOp::AddK { dst, a, k } => {
+-                e.a.load0(slot(a));
+-                e.a.const1(k);
+-                e.a.arith(Arith::Add);
+-                e.a.store0(slot(dst));
+-            }
+-            KOp::AddKBr { dst, a, k, target } => {
+-                e.a.load0(slot(a));
+-                e.a.const1(k);
+-                e.a.arith(Arith::Add);
+-                e.a.store0(slot(dst));
+-                e.jump(pc, target);
+-            }
+-            KOp::Arith { kind, dst, a, b } if arith_of(kind).is_some() => {
+-                e.a.load0(slot(a));
+-                e.a.load1(slot(b));
+-                e.a.arith(arith_of(kind)?);
+-                e.a.store0(slot(dst));
+-            }
+-            KOp::ArithK { kind, dst, a, k } if arith_of(kind).is_some() => {
+-                e.a.load0(slot(a));
+-                e.a.const1(k);
+-                e.a.arith(arith_of(kind)?);
+-                e.a.store0(slot(dst));
+-            }
+-            KOp::ArithAdd {
+-                kind,
++
++    /// A random op the native tier implements, at `pc` of `n`, branching
++    /// forward only (so every program ends).
++    fn random_op(rng: &mut Rng, pc: usize, n: usize) -> KOp {
++        let t = (pc + 1 + rng.below((n - pc - 1) as u64) as usize) as u16;
++        let fused_ok = pc + 2 < n;
++        let (dst, a, b, k) = (rng.reg(), rng.reg(), rng.reg(), rng.f64());
++        let (d2, a2, b2) = (rng.reg(), rng.reg(), rng.reg());
++        match rng.below(if fused_ok { 18 } else { 14 }) {
++            0 => KOp::Mov { dst, src: a },
++            1 => KOp::Const { dst, k },
++            2 => KOp::Add { dst, a, b },
++            3 => KOp::AddK { dst, a, k },
++            4 => KOp::Arith {
++                kind: rng.kind(),
++                dst,
++                a,
++                b,
++            },
++            5 => KOp::ArithK {
++                kind: rng.kind(),
++                dst,
++                a,
++                k,
++            },
++            6 => KOp::Neg { dst, src: a },
++            7 => KOp::BrFalsy { src: a, target: t },
++            8 => KOp::BrTruthy { src: a, target: t },
++            9 => KOp::CmpSet {
++                cmp: rng.cmp(),
++                dst,
++                a,
++                b,
++            },
++            10 => KOp::Br { target: t },
++            11 => KOp::BrCmp {
++                cmp: rng.cmp(),
++                a,
++                b,
++                if_true: rng.below(2) == 0,
++                target: t,
++            },
++            12 => KOp::BrCmpK {
++                cmp: rng.cmp(),
++                a,
++                k,
++                if_true: rng.below(2) == 0,
++                target: t,
++            },
++            13 => KOp::AddKBr {
++                dst,
++                a,
++                k,
++                target: t,
++            },
++            14 => KOp::Mov2 {
++                d1: dst,
++                s1: a,
++                d2,
++                s2: b2,
++            },
++            15 => KOp::ArithAdd {
++                kind: rng.kind(),
+                 dst,
+                 a,
+                 b,
+                 d2,
+                 a2,
+                 b2,
+-            } if arith_of(kind).is_some() => {
+-                e.a.load0(slot(a));
+-                e.a.load1(slot(b));
+-                e.a.arith(arith_of(kind)?);
+-                e.a.store0(slot(dst));
+-                e.a.load0(slot(a2));
+-                e.a.load1(slot(b2));
+-                e.a.arith(Arith::Add);
+-                e.a.store0(slot(d2));
+-                e.a.jmp(e.labels[(pc + 2).min(n)]);
+-            }
+-            KOp::ArithKAdd {
+-                kind,
++            },
++            16 => KOp::ArithKAdd {
++                kind: rng.kind(),
+                 dst,
+                 a,
+                 k,
+                 d2,
+                 a2,
+                 b2,
+-            } if arith_of(kind).is_some() => {
+-                e.a.load0(slot(a));
+-                e.a.const1(k);
+-                e.a.arith(arith_of(kind)?);
+-                e.a.store0(slot(dst));
+-                e.a.load0(slot(a2));
+-                e.a.load1(slot(b2));
+-                e.a.arith(Arith::Add);
+-                e.a.store0(slot(d2));
+-                e.a.jmp(e.labels[(pc + 2).min(n)]);
+-            }
+-            // `-x` as `x * -1`: exact for every input, signed zeros and
+-            // infinities included.
+-            KOp::Neg { dst, src } => {
+-                e.a.load0(slot(src));
+-                e.a.const1(-1.0);
+-                e.a.arith(Arith::Mul);
+-                e.a.store0(slot(dst));
+-            }
+-            // Truthiness is `x != 0 && !NaN`: after comparing with zero,
+-            // "equal or unordered" is exactly ZF.
+-            KOp::BrFalsy { src, target } => {
+-                e.a.load0(slot(src));
+-                e.a.const1(0.0);
+-                e.a.cmp01();
+-                let d = e.dest(pc, target);
+-                e.a.jcc(Cc::E, d);
+-            }
+-            KOp::BrTruthy { src, target } => {
+-                e.a.load0(slot(src));
+-                e.a.const1(0.0);
+-                e.a.cmp01();
+-                let d = e.dest(pc, target);
+-                e.a.jcc(Cc::Ne, d);
+-            }
+-            // A comparison materialized as 1.0 / 0.0.
+-            KOp::CmpSet { cmp, dst, a, b } => {
+-                let (yes, end) = (e.a.label(), e.a.label());
+-                e.a.load0(slot(a));
+-                e.a.load1(slot(b));
+-                e.cond_to(cmp, true, yes);
+-                e.a.const0(0.0);
+-                e.a.store0(slot(dst));
+-                e.a.jmp(end);
+-                e.a.bind(yes);
+-                e.a.const0(1.0);
+-                e.a.store0(slot(dst));
+-                e.a.bind(end);
+-            }
+-            KOp::Br { target } => e.jump(pc, target),
+-            KOp::BrCmp {
+-                cmp,
+-                a,
+-                b,
+-                if_true,
+-                target,
+-            } => {
+-                e.a.load0(slot(a));
+-                e.a.load1(slot(b));
+-                e.cond(pc, cmp, if_true, target);
+-            }
+-            KOp::BrCmpK {
+-                cmp,
+-                a,
+-                k,
+-                if_true,
+-                target,
+-            } => {
+-                e.a.load0(slot(a));
+-                e.a.const1(k);
+-                e.cond(pc, cmp, if_true, target);
++            },
++            _ => KOp::Neg { dst: d2, src: b2 },
++        }
++    }
++
++    /// The reference ops are a twin of the interpreter's register routing
++    /// (the arithmetic and comparisons themselves are shared). Pin the
++    /// twin: on random programs of every op the tier implements, the
++    /// kernel interpreter and [`chidori_kspec::run`] over [`lower`]ed ops
++    /// leave the same window. Together with the proofs in
++    /// `chidori-native`, the native tier's result is the interpreter's.
++    #[test]
++    fn lowered_ops_run_as_the_interpreter_runs_them() {
++        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
++        for _ in 0..20_000 {
++            let n = 2 + rng.below(12) as usize;
++            let mut code: Vec<KOp> = (0..n - 1).map(|pc| random_op(&mut rng, pc, n)).collect();
++            code.push(KOp::Ret {
++                src: rng.reg(),
++                boolean: false,
++            });
++            let mut w0 = [0.0; KWIN];
++            for x in w0.iter_mut().take(6) {
++                *x = rng.f64();
+             }
+-            // Everything else — element access, calls, `Exit` — hands
+-            // control back to the kernel interpreter at this op.
+-            _ => {
+-                native_ops -= 1;
+-                e.a.ret_imm(pc as u32);
++            let mut wi = w0;
++            let mut poll = 0;
++            let ret = exec_fn_kernel_code(&code, &mut wi, &None, &mut poll);
++            assert!(matches!(ret, FnKernelOut::Ret(_)), "{code:?}");
++            let lowered: Vec<NOp> = code.iter().map(lower).collect();
++            let mut ws = w0;
++            let mut budget = u64::MAX;
++            let exit = chidori_kspec::run(&lowered, &mut ws, 0, &mut budget, 1000);
++            assert_eq!(exit, chidori_kspec::Exit::Done(n - 1), "{code:?}");
++            for (x, y) in wi.iter().zip(&ws) {
++                assert!(
++                    chidori_kspec::same(*x, *y),
++                    "{code:?}\n start {w0:?}\n interpreter {wi:?}\n reference {ws:?}"
++                );
+             }
+         }
+     }
+-    if native_ops == 0 {
+-        return None;
+-    }
+-    // Falling past the last op reports pc == len, exactly where the
+-    // interpreter loop would be.
+-    e.a.bind(e.labels[n]);
+-    e.a.ret_imm(n as u32);
+-    for (l, t) in std::mem::take(&mut e.stubs) {
+-        let poll = e.poll(t);
+-        e.a.bind(l);
+-        e.a.spend();
+-        e.a.jcc(Cc::E, poll);
+-        e.a.jmp(e.labels[t as usize]);
+-    }
+-    for (t, l) in std::mem::take(&mut e.polls) {
+-        e.a.bind(l);
+-        e.a.ret_imm(POLL | t as u32);
+-    }
+-    Unit::new(&e.a.finish()?, KWIN)
+-}
+-
+-#[cfg(test)]
+-mod tests {
+-    use super::*;
+ 
+     /// The tier falls back silently when the checker declines, so a checker
+     /// rule that rejected the emitter's own loop shape would only show up as
+diff --git a/crates/chidori-kspec/Cargo.toml b/crates/chidori-kspec/Cargo.toml
+new file mode 100644
+index 0000000..be7b801
+--- /dev/null
++++ b/crates/chidori-kspec/Cargo.toml
+@@ -0,0 +1,11 @@
++[package]
++name = "chidori-kspec"
++version = "0.5.0"
++edition = "2021"
++rust-version = "1.95"
++license = "Apache-2.0"
++repository.workspace = true
++description = "Reference semantics of chidori-js kernel register ops: the code the kernel interpreter runs, and the specification the template native tier is proved against."
++
++[lints]
++workspace = true
+diff --git a/crates/chidori-kspec/src/lib.rs b/crates/chidori-kspec/src/lib.rs
+new file mode 100644
+index 0000000..f355210
+--- /dev/null
++++ b/crates/chidori-kspec/src/lib.rs
+@@ -0,0 +1,435 @@
++//! Reference semantics of the `chidori-js` kernel register ops that the
++//! template native tier (`chidori-native`) implements.
++//!
++//! Two layers, both plain safe Rust over `f64` register windows:
++//!
++//! - **Scalar ops** ([`add`], [`sub`], [`mul`], [`div`], [`neg`],
++//!   [`cmp`], [`truthy`], [`flag`]). These are not a copy of the
++//!   interpreter: the kernel interpreter in `chidori-js` calls them for
++//!   every numeric op the native tier implements, so the specification is
++//!   the code that runs and cannot drift from it.
++//! - **Register ops** ([`NOp`], [`step`], [`run`]): one op over the
++//!   register window, and the native tier's run protocol (run from an
++//!   entry pc until the first op the tier does not implement, or until the
++//!   poll budget is spent on taken back-edges). `chidori-js` translates
++//!   its `KOp`s into [`NOp`]s field by field (`native::lower`), and the
++//!   native tier compiles [`NOp`]s, so what is compiled is exactly what
++//!   [`step`] describes. The interpreter's own register routing is a twin
++//!   of [`step`]; `chidori-js` tests the two against each other.
++//!
++//! `chidori-native` proves (Kani, see its `tier` module) that the machine
++//! code it emits for each [`NOp`] computes [`step`], and that a whole
++//! compiled program computes [`run`].
++//!
++//! Values are compared with [`same`]: bit-identical, or both NaN. Which
++//! NaN an arithmetic op returns is not fixed by Rust (nor by ECMAScript),
++//! so the interpreter itself does not pin NaN bits either.
++#![no_std]
++#![forbid(unsafe_code)]
++
++/// Registers in one kernel window (a power of two).
++pub const KWIN: usize = 32;
++/// `KWIN - 1`, the register index mask.
++pub const KWIN_MASK: usize = KWIN - 1;
++
++/// One kernel register window.
++pub type Window = [f64; KWIN];
++
++/// The window slot register `r` names: every access is masked, which is
++/// an identity on the indices translation produces (`< n_regs <= KWIN`).
++#[inline(always)]
++pub fn reg(r: u16) -> usize {
++    r as usize & KWIN_MASK
++}
++
++/// `a + b` (numeric `+`; strings never reach kernels).
++#[inline(always)]
++pub fn add(a: f64, b: f64) -> f64 {
++    a + b
++}
++
++/// `a - b`
++#[inline(always)]
++pub fn sub(a: f64, b: f64) -> f64 {
++    a - b
++}
++
++/// `a * b`
++#[inline(always)]
++pub fn mul(a: f64, b: f64) -> f64 {
++    a * b
++}
++
++/// `a / b`
++#[inline(always)]
++pub fn div(a: f64, b: f64) -> f64 {
++    a / b
++}
++
++/// `-x`
++#[inline(always)]
++pub fn neg(x: f64) -> f64 {
++    -x
++}
++
++/// ToBoolean restricted to `Number`: false for `0`, `-0`, and NaN.
++#[inline(always)]
++pub fn truthy(x: f64) -> bool {
++    x != 0.0 && !x.is_nan()
++}
++
++/// A boolean as a kernel register holds it.
++#[inline(always)]
++pub fn flag(b: bool) -> f64 {
++    if b {
++        1.0
++    } else {
++        0.0
++    }
++}
++
++/// A numeric comparison. On numbers `==` and `===` agree, as do `!=` and
++/// `!==`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Cmp {
++    Eq,
++    Ne,
++    Lt,
++    Gt,
++    Le,
++    Ge,
++}
++
++/// IEEE comparison: every comparison with NaN is false except `!=`.
++#[inline(always)]
++pub fn cmp(c: Cmp, a: f64, b: f64) -> bool {
++    match c {
++        Cmp::Eq => a == b,
++        Cmp::Ne => a != b,
++        Cmp::Lt => a < b,
++        Cmp::Gt => a > b,
++        Cmp::Le => a <= b,
++        Cmp::Ge => a >= b,
++    }
++}
++
++/// The four IEEE arithmetic ops.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Bin {
++    Add,
++    Sub,
++    Mul,
++    Div,
++}
++
++/// `a <op> b`
++#[inline(always)]
++pub fn bin(op: Bin, a: f64, b: f64) -> f64 {
++    match op {
++        Bin::Add => add(a, b),
++        Bin::Sub => sub(a, b),
++        Bin::Mul => mul(a, b),
++        Bin::Div => div(a, b),
++    }
++}
++
++/// Where [`step_with`] and [`run_with`] get their arithmetic from.
++/// [`Ieee`] is the one that defines the kernel ops; the native tier's
++/// proofs also instantiate it with an arbitrary function, to show that the
++/// machine code routes the right operands to the right operation whatever
++/// the operation computes.
++pub trait Fpu {
++    fn bin(&mut self, op: Bin, a: f64, b: f64) -> f64;
++}
++
++/// IEEE 754 binary64 arithmetic: [`bin`].
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Ieee;
++
++impl Fpu for Ieee {
++    #[inline(always)]
++    fn bin(&mut self, op: Bin, a: f64, b: f64) -> f64 {
++        bin(op, a, b)
++    }
++}
++
++/// The kernel ops the native tier implements, plus [`NOp::Other`] for
++/// every op it hands back to the interpreter. Field meanings are those of
++/// the `chidori-js` `KOp` of the same shape; registers are masked with
++/// [`reg`]. A fused op (`Mov2`, `BinAdd`, `BinKAdd`) runs both halves and
++/// continues two ops on, skipping the unfused landing pad that follows it.
++///
++/// `repr(u8)` gives it a separate tag: with a niche-encoded one, a model
++/// checker reads the tag out of bytes it shares with symbolic operands
++/// and loses track of which op it is looking at. It also lays each
++/// variant out in field order, which is chosen so that the constant `k`
++/// sits at byte offset 8 in every variant that has one (`BinKAdd` puts it
++/// first). With `k` elsewhere, CBMC 6.11 failed to read some of the
++/// variant's other fields back as the constants they are, so the code
++/// emitted for a concrete op looked symbolic to it, and per-op proofs
++/// that take a minute or two ran out of memory instead.
++#[derive(Clone, Copy, Debug, PartialEq)]
++#[repr(u8)]
++pub enum NOp {
++    /// `w[dst] = w[src]`
++    Mov { dst: u16, src: u16 },
++    /// `w[dst] = k`
++    Const { dst: u16, k: f64 },
++    /// `w[dst] = w[a] <op> w[b]`
++    Bin { op: Bin, dst: u16, a: u16, b: u16 },
++    /// `w[dst] = w[a] <op> k`
++    BinK { op: Bin, dst: u16, a: u16, k: f64 },
++    /// `w[dst] = -w[src]`
++    Neg { dst: u16, src: u16 },
++    /// `Mov` then `Mov`
++    Mov2 { d1: u16, s1: u16, d2: u16, s2: u16 },
++    /// `Bin` then `w[d2] = w[a2] + w[b2]`
++    BinAdd {
++        op: Bin,
++        dst: u16,
++        a: u16,
++        b: u16,
++        d2: u16,
++        a2: u16,
++        b2: u16,
++    },
++    /// `BinK` then `w[d2] = w[a2] + w[b2]`
++    BinKAdd {
++        k: f64,
++        op: Bin,
++        dst: u16,
++        a: u16,
++        d2: u16,
++        a2: u16,
++        b2: u16,
++    },
++    /// `w[dst] = w[a] + k`, then jump to `target`
++    AddKBr {
++        dst: u16,
++        a: u16,
++        target: u16,
++        k: f64,
++    },
++    /// jump to `target` when `w[src]` is falsy
++    BrFalsy { src: u16, target: u16 },
++    /// jump to `target` when `w[src]` is truthy
++    BrTruthy { src: u16, target: u16 },
++    /// `w[dst] = cmp(w[a], w[b]) ? 1 : 0`
++    CmpSet { cmp: Cmp, dst: u16, a: u16, b: u16 },
++    /// jump to `target`
++    Br { target: u16 },
++    /// jump to `target` when `cmp(w[a], w[b]) == if_true`
++    BrCmp {
++        cmp: Cmp,
++        a: u16,
++        b: u16,
++        if_true: bool,
++        target: u16,
++    },
++    /// jump to `target` when `cmp(w[a], k) == if_true`
++    BrCmpK {
++        cmp: Cmp,
++        a: u16,
++        if_true: bool,
++        target: u16,
++        k: f64,
++    },
++    /// Any op the native tier does not implement.
++    Other,
++}
++
++/// Where control goes after one op.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Flow {
++    /// Continue at this pc without a branch.
++    Next(usize),
++    /// A taken branch to this pc (a back-edge when it is `<=` the op's pc).
++    Jump(usize),
++    /// The op is [`NOp::Other`]: the interpreter must run it.
++    Stop,
++}
++
++/// Run the op at `pc` over `w`.
++#[inline(always)]
++pub fn step(op: NOp, pc: usize, w: &mut Window) -> Flow {
++    step_with(&mut Ieee, op, pc, w)
++}
++
++/// [`step`] with the arithmetic of `f`.
++#[inline(always)]
++pub fn step_with<F: Fpu>(f: &mut F, op: NOp, pc: usize, w: &mut Window) -> Flow {
++    let branch = |taken: bool, target: u16| {
++        if taken {
++            Flow::Jump(target as usize)
++        } else {
++            Flow::Next(pc + 1)
++        }
++    };
++    match op {
++        NOp::Mov { dst, src } => w[reg(dst)] = w[reg(src)],
++        NOp::Const { dst, k } => w[reg(dst)] = k,
++        NOp::Bin { op, dst, a, b } => w[reg(dst)] = f.bin(op, w[reg(a)], w[reg(b)]),
++        NOp::BinK { op, dst, a, k } => w[reg(dst)] = f.bin(op, w[reg(a)], k),
++        NOp::Neg { dst, src } => w[reg(dst)] = neg(w[reg(src)]),
++        NOp::Mov2 { d1, s1, d2, s2 } => {
++            w[reg(d1)] = w[reg(s1)];
++            w[reg(d2)] = w[reg(s2)];
++            return Flow::Next(pc + 2);
++        }
++        NOp::BinAdd {
++            op,
++            dst,
++            a,
++            b,
++            d2,
++            a2,
++            b2,
++        } => {
++            w[reg(dst)] = f.bin(op, w[reg(a)], w[reg(b)]);
++            w[reg(d2)] = f.bin(Bin::Add, w[reg(a2)], w[reg(b2)]);
++            return Flow::Next(pc + 2);
++        }
++        NOp::BinKAdd {
++            op,
++            dst,
++            a,
++            k,
++            d2,
++            a2,
++            b2,
++        } => {
++            w[reg(dst)] = f.bin(op, w[reg(a)], k);
++            w[reg(d2)] = f.bin(Bin::Add, w[reg(a2)], w[reg(b2)]);
++            return Flow::Next(pc + 2);
++        }
++        NOp::AddKBr { dst, a, k, target } => {
++            w[reg(dst)] = f.bin(Bin::Add, w[reg(a)], k);
++            return Flow::Jump(target as usize);
++        }
++        NOp::BrFalsy { src, target } => return branch(!truthy(w[reg(src)]), target),
++        NOp::BrTruthy { src, target } => return branch(truthy(w[reg(src)]), target),
++        NOp::CmpSet { cmp: c, dst, a, b } => w[reg(dst)] = flag(cmp(c, w[reg(a)], w[reg(b)])),
++        NOp::Br { target } => return Flow::Jump(target as usize),
++        NOp::BrCmp {
++            cmp: c,
++            a,
++            b,
++            if_true,
++            target,
++        } => return branch(cmp(c, w[reg(a)], w[reg(b)]) == if_true, target),
++        NOp::BrCmpK {
++            cmp: c,
++            a,
++            k,
++            if_true,
++            target,
++        } => return branch(cmp(c, w[reg(a)], k) == if_true, target),
++        NOp::Other => return Flow::Stop,
++    }
++    Flow::Next(pc + 1)
++}
++
++/// How a run of the native tier ends.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub enum Exit {
++    /// Stopped at this pc: the first op the tier does not implement, or
++    /// `code.len()` when control ran past the last op. The interpreter
++    /// continues here.
++    Done(usize),
++    /// The budget ran out on a taken back-edge to this pc: the caller
++    /// polls for an interrupt and re-enters here.
++    Poll(usize),
++    /// `max_steps` ops ran without either.
++    OutOfSteps,
++}
++
++/// The native tier's protocol: run `code` from `entry` over `w`. Every
++/// taken back-edge (a jump to a pc `<=` its own) spends one unit of
++/// `budget` (at least 1 on entry), and the run stops with [`Exit::Poll`]
++/// when the budget reaches zero. This is the kernel interpreter's own
++/// loop with its every-256-back-edges interrupt poll made explicit.
++pub fn run(code: &[NOp], w: &mut Window, entry: usize, budget: &mut u64, max_steps: usize) -> Exit {
++    run_with(&mut Ieee, code, w, entry, budget, max_steps)
++}
++
++/// [`run`] with the arithmetic of `f`.
++pub fn run_with<F: Fpu>(
++    f: &mut F,
++    code: &[NOp],
++    w: &mut Window,
++    entry: usize,
++    budget: &mut u64,
++    max_steps: usize,
++) -> Exit {
++    let n = code.len();
++    let mut pc = entry;
++    for _ in 0..max_steps {
++        if pc >= n {
++            return Exit::Done(n);
++        }
++        match step_with(f, code[pc], pc, w) {
++            Flow::Stop => return Exit::Done(pc),
++            Flow::Next(p) => pc = p,
++            Flow::Jump(t) => {
++                if t <= pc {
++                    *budget -= 1;
++                    if *budget == 0 {
++                        return Exit::Poll(t);
++                    }
++                }
++                pc = t;
++            }
++        }
++    }
++    Exit::OutOfSteps
++}
++
++/// The same `Number`: bit-identical, or both NaN.
++pub fn same(a: f64, b: f64) -> bool {
++    a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan())
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn comparisons_follow_ieee() {
++        let nan = f64::NAN;
++        for c in [Cmp::Eq, Cmp::Lt, Cmp::Gt, Cmp::Le, Cmp::Ge] {
++            assert!(!cmp(c, nan, 1.0) && !cmp(c, 1.0, nan));
++        }
++        assert!(cmp(Cmp::Ne, nan, nan));
++        assert!(cmp(Cmp::Eq, 0.0, -0.0));
++        assert!(!truthy(-0.0) && !truthy(nan) && truthy(-1.0));
++    }
++
++    #[test]
++    fn fused_ops_skip_their_landing_pad() {
++        let mut w = [0.0; KWIN];
++        w[1] = 2.0;
++        let op = NOp::Mov2 {
++            d1: 0,
++            s1: 1,
++            d2: 2,
++            s2: 1,
++        };
++        assert_eq!(step(op, 3, &mut w), Flow::Next(5));
++        assert_eq!((w[0], w[2]), (2.0, 2.0));
++    }
++
++    #[test]
++    fn run_polls_on_the_last_unit_of_budget() {
++        // 0: w0 += 1, back to 0
++        let code = [NOp::AddKBr {
++            dst: 0,
++            a: 0,
++            k: 1.0,
++            target: 0,
++        }];
++        let mut w = [0.0; KWIN];
++        let mut budget = 3;
++        assert_eq!(run(&code, &mut w, 0, &mut budget, 100), Exit::Poll(0));
++        assert_eq!((w[0], budget), (3.0, 0));
++    }
++}
+diff --git a/crates/chidori-native/Cargo.toml b/crates/chidori-native/Cargo.toml
+index 2f4288a..d05ad95 100644
+--- a/crates/chidori-native/Cargo.toml
++++ b/crates/chidori-native/Cargo.toml
+@@ -11,5 +11,8 @@ publish = false
+ [lints]
+ workspace = true
+ 
++[dependencies]
++chidori-kspec = { path = "../chidori-kspec", version = "0.5.0" }
++
+ [target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_os = "linux"))'.dependencies]
+ libc = "0.2"
+diff --git a/crates/chidori-native/README.md b/crates/chidori-native/README.md
+index a786375..9fce9f6 100644
+--- a/crates/chidori-native/README.md
++++ b/crates/chidori-native/README.md
+@@ -11,7 +11,8 @@ the design and the safety argument.
+ 
+ - `tests/fuzz.rs`: checker-accepted programs (emitter output, byte-level
+   mutants, truncations, random bytes) run natively through the loader and on
+-  our own emulator of the template set (`tests/x86_common`); both must agree.
++  our own emulator of the template set (`src/emu.rs`, the semantics the
++  tier's correctness proofs use; driven through `tests/x86_common`); both must agree.
+ - `tests/a64.rs`: the arm64 emitter against LLVM's assembler and an arm64
+   emulator.
+ - `tests/x86_model.rs`, native half: the ELF wrapper used by the oracle below,
+diff --git a/crates/chidori-native/src/a64.rs b/crates/chidori-native/src/a64.rs
+index cf5f85d..fd86522 100644
+--- a/crates/chidori-native/src/a64.rs
++++ b/crates/chidori-native/src/a64.rs
+@@ -17,6 +17,7 @@
+ 
+ use crate::asm::{Arith, Cc, Label};
+ use crate::check::{certified_unit, certify, control_flow, Buf, CheckError, Kind, Mark};
++use crate::store::{Slots, Store};
+ 
+ const LDR_D0: u32 = 0xFD40_0000; // ldr d0, [x0, #imm12*8]
+ const LDR_D1: u32 = 0xFD40_0001;
+@@ -52,8 +53,9 @@ const LT: u32 = 0xB; // less, or unordered
+ const GT: u32 = 0xC; // greater, ordered
+ const LE: u32 = 0xD; // less or equal, or unordered
+ 
+-#[derive(Clone, Copy, Debug)]
++#[derive(Clone, Copy, Debug, Default)]
+ enum Fix {
++    #[default]
+     Cond,
+     Uncond,
+ }
+@@ -62,9 +64,16 @@ enum Fix {
+ /// condition code, as the x86-64 [`crate::asm::Asm`].
+ #[derive(Default, Debug)]
+ pub struct Asm {
+-    words: Vec<u32>,
+-    labels: Vec<Option<u32>>,
+-    fixups: Vec<(usize, Label, Fix)>,
++    /// Each word without its operand field (the part labels patch).
++    words: Store<u32>,
++    /// Each word's operand field (a register slot or a constant's 16
++    /// bits), and the mask of the bits it may occupy; `(0, 0)` for
++    /// words with none. The word is `words[i] | field`. Kept apart so
++    /// that the bytes outside a field are plain constants to the model
++    /// checker in `crate::tier`'s proofs when the field is symbolic.
++    fields: Store<(u32, u32)>,
++    labels: Store<Option<u32>>,
++    fixups: Store<(usize, Label, Fix)>,
+     /// The flags were last set by an integer template (`spend`,
+     /// `cmp_entry`), not by a float compare.
+     int_flags: bool,
+@@ -83,12 +92,30 @@ impl Asm {
+     }
+ 
+     pub fn bind(&mut self, l: Label) {
+-        self.labels[l.0 as usize] = Some(self.words.len() as u32);
++        self.labels
++            .set_at(l.0 as usize, Some(self.words.len() as u32));
++    }
++
++    /// Byte offset `l` is bound to, if it is bound.
++    pub fn offset(&self, l: Label) -> Option<usize> {
++        self.labels.at(l.0 as usize).map(|o| o as usize * 4)
++    }
++
++    /// Append a word with no operand field.
++    fn word(&mut self, w: u32) {
++        self.words.push(w);
++        self.fields.push((0, 0));
++    }
++
++    /// Append `base | field`, with `field` confined to `mask`.
++    fn word_with(&mut self, base: u32, field: u32, mask: u32) {
++        self.words.push(base);
++        self.fields.push((field & mask, mask));
+     }
+ 
+     fn slot(&mut self, base: u32, slot: u32) {
+         self.overflow |= slot > 0xFFF;
+-        self.words.push(base | (slot & 0xFFF) << 10);
++        self.word_with(base, (slot & 0xFFF) << 10, 0xFFF << 10);
+     }
+ 
+     /// `ldr d0, [x0, #slot*8]`
+@@ -108,7 +135,7 @@ impl Asm {
+ 
+     /// `d0 = d0 <op> d1`
+     pub fn arith(&mut self, op: Arith) {
+-        self.words.push(match op {
++        self.word(match op {
+             Arith::Add => FADD,
+             Arith::Sub => FSUB,
+             Arith::Mul => FMUL,
+@@ -121,9 +148,9 @@ impl Asm {
+         for hw in 0..4u32 {
+             let imm = (bits >> (16 * hw)) as u32 & 0xFFFF;
+             let base = if hw == 0 { MOVZ_X9 } else { MOVK_X9 };
+-            self.words.push(base | hw << 21 | imm << 5);
++            self.word_with(base | hw << 21, imm << 5, 0xFFFF << 5);
+         }
+-        self.words.push(fmov);
++        self.word(fmov);
+     }
+ 
+     /// `d0 = k`
+@@ -138,19 +165,19 @@ impl Asm {
+ 
+     /// `fcmp d0, d1`
+     pub fn cmp01(&mut self) {
+-        self.words.push(FCMP_01);
++        self.word(FCMP_01);
+         self.int_flags = false;
+     }
+ 
+     /// `fcmp d1, d0`
+     pub fn cmp10(&mut self) {
+-        self.words.push(FCMP_10);
++        self.word(FCMP_10);
+         self.int_flags = false;
+     }
+ 
+     fn b_cond(&mut self, cond: u32, l: Label) {
+         self.fixups.push((self.words.len(), l, Fix::Cond));
+-        self.words.push(B_COND | cond);
++        self.word(B_COND | cond);
+     }
+ 
+     /// Conditional jump with the x86 meaning of `cc`: after a float
+@@ -179,7 +206,7 @@ impl Asm {
+             }
+             Cc::Ne => {
+                 // b.vs over the next word; b.ne l
+-                self.words.push(B_COND | 2 << 5 | VS);
++                self.word(B_COND | 2 << 5 | VS);
+                 self.b_cond(NE, l);
+             }
+         }
+@@ -188,47 +215,73 @@ impl Asm {
+     /// `b l`
+     pub fn jmp(&mut self, l: Label) {
+         self.fixups.push((self.words.len(), l, Fix::Uncond));
+-        self.words.push(B);
++        self.word(B);
+     }
+ 
+     /// `subs x1, x1, #1` — spend one unit of poll budget.
+     pub fn spend(&mut self) {
+-        self.words.push(SUBS_X1_1);
++        self.word(SUBS_X1_1);
+         self.int_flags = true;
+     }
+ 
+     /// `movz w0, #lo; movk w0, #hi, lsl #16; ret`
+     pub fn ret_imm(&mut self, v: u32) {
+-        self.words.push(MOVZ_W0 | (v & 0xFFFF) << 5);
+-        self.words.push(MOVK_W0_16 | (v >> 16) << 5);
+-        self.words.push(RET);
++        self.word(MOVZ_W0 | (v & 0xFFFF) << 5);
++        self.word(MOVK_W0_16 | (v >> 16) << 5);
++        self.word(RET);
+     }
+ 
+     /// `cmp w2, #v` — entry selector test (`v` below 4096).
+     pub fn cmp_entry(&mut self, v: u32) {
+         self.overflow |= v > 0xFFF;
+-        self.words.push(CMP_W2 | (v & 0xFFF) << 10);
++        self.word(CMP_W2 | (v & 0xFFF) << 10);
+         self.int_flags = true;
+     }
+ 
+     /// Resolve labels. `None` if a used label was never bound or a value
+     /// did not fit its field.
+-    pub fn finish(mut self) -> Option<Vec<u8>> {
+-        if self.overflow {
+-            return None;
+-        }
+-        for &(at, l, fix) in &self.fixups {
+-            let rel = self.labels[l.0 as usize]? as i64 - at as i64;
++    pub fn finish(mut self) -> Option<Store<u8>> {
++        self.link().then(|| self.into_code())
++    }
++
++    /// Resolve labels in place; `false` if a used label was never bound
++    /// or a value did not fit its field. (See `crate::asm::Asm::link`.)
++    pub fn link(&mut self) -> bool {
++        // An operand that did not fit fails the link, but only after the
++        // jumps are patched: whether a symbolic operand fits must not
++        // change the bytes the model checker sees (`crate::tier`).
++        let fits = !self.overflow;
++        for k in 0..self.fixups.len() {
++            let (at, l, fix) = self.fixups.at(k);
++            let Some(target) = self.labels.at(l.0 as usize) else {
++                return false;
++            };
++            let rel = target as i64 - at as i64;
+             let (bits, shift) = match fix {
+                 Fix::Cond => (19, 5),
+                 Fix::Uncond => (26, 0),
+             };
+             if rel < -(1 << (bits - 1)) || rel >= 1 << (bits - 1) {
+-                return None;
++                return false;
++            }
++            let w = self.words.at(at) | (rel as u32 & ((1 << bits) - 1)) << shift;
++            self.words.set_at(at, w);
++        }
++        fits
++    }
++
++    /// The code as bytes, after [`Asm::link`].
++    pub fn into_code(self) -> Store<u8> {
++        let mut out = Store::new();
++        for k in 0..self.words.len() {
++            let (w, (f, m)) = (self.words.at(k), self.fields.at(k));
++            for i in 0..4 {
++                // `f & m == f`: masking again changes nothing, but tells
++                // the model checker which bytes `f` cannot touch.
++                out.push((w >> (8 * i)) as u8 | (f >> (8 * i)) as u8 & (m >> (8 * i)) as u8);
+             }
+-            self.words[at] |= (rel as u32 & ((1 << bits) - 1)) << shift;
+         }
+-        Some(self.words.iter().flat_map(|w| w.to_le_bytes()).collect())
++        out
+     }
+ }
+ 
+diff --git a/crates/chidori-native/src/asm.rs b/crates/chidori-native/src/asm.rs
+index 2a12b2c..a3279c1 100644
+--- a/crates/chidori-native/src/asm.rs
++++ b/crates/chidori-native/src/asm.rs
+@@ -4,8 +4,10 @@
+ //! `rdi` = register window (`*mut f64`), `rsi` = back-edge poll budget,
+ //! `edx` = entry selector; result in `eax`. Scratch: `rax`, `xmm0`, `xmm1`.
+ 
++use crate::store::{Slots, Store};
++
+ /// A jump target inside one [`Asm`] buffer.
+-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+ pub struct Label(pub(crate) u32);
+ 
+ /// The four arithmetic templates (`xmm0 = xmm0 <op> xmm1`).
+@@ -41,9 +43,9 @@ pub enum Cc {
+ /// Byte buffer plus label bookkeeping. All methods append one template.
+ #[derive(Default, Debug)]
+ pub struct Asm {
+-    buf: Vec<u8>,
+-    labels: Vec<Option<u32>>,
+-    fixups: Vec<(usize, Label)>,
++    buf: Store<u8>,
++    labels: Store<Option<u32>>,
++    fixups: Store<(usize, Label)>,
+ }
+ 
+ impl Asm {
+@@ -51,6 +53,13 @@ impl Asm {
+         Self::default()
+     }
+ 
++    /// Append bytes one by one ([`Store`] has no block copy).
++    fn put(&mut self, bytes: &[u8]) {
++        for &b in bytes {
++            self.buf.push(b);
++        }
++    }
++
+     pub fn label(&mut self) -> Label {
+         self.labels.push(None);
+         Label(self.labels.len() as u32 - 1)
+@@ -58,28 +67,34 @@ impl Asm {
+ 
+     /// Bind `l` to the current position (the start of the next template).
+     pub fn bind(&mut self, l: Label) {
+-        self.labels[l.0 as usize] = Some(self.buf.len() as u32);
++        self.labels
++            .set_at(l.0 as usize, Some(self.buf.len() as u32));
++    }
++
++    /// Byte offset `l` is bound to, if it is bound.
++    pub fn offset(&self, l: Label) -> Option<usize> {
++        self.labels.at(l.0 as usize).map(|o| o as usize)
+     }
+ 
+     fn disp(&mut self, slot: u32) {
+-        self.buf.extend_from_slice(&(slot * 8).to_le_bytes());
++        self.put(&(slot * 8).to_le_bytes());
+     }
+ 
+     /// `movsd xmm0, [rdi + slot*8]`
+     pub fn load0(&mut self, slot: u32) {
+-        self.buf.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x87]);
++        self.put(&[0xF2, 0x0F, 0x10, 0x87]);
+         self.disp(slot);
+     }
+ 
+     /// `movsd xmm1, [rdi + slot*8]`
+     pub fn load1(&mut self, slot: u32) {
+-        self.buf.extend_from_slice(&[0xF2, 0x0F, 0x10, 0x8F]);
++        self.put(&[0xF2, 0x0F, 0x10, 0x8F]);
+         self.disp(slot);
+     }
+ 
+     /// `movsd [rdi + slot*8], xmm0`
+     pub fn store0(&mut self, slot: u32) {
+-        self.buf.extend_from_slice(&[0xF2, 0x0F, 0x11, 0x87]);
++        self.put(&[0xF2, 0x0F, 0x11, 0x87]);
+         self.disp(slot);
+     }
+ 
+@@ -91,44 +106,44 @@ impl Asm {
+             Arith::Mul => 0x59,
+             Arith::Div => 0x5E,
+         };
+-        self.buf.extend_from_slice(&[0xF2, 0x0F, b, 0xC1]);
++        self.put(&[0xF2, 0x0F, b, 0xC1]);
+     }
+ 
+     fn imm_rax(&mut self, k: f64) {
+-        self.buf.extend_from_slice(&[0x48, 0xB8]);
+-        self.buf.extend_from_slice(&k.to_bits().to_le_bytes());
++        self.put(&[0x48, 0xB8]);
++        self.put(&k.to_bits().to_le_bytes());
+     }
+ 
+     /// `xmm0 = k` (`mov rax, imm64; movq xmm0, rax`)
+     pub fn const0(&mut self, k: f64) {
+         self.imm_rax(k);
+-        self.buf.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]);
++        self.put(&[0x66, 0x48, 0x0F, 0x6E, 0xC0]);
+     }
+ 
+     /// `xmm1 = k`
+     pub fn const1(&mut self, k: f64) {
+         self.imm_rax(k);
+-        self.buf.extend_from_slice(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
++        self.put(&[0x66, 0x48, 0x0F, 0x6E, 0xC8]);
+     }
+ 
+     /// `ucomisd xmm0, xmm1` — flags describe `xmm0 ? xmm1`.
+     pub fn cmp01(&mut self) {
+-        self.buf.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC1]);
++        self.put(&[0x66, 0x0F, 0x2E, 0xC1]);
+     }
+ 
+     /// `ucomisd xmm1, xmm0` — flags describe `xmm1 ? xmm0`.
+     pub fn cmp10(&mut self) {
+-        self.buf.extend_from_slice(&[0x66, 0x0F, 0x2E, 0xC8]);
++        self.put(&[0x66, 0x0F, 0x2E, 0xC8]);
+     }
+ 
+     fn rel32(&mut self, l: Label) {
+         self.fixups.push((self.buf.len(), l));
+-        self.buf.extend_from_slice(&[0; 4]);
++        self.put(&[0; 4]);
+     }
+ 
+     /// `jcc rel32`
+     pub fn jcc(&mut self, cc: Cc, l: Label) {
+-        self.buf.extend_from_slice(&[0x0F, 0x80 | cc as u8]);
++        self.put(&[0x0F, 0x80 | cc as u8]);
+         self.rel32(l);
+     }
+ 
+@@ -140,29 +155,49 @@ impl Asm {
+ 
+     /// `sub rsi, 1` — spend one unit of poll budget (sets ZF at zero).
+     pub fn spend(&mut self) {
+-        self.buf.extend_from_slice(&[0x48, 0x83, 0xEE, 0x01]);
++        self.put(&[0x48, 0x83, 0xEE, 0x01]);
+     }
+ 
+     /// `mov eax, imm32; ret`
+     pub fn ret_imm(&mut self, v: u32) {
+         self.buf.push(0xB8);
+-        self.buf.extend_from_slice(&v.to_le_bytes());
++        self.put(&v.to_le_bytes());
+         self.buf.push(0xC3);
+     }
+ 
+     /// `cmp edx, imm32` — entry selector test.
+     pub fn cmp_entry(&mut self, v: u32) {
+-        self.buf.extend_from_slice(&[0x81, 0xFA]);
+-        self.buf.extend_from_slice(&v.to_le_bytes());
++        self.put(&[0x81, 0xFA]);
++        self.put(&v.to_le_bytes());
+     }
+ 
+     /// Resolve labels. `None` if a used label was never bound.
+-    pub fn finish(mut self) -> Option<Vec<u8>> {
+-        for &(at, l) in &self.fixups {
+-            let target = self.labels[l.0 as usize]? as i64;
+-            let rel = i32::try_from(target - (at as i64 + 4)).ok()?;
+-            self.buf[at..at + 4].copy_from_slice(&rel.to_le_bytes());
++    pub fn finish(mut self) -> Option<Store<u8>> {
++        self.link().then_some(self.buf)
++    }
++
++    /// Resolve labels in place; `false` if a used label was never bound.
++    /// [`Asm::finish`] in two steps, for the proofs in `crate::tier`: the
++    /// model checker loses track of the bytes of a buffer returned inside
++    /// an `Option`.
++    pub fn link(&mut self) -> bool {
++        for k in 0..self.fixups.len() {
++            let (at, l) = self.fixups.at(k);
++            let Some(target) = self.labels.at(l.0 as usize) else {
++                return false;
++            };
++            let Ok(rel) = i32::try_from(target as i64 - (at as i64 + 4)) else {
++                return false;
++            };
++            for (i, b) in rel.to_le_bytes().into_iter().enumerate() {
++                self.buf.set_at(at + i, b);
++            }
+         }
+-        Some(self.buf)
++        true
++    }
++
++    /// The code, after [`Asm::link`].
++    pub fn into_code(self) -> Store<u8> {
++        self.buf
+     }
+ }
+diff --git a/crates/chidori-native/src/check.rs b/crates/chidori-native/src/check.rs
+index 4ef4848..6fe4f49 100644
+--- a/crates/chidori-native/src/check.rs
++++ b/crates/chidori-native/src/check.rs
+@@ -73,7 +73,9 @@
+ //! What the argument does not cover: that the bytes mean what the comments
+ //! in `decode` say (checked against the processor by `tests/fuzz.rs`, and
+ //! for arm64 against LLVM's assembler in `tests/a64.rs`), and the loader's
+-//! own `unsafe` blocks.
++//! own `unsafe` blocks. Nor does it say anything about the numbers the code
++//! computes; that the tier's own code computes the interpreter's results
++//! is proved separately, in [`crate::tier`].
+ //!
+ //! Harnesses as verified (Kani 0.68, CBMC 6.11, one at a time on four
+ //! shared cores, with `--no-assertion-reach-checks`), with verification
+diff --git a/crates/chidori-native/src/emu.rs b/crates/chidori-native/src/emu.rs
+new file mode 100644
+index 0000000..4b40c5e
+--- /dev/null
++++ b/crates/chidori-native/src/emu.rs
+@@ -0,0 +1,672 @@
++//! Value-level emulators of the template sets: what each instruction does
++//! to the window, the scratch registers, the flags and the budget.
++//!
++//! These are the processor semantics the correctness proofs in
++//! [`crate::tier`] are stated against, so they are trusted. Each is written
++//! from the architecture manual with its own decoder, independently of the
++//! checker, and cross-checked against hardware: `tests/fuzz.rs` runs random
++//! and mutated x86-64 programs on the processor and here and compares
++//! windows and return values; `tests/a64.rs` compares the arm64 emulator
++//! with x86-64 run natively on the same programs, and its encodings with
++//! LLVM's assembler.
++//!
++//! Scratch registers and flags start undefined. Reading one before
++//! anything wrote it ends the run with [`Outcome::Undefined`]: the result
++//! would depend on what the caller left there. Anything the checker
++//! exists to prevent (an access outside the window, a jump outside the
++//! code, an undecodable instruction) ends it with [`Outcome::Fault`].
++//! Where whether that happens depends on data (a register's contents, an
++//! operand field), the instruction records the outcome in the machine's
++//! `fault` and finishes with a placeholder value, and the driver ends the
++//! run after it; so the machine state after an instruction has the same
++//! shape whichever way it went, which keeps the model checker's view of
++//! the program counter and of what is defined exact (`crate::tier`).
++//!
++//! Each emulator is a [`Machine`]: one instruction at a time, a
++//! conditional jump reported as a [`Step::branch`] for the driver to take
++//! or not. [`drive`] is the plain loop the tests use; the proofs drive the
++//! same machines by splitting at each conditional jump, so that every path
++//! they follow has a known program counter.
++//!
++//! Arithmetic is [`Hardware`]: Rust's `f64` arithmetic, which is IEEE 754
++//! binary64 with round-to-nearest-even, as SSE2 and A64 compute it under
++//! the default control registers (MXCSR / FPCR) that Linux gives a
++//! process. Comparisons are Rust's `f64` comparisons. Which NaN an
++//! operation returns is not modelled; results are compared with
++//! [`chidori_kspec::same`].
++
++use chidori_kspec::{Bin, Fpu};
++
++/// The processor's arithmetic: IEEE 754 binary64, round-to-nearest-even.
++#[derive(Clone, Copy, Debug, Default)]
++pub struct Hardware;
++
++impl Fpu for Hardware {
++    fn bin(&mut self, op: Bin, a: f64, b: f64) -> f64 {
++        match op {
++            Bin::Add => a + b,
++            Bin::Sub => a - b,
++            Bin::Mul => a * b,
++            Bin::Div => a / b,
++        }
++    }
++}
++
++/// How an emulated run ended.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub enum Outcome {
++    /// Returned; the result register if it was fully written.
++    Ret(Option<u32>),
++    /// Reached one of the `stop` offsets (after at least one instruction).
++    Stop(usize),
++    /// Read a scratch register or the flags before anything defined them.
++    Undefined,
++    /// Something the checker exists to prevent.
++    Fault(&'static str),
++    /// `max_steps` instructions ran without any of the above.
++    OutOfSteps,
++}
++
++/// Where a run starts and when it stops early.
++#[derive(Clone, Copy, Debug)]
++pub struct Start<'a> {
++    /// Byte offset of the first instruction.
++    pub at: usize,
++    /// The entry selector (`edx` / `w2`).
++    pub entry: u32,
++    /// Stop on reaching any of these byte offsets, after the first step.
++    pub stop: &'a [usize],
++    pub max_steps: u64,
++}
++
++impl Start<'_> {
++    /// A whole run from offset 0.
++    pub fn whole(entry: u32) -> Start<'static> {
++        Start {
++            at: 0,
++            entry,
++            stop: &[],
++            max_steps: 10_000_000,
++        }
++    }
++}
++
++/// What one instruction did to control flow: a struct of two options
++/// rather than one enum, so that whether an instruction is a conditional
++/// jump never depends on data (a model checker that cannot tell whether
++/// a step faulted must not be led to consider it a jump to anywhere).
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Step {
++    /// `Some`: the run ended.
++    pub end: Option<Outcome>,
++    /// `Some(target)` for a conditional jump: the program counter is
++    /// already past it; when `taken`, continue at `target` instead
++    /// (checked to be inside the code). (Not an `Option<(bool, usize)>`:
++    /// that keeps `None` in a spare value of the `bool`, and a symbolic
++    /// `taken` would make the jump itself look uncertain.)
++    pub branch: Option<usize>,
++    pub taken: bool,
++}
++
++impl Step {
++    /// Continue at the machine's (updated) program counter.
++    pub const NEXT: Step = Step {
++        end: None,
++        branch: None,
++        taken: false,
++    };
++
++    pub fn end(o: Outcome) -> Step {
++        Step {
++            end: Some(o),
++            ..Step::NEXT
++        }
++    }
++
++    pub fn branch(taken: bool, target: usize) -> Step {
++        Step {
++            end: None,
++            branch: Some(target),
++            taken,
++        }
++    }
++}
++
++/// An emulated processor: its registers, and one instruction of it.
++pub trait Machine {
++    /// Byte offset of the next instruction.
++    fn pc(&self) -> usize;
++    fn set_pc(&mut self, pc: usize);
++    /// Run the instruction at `pc()`.
++    fn step<F: Fpu>(&mut self, f: &mut F, code: &[u8], w: &mut [f64], budget: &mut u64) -> Step;
++    /// The first fault or undefined read an instruction recorded; the run
++    /// ends with it after that instruction.
++    fn fault(&self) -> Option<Outcome>;
++}
++
++/// Record `o` unless an earlier fault is recorded.
++fn fail(fault: &mut Option<Outcome>, o: Outcome) {
++    if fault.is_none() {
++        *fault = Some(o);
++    }
++}
++
++/// Record `o` if `ok` does not hold.
++fn check(fault: &mut Option<Outcome>, ok: bool, o: &'static str) {
++    if !ok {
++        fail(fault, Outcome::Fault(o));
++    }
++}
++
++/// The value of a register, or a placeholder and `o` recorded when it is
++/// undefined.
++fn def_or<T: Default>(fault: &mut Option<Outcome>, x: Option<T>, o: Outcome) -> T {
++    match x {
++        Some(v) => v,
++        None => {
++            fail(fault, o);
++            T::default()
++        }
++    }
++}
++
++/// [`def_or`] with [`Outcome::Undefined`].
++fn def<T: Default>(fault: &mut Option<Outcome>, x: Option<T>) -> T {
++    def_or(fault, x, Outcome::Undefined)
++}
++
++/// Run `m` until it returns, faults, reaches a `stop` offset after the
++/// first instruction, or has run `max_steps` instructions.
++pub fn drive<M: Machine, F: Fpu>(
++    m: &mut M,
++    f: &mut F,
++    code: &[u8],
++    w: &mut [f64],
++    budget: &mut u64,
++    stop: &[usize],
++    max_steps: u64,
++) -> Outcome {
++    for n in 0..max_steps {
++        if n > 0 && stop.contains(&m.pc()) {
++            return Outcome::Stop(m.pc());
++        }
++        let s = m.step(f, code, w, budget);
++        if let Some(o) = m.fault() {
++            return o;
++        }
++        if let Some(o) = s.end {
++            return o;
++        }
++        if let (Some(target), true) = (s.branch, s.taken) {
++            m.set_pc(target);
++        }
++    }
++    Outcome::OutOfSteps
++}
++
++fn u32_at(code: &[u8], at: usize) -> Option<u32> {
++    let b = code.get(at..at.checked_add(4)?)?;
++    Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
++}
++
++/// The window slot an x86 displacement `d` addresses, and whether it is
++/// a valid one (a multiple of 8 inside a window of `len` slots); slot 0
++/// when it is not.
++fn window(d: u32, len: usize) -> (usize, bool) {
++    let i = (d / 8) as usize;
++    let ok = d.is_multiple_of(8) && i < len;
++    (if ok { i } else { 0 }, ok)
++}
++
++fn parity(v: u64) -> bool {
++    (v as u8).count_ones().is_multiple_of(2)
++}
++
++/// Condition flags, packed into the bits of a byte. (Not a tuple of
++/// `bool`s: in an `Option` of one, `None` is a spare value of a `bool`,
++/// so with symbolic flags a model checker cannot tell whether they are
++/// defined.)
++#[derive(Clone, Copy, Debug, Default, PartialEq)]
++pub struct Flags(u8);
++
++impl Flags {
++    pub fn new<const K: usize>(f: [bool; K]) -> Flags {
++        let mut b = 0;
++        for (i, &x) in f.iter().enumerate() {
++            b |= (x as u8) << i;
++        }
++        Flags(b)
++    }
++
++    pub fn get<const K: usize>(self) -> [bool; K] {
++        let mut f = [false; K];
++        for (i, x) in f.iter_mut().enumerate() {
++            *x = self.0 >> i & 1 == 1;
++        }
++        f
++    }
++}
++
++/// The x86-64 registers the templates use; `None` until written.
++#[derive(Clone, Copy, Debug)]
++pub struct X86 {
++    pub pc: usize,
++    /// `edx`, the entry selector.
++    pub entry: u32,
++    pub x0: Option<f64>,
++    pub x1: Option<f64>,
++    pub rax: Option<u64>,
++    /// [zf, pf, cf]
++    pub flags: Option<Flags>,
++    pub fault: Option<Outcome>,
++}
++
++impl X86 {
++    /// At `pc` with entry selector `entry`, scratch state undefined.
++    pub fn new(pc: usize, entry: u32) -> Self {
++        X86 {
++            pc,
++            entry,
++            x0: None,
++            x1: None,
++            rax: None,
++            flags: None,
++            fault: None,
++        }
++    }
++}
++
++impl Machine for X86 {
++    fn pc(&self) -> usize {
++        self.pc
++    }
++
++    fn fault(&self) -> Option<Outcome> {
++        self.fault
++    }
++
++    fn set_pc(&mut self, pc: usize) {
++        self.pc = pc;
++    }
++
++    fn step<F: Fpu>(&mut self, f: &mut F, code: &[u8], w: &mut [f64], budget: &mut u64) -> Step {
++        let pc = self.pc;
++        let Some(rest) = code.get(pc..) else {
++            return Step::end(Outcome::Fault("pc outside code"));
++        };
++        let end = Step::end;
++        let fault = &mut self.fault;
++        // Each arm advances `pc` before anything else, and records rather
++        // than returns a fault that depends on data (see the module
++        // documentation).
++        match rest {
++            [0xF2, 0x0F, 0x10, 0x87, ..] | [0xF2, 0x0F, 0x10, 0x8F, ..] => {
++                self.pc += 8;
++                let Some(d) = u32_at(code, pc + 4) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                let (i, ok) = window(d, w.len());
++                check(fault, ok, "window access");
++                if rest[3] == 0x87 {
++                    self.x0 = Some(w[i]);
++                } else {
++                    self.x1 = Some(w[i]);
++                }
++            }
++            [0xF2, 0x0F, 0x11, 0x87, ..] => {
++                self.pc += 8;
++                let Some(d) = u32_at(code, pc + 4) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                let (i, ok) = window(d, w.len());
++                check(fault, ok, "window access");
++                w[i] = def(fault, self.x0);
++            }
++            [0xF2, 0x0F, op @ (0x58 | 0x59 | 0x5C | 0x5E), 0xC1, ..] => {
++                self.pc += 4;
++                let (a, b) = (def(fault, self.x0), def(fault, self.x1));
++                let op = match op {
++                    0x58 => Bin::Add,
++                    0x59 => Bin::Mul,
++                    0x5C => Bin::Sub,
++                    _ => Bin::Div,
++                };
++                self.x0 = Some(f.bin(op, a, b));
++            }
++            [0x48, 0xB8, ..] => {
++                self.pc += 10;
++                let (Some(lo), Some(hi)) = (u32_at(code, pc + 2), u32_at(code, pc + 6)) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                self.rax = Some(lo as u64 | (hi as u64) << 32);
++            }
++            [0x66, 0x48, 0x0F, 0x6E, r @ (0xC0 | 0xC8), ..] => {
++                self.pc += 5;
++                let v = def(fault, self.rax);
++                if *r == 0xC0 {
++                    self.x0 = Some(f64::from_bits(v));
++                } else {
++                    self.x1 = Some(f64::from_bits(v));
++                }
++            }
++            [0x66, 0x0F, 0x2E, r @ (0xC1 | 0xC8), ..] => {
++                self.pc += 4;
++                let (a, b) = (def(fault, self.x0), def(fault, self.x1));
++                let (l, r) = if *r == 0xC1 { (a, b) } else { (b, a) };
++                self.flags = Some(Flags::new(if l.is_nan() || r.is_nan() {
++                    [true, true, true]
++                } else {
++                    [l == r, false, l < r]
++                }));
++            }
++            [0x48, 0x83, 0xEE, 0x01, ..] => {
++                self.pc += 4;
++                let new = budget.wrapping_sub(1);
++                self.flags = Some(Flags::new([new == 0, parity(new), *budget < 1]));
++                *budget = new;
++            }
++            [0x81, 0xFA, ..] => {
++                self.pc += 6;
++                let Some(imm) = u32_at(code, pc + 2) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                let r = self.entry.wrapping_sub(imm);
++                self.flags = Some(Flags::new([r == 0, parity(r as u64), self.entry < imm]));
++            }
++            [0xB8, ..] => {
++                self.pc += 5;
++                let Some(imm) = u32_at(code, pc + 1) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                self.rax = Some(imm as u64);
++            }
++            [0x0F, cc @ (0x82..=0x87 | 0x8A | 0x8B), ..] => {
++                self.pc += 6;
++                let Some(rel) = u32_at(code, pc + 2) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                let [zf, pf, cf] = def(fault, self.flags).get();
++                let taken = match cc {
++                    0x82 => cf,
++                    0x83 => !cf,
++                    0x84 => zf,
++                    0x85 => !zf,
++                    0x86 => cf || zf,
++                    0x87 => !cf && !zf,
++                    0x8A => pf,
++                    _ => !pf,
++                };
++                let t = self.pc as i64 + rel as i32 as i64;
++                if t < 0 || t as usize >= code.len() {
++                    if taken {
++                        return end(Outcome::Fault("jump outside code"));
++                    }
++                    return Step::NEXT;
++                }
++                return Step::branch(taken, t as usize);
++            }
++            [0xE9, ..] => {
++                let Some(rel) = u32_at(code, pc + 1) else {
++                    return end(Outcome::Fault("truncated"));
++                };
++                let t = pc as i64 + 5 + rel as i32 as i64;
++                if t < 0 || t as usize >= code.len() {
++                    return end(Outcome::Fault("jump outside code"));
++                }
++                self.pc = t as usize;
++            }
++            [0xC3, ..] => return end(Outcome::Ret(self.rax.map(|v| v as u32))),
++            _ => return end(Outcome::Fault("undecodable instruction reached")),
++        }
++        Step::NEXT
++    }
++}
++
++/// Run x86-64 `code` over `w` with `budget` in `rsi`.
++pub fn x86(code: &[u8], w: &mut [f64], budget: &mut u64, start: Start<'_>) -> Outcome {
++    let mut m = X86::new(start.at, start.entry);
++    drive(
++        &mut m,
++        &mut Hardware,
++        code,
++        w,
++        budget,
++        start.stop,
++        start.max_steps,
++    )
++}
++
++/// `i & mask == pat`, deciding on the top byte `top` (`i`'s) first.
++fn is(i: u32, top: u8, mask: u32, pat: u32) -> bool {
++    top & (mask >> 24) as u8 == (pat >> 24) as u8 && i & mask == pat
++}
++
++fn sext(v: u32, bits: u32) -> i64 {
++    ((v as i64) << (64 - bits)) >> (64 - bits)
++}
++
++/// The arm64 registers the templates use; `None` until written. `w0` is
++/// modelled as "still the window pointer or not"; any access through it
++/// once destroyed is a fault.
++#[derive(Clone, Copy, Debug)]
++pub struct A64 {
++    /// Byte offset of the next word.
++    pub pc: usize,
++    /// `w2`, the entry selector.
++    pub entry: u32,
++    pub d: [Option<f64>; 2],
++    pub x9: Option<u64>,
++    /// `None`: `x0` is still the window pointer.
++    pub w0: Option<u32>,
++    pub w0_full: bool,
++    /// [n, z, c, v]
++    pub nzcv: Option<Flags>,
++    pub fault: Option<Outcome>,
++}
++
++impl A64 {
++    /// At `pc` with entry selector `entry`, scratch state undefined.
++    pub fn new(pc: usize, entry: u32) -> Self {
++        A64 {
++            pc,
++            entry,
++            d: [None, None],
++            x9: None,
++            w0: None,
++            w0_full: false,
++            nzcv: None,
++            fault: None,
++        }
++    }
++}
++
++impl Machine for A64 {
++    fn pc(&self) -> usize {
++        self.pc
++    }
++
++    fn fault(&self) -> Option<Outcome> {
++        self.fault
++    }
++
++    fn set_pc(&mut self, pc: usize) {
++        self.pc = pc;
++    }
++
++    fn step<F: Fpu>(&mut self, f: &mut F, code: &[u8], w: &mut [f64], budget: &mut u64) -> Step {
++        let end = Step::end;
++        if !code.len().is_multiple_of(4) || !self.pc.is_multiple_of(4) {
++            return end(Outcome::Fault("not whole words"));
++        }
++        let Some(i) = u32_at(code, self.pc) else {
++            return end(Outcome::Fault("pc outside code"));
++        };
++        let words = (code.len() / 4) as i64;
++        let at = (self.pc / 4) as i64;
++        let (rd, rn, rm) = (i & 31, (i >> 5) & 31, (i >> 16) & 31);
++        // Advanced before anything else, so that every way through this
++        // step leaves the same `pc` behind but a taken jump's (which
++        // keeps the model checker's view of `pc` a constant; see
++        // `crate::tier`'s proofs).
++        self.pc += 4;
++        // The top byte holds no operand field in any template, so it is a
++        // known constant to the model checker even when operands are not;
++        // testing it first (in `is`) keeps the decoding of a symbolic word
++        // from considering every instruction.
++        let top = code[self.pc - 1];
++        let fault = &mut self.fault;
++        // A register number outside d0/d1 is recorded and then read as
++        // d0/d1 (`& 1`), so that it cannot index out of bounds.
++        let (fd, fn_, fm) = ((rd & 1) as usize, (rn & 1) as usize, (rm & 1) as usize);
++        if is(i, top, 0xFFC0_0000, 0xFD40_0000) || is(i, top, 0xFFC0_0000, 0xFD00_0000) {
++            // ldr / str Dt, [Xn, #imm12*8]
++            let slot = ((i >> 10) & 0xFFF) as usize;
++            check(
++                fault,
++                rn == 0 && rd <= 1,
++                "memory access through another register",
++            );
++            check(fault, self.w0.is_none(), "window pointer destroyed");
++            let ok = slot < w.len();
++            check(fault, ok, "window access");
++            let slot = if ok { slot } else { 0 };
++            if i & 0x0040_0000 != 0 {
++                self.d[fd] = Some(w[slot]);
++            } else {
++                let v = def(fault, self.d[fd]);
++                w[slot] = v;
++                // Unchanged; written so that the register is defined
++                // after this word however it decodes.
++                self.d[fd] = Some(v);
++            }
++        } else if is(i, top, 0xFFE0_0C00, 0x1E60_0800) {
++            // fmul / fdiv / fadd / fsub Dd, Dn, Dm
++            let ok = rd <= 1 && rn <= 1 && rm <= 1;
++            check(fault, ok, "float register outside d0/d1");
++            let (a, b) = (def(fault, self.d[fn_]), def(fault, self.d[fm]));
++            let op = match (i >> 12) & 0xF {
++                0 => Bin::Mul,
++                1 => Bin::Div,
++                2 => Bin::Add,
++                3 => Bin::Sub,
++                _ => return end(Outcome::Fault("undecodable instruction reached")),
++            };
++            self.d[fd] = Some(f.bin(op, a, b));
++        } else if is(i, top, 0xFFE0_FC1F, 0x1E60_2000) {
++            // fcmp Dn, Dm
++            check(fault, rn <= 1 && rm <= 1, "float register outside d0/d1");
++            let (a, b) = (def(fault, self.d[fn_]), def(fault, self.d[fm]));
++            self.nzcv = Some(Flags::new(if a.is_nan() || b.is_nan() {
++                [false, false, true, true]
++            } else if a == b {
++                [false, true, true, false]
++            } else if a < b {
++                [true, false, false, false]
++            } else {
++                [false, false, true, false]
++            }));
++        } else if is(i, top, 0xFF80_0000, 0xD280_0000) || is(i, top, 0xFF80_0000, 0xF280_0000) {
++            // movz / movk Xd, #imm16, lsl #(16*hw)
++            check(fault, rd == 9, "wide move to another register");
++            let sh = 16 * ((i >> 21) & 3);
++            let imm = ((i >> 5) & 0xFFFF) as u64;
++            if top & 0x20 == 0 {
++                self.x9 = Some(imm << sh);
++            } else {
++                let old = def_or(fault, self.x9, Outcome::Fault("stale x9"));
++                self.x9 = Some(old & !(0xFFFF << sh) | imm << sh);
++            }
++        } else if is(i, top, 0xFFFF_FC00, 0x9E67_0000) {
++            // fmov Dd, Xn
++            check(fault, rn == 9 && rd <= 1, "fmov between other registers");
++            let v = def_or(fault, self.x9, Outcome::Fault("stale x9"));
++            self.d[fd] = Some(f64::from_bits(v));
++            // A constant is consumed once; a second fmov without a fresh
++            // movz would be reading a value the unit rule forbids.
++            self.x9 = None;
++        } else if is(i, top, !0, 0xF100_0421) {
++            // subs x1, x1, #1
++            let x1 = *budget;
++            let r = x1.wrapping_sub(1);
++            let v = (x1 as i64).checked_sub(1).is_none();
++            self.nzcv = Some(Flags::new([(r as i64) < 0, r == 0, x1 >= 1, v]));
++            *budget = r;
++        } else if is(i, top, 0xFFC0_03FF, 0x7100_005F) {
++            // cmp w2, #imm12
++            let imm = (i >> 10) & 0xFFF;
++            let r = self.entry.wrapping_sub(imm);
++            let v = (self.entry as i32).checked_sub(imm as i32).is_none();
++            self.nzcv = Some(Flags::new([(r as i32) < 0, r == 0, self.entry >= imm, v]));
++        } else if is(i, top, 0xFFE0_0000, 0x5280_0000) {
++            // movz Wd, #imm16
++            check(fault, rd == 0, "move to another register");
++            self.w0 = Some((i >> 5) & 0xFFFF);
++            self.w0_full = false;
++        } else if is(i, top, 0xFFE0_0000, 0x72A0_0000) {
++            // movk Wd, #imm16, lsl #16
++            check(fault, rd == 0, "move to another register");
++            let lo = def_or(
++                fault,
++                self.w0,
++                Outcome::Fault("w0 built from the window pointer"),
++            );
++            self.w0 = Some(lo & 0xFFFF | ((i >> 5) & 0xFFFF) << 16);
++            self.w0_full = true;
++        } else if is(i, top, !0, 0xD65F_03C0) {
++            return end(match self.w0 {
++                Some(v) if self.w0_full => Outcome::Ret(Some(v)),
++                Some(_) => Outcome::Ret(None),
++                None => Outcome::Fault("returned the window pointer"),
++            });
++        } else if is(i, top, 0xFF00_0010, 0x5400_0000) {
++            let [n, z, c, v] = def(fault, self.nzcv).get();
++            let base = match (i >> 1) & 7 {
++                0 => z,
++                1 => c,
++                2 => n,
++                3 => v,
++                4 => c && !z,
++                5 => n == v,
++                6 => n == v && !z,
++                _ => true,
++            };
++            let taken = if i & 1 == 1 && i & 0xF != 0xF {
++                !base
++            } else {
++                base
++            };
++            let t = at + sext((i >> 5) & 0x7FFFF, 19);
++            if t < 0 || t >= words {
++                if taken {
++                    return end(Outcome::Fault("jump outside code"));
++                }
++                return Step::NEXT;
++            }
++            return Step::branch(taken, t as usize * 4);
++        } else if is(i, top, 0xFC00_0000, 0x1400_0000) {
++            let t = at + sext(i & 0x03FF_FFFF, 26);
++            if t < 0 || t >= words {
++                return end(Outcome::Fault("jump outside code"));
++            }
++            self.pc = t as usize * 4;
++            return Step::NEXT;
++        } else {
++            fail(fault, Outcome::Fault("undecodable instruction reached"));
++        }
++        Step::NEXT
++    }
++}
++
++/// Run A64 `code` over `w` with `budget` in `x1`.
++pub fn a64(code: &[u8], w: &mut [f64], budget: &mut u64, start: Start<'_>) -> Outcome {
++    let mut m = A64::new(start.at, start.entry);
++    drive(
++        &mut m,
++        &mut Hardware,
++        code,
++        w,
++        budget,
++        start.stop,
++        start.max_steps,
++    )
++}
+diff --git a/crates/chidori-native/src/lib.rs b/crates/chidori-native/src/lib.rs
+index a0100f0..b84517a 100644
+--- a/crates/chidori-native/src/lib.rs
++++ b/crates/chidori-native/src/lib.rs
+@@ -3,7 +3,7 @@
+ //! Three parts, in order of trust:
+ //!
+ //! - [`asm`] — a SAFE emitter for a fixed set of x86-64 instruction
+-//!   templates. It only appends bytes to a `Vec<u8>`; a bug here cannot
++//!   templates. It only appends bytes to a buffer; a bug here cannot
+ //!   break memory safety because nothing it produces runs unchecked.
+ //! - [`check`] — a SAFE checker. It decodes a byte buffer from offset 0 and
+ //!   accepts it only if every instruction is one of the known templates,
+@@ -15,6 +15,14 @@
+ //!   on its own. This is the trusted part, and it is small enough to read
+ //!   in one sitting.
+ //! - [`a64`] — the same emitter and checker for arm64.
++//! - [`tier`] — the translation from kernel ops ([`chidori_kspec::NOp`])
++//!   to templates, shared by both processors, with the proof that the
++//!   emitted code computes the kernel interpreter's result.
++//! - [`emu`] — value-level emulators of both template sets: the processor
++//!   semantics that proof is stated against, cross-checked against the
++//!   processor by the tests.
++//! - [`store`] — the buffers the emitters append to (a `Vec`, or a fixed
++//!   array under the model checker).
+ //! - [`load`] — the ONLY `unsafe` code: map pages, copy checked bytes, flip
+ //!   them to read+execute, call them. It refuses anything [`check`] has not
+ //!   accepted, so the safe API cannot run unchecked bytes.
+@@ -26,12 +34,23 @@
+ //! `(budget + 2) × code length` instructions. This is machine-checked for
+ //! code of any length (up to 2^62 bytes or words), by induction on the
+ //! steps of an execution: see `check::proofs` and `a64::proofs`.
++//!
++//! Safety is about any accepted bytes. Correctness is about the bytes
++//! [`tier`] emits: for every program it translates, they return what the
++//! kernel interpreter's reference semantics ([`chidori_kspec::run`])
++//! returns and leave the same register window, on the processor semantics
++//! of [`emu`]. Machine-checked per op for every operand, composed by an
++//! argument written out in [`tier`], and checked end to end on whole
++//! programs; the assumptions are listed there.
+ #![deny(unsafe_code)]
+ 
+ pub mod a64;
+ pub mod asm;
+ pub mod check;
++pub mod emu;
+ pub mod load;
++pub mod store;
++pub mod tier;
+ 
+ // `Asm` and `check` are the pair for the processor this crate is built for;
+ // the other architecture's pair stays reachable by module path.
+diff --git a/crates/chidori-native/src/store.rs b/crates/chidori-native/src/store.rs
+new file mode 100644
+index 0000000..0011bab
+--- /dev/null
++++ b/crates/chidori-native/src/store.rs
+@@ -0,0 +1,125 @@
++//! The storage the emitters append to: a `Vec` in every build but the
++//! model checker's, where it is a fixed array.
++//!
++//! The proofs in [`crate::tier`] run the emitters on symbolic operands
++//! and then decode what they wrote. The model checker follows the
++//! elements of a fixed array one by one, so the bytes at known offsets
++//! stay known constants; the contents of a heap buffer it treats as one
++//! opaque value as soon as any element is symbolic, and decoding then
++//! explores every instruction at every offset. `Fixed` has the `Vec`
++//! operations the emitters use, with the same meaning, up to its
++//! capacity (exceeding it is an assertion failure, not a silent
++//! truncation).
++
++#[cfg(not(kani))]
++pub type Store<T> = Vec<T>;
++
++/// Element access by value. The emitters read and write their buffers
++/// only through this: for `Fixed` it goes straight to the array, where
++/// indexing through `Deref` would go through a slice pointer, and the
++/// model checker turns an access through a pointer into the middle of a
++/// struct into a byte-level one on the whole struct, losing track of
++/// every element.
++pub trait Slots<T: Copy> {
++    fn at(&self, i: usize) -> T;
++    fn set_at(&mut self, i: usize, x: T);
++}
++
++#[cfg(not(kani))]
++impl<T: Copy> Slots<T> for Vec<T> {
++    #[inline]
++    fn at(&self, i: usize) -> T {
++        self[i]
++    }
++    #[inline]
++    fn set_at(&mut self, i: usize, x: T) {
++        self[i] = x;
++    }
++}
++
++#[cfg(kani)]
++pub type Store<T> = Fixed<T>;
++
++/// The capacity of a `Fixed`: more than any harness program needs.
++#[cfg(kani)]
++pub const FIXED: usize = 128;
++
++#[cfg(kani)]
++#[derive(Clone, Copy, Debug)]
++pub struct Fixed<T> {
++    items: [T; FIXED],
++    len: usize,
++}
++
++#[cfg(kani)]
++impl<T: Copy + Default> Default for Fixed<T> {
++    fn default() -> Self {
++        Fixed {
++            items: [T::default(); FIXED],
++            len: 0,
++        }
++    }
++}
++
++#[cfg(kani)]
++impl<T: Copy + Default> Fixed<T> {
++    pub fn new() -> Self {
++        Self::default()
++    }
++
++    /// The whole backing array, by value.
++    pub fn array(&self) -> [T; FIXED] {
++        self.items
++    }
++
++    pub fn push(&mut self, x: T) {
++        assert!(self.len < FIXED, "a harness program outgrew `FIXED`");
++        self.items[self.len] = x;
++        self.len += 1;
++    }
++}
++
++#[cfg(kani)]
++impl<T: Copy> Slots<T> for Fixed<T> {
++    fn at(&self, i: usize) -> T {
++        assert!(i < self.len, "index out of bounds");
++        self.items[i]
++    }
++    fn set_at(&mut self, i: usize, x: T) {
++        assert!(i < self.len, "index out of bounds");
++        self.items[i] = x;
++    }
++}
++
++#[cfg(kani)]
++impl<T> core::ops::Deref for Fixed<T> {
++    type Target = [T];
++    fn deref(&self) -> &[T] {
++        &self.items[..self.len]
++    }
++}
++
++#[cfg(kani)]
++impl<T> core::ops::DerefMut for Fixed<T> {
++    fn deref_mut(&mut self) -> &mut [T] {
++        &mut self.items[..self.len]
++    }
++}
++
++#[cfg(kani)]
++impl<'a, T> IntoIterator for &'a Fixed<T> {
++    type Item = &'a T;
++    type IntoIter = core::slice::Iter<'a, T>;
++    fn into_iter(self) -> Self::IntoIter {
++        self.items[..self.len].iter()
++    }
++}
++
++#[cfg(kani)]
++impl<T> IntoIterator for Fixed<T> {
++    type Item = T;
++    type IntoIter = core::iter::Take<core::array::IntoIter<T, FIXED>>;
++    fn into_iter(self) -> Self::IntoIter {
++        self.items.into_iter().take(self.len)
++    }
++}
+diff --git a/crates/chidori-native/src/tier.rs b/crates/chidori-native/src/tier.rs
+new file mode 100644
+index 0000000..ed998d4
+--- /dev/null
++++ b/crates/chidori-native/src/tier.rs
+@@ -0,0 +1,1295 @@
++//! The translation from kernel ops ([`NOp`], whose meaning is
++//! [`chidori_kspec::step`]) to templates, for both processors.
++//!
++//! Protocol (the same one the Cranelift tier uses): native code runs from
++//! kernel pc 0, or from the back-edge target named by the entry selector,
++//! and returns the index of the first op it does not implement (every
++//! [`NOp::Other`] is a stub that returns its own pc; running past the last
++//! op returns `code.len()`); the kernel interpreter continues from there.
++//! After `budget` taken back-edges it returns `POLL | target` so safe code
++//! can check the interrupt flag and re-enter at `target`. This is
++//! [`chidori_kspec::run`], and the `proofs` module below proves that the
++//! emitted code computes it.
++//!
++//! A translation bug here can produce a wrong number, never a memory
++//! error: whatever bytes come out, the checker only lets through code that
++//! stays inside the register window and returns within its poll budget.
++//! That the numbers are right is the theorem below.
++//!
++//! # Why the emitted code computes the interpreter's result
++//!
++//! The specification is the interpreter (the idea of a verified compiler
++//! whose source semantics is an interpreter that actually runs): the
++//! arithmetic, comparisons and truthiness of [`chidori_kspec`] are the
++//! functions the `chidori-js` kernel interpreter calls, and
++//! [`chidori_kspec::step`] / [`chidori_kspec::run`] put them together into
++//! one op over the register window and the tier's run protocol.
++//!
++//! **Theorem.** Let `code` be any program that [`emit`] translates, `w` any
++//! window, `b >= 1` any budget, and `e` an entry selector the protocol
++//! passes (0, or a `t` that this code returned as `POLL | t`). Run the
++//! emitted bytes from offset 0 on the processor semantics of
++//! [`crate::emu`] (x86-64 or arm64) with entry selector `e` and budget
++//! `b`. It returns `p` exactly when `run(code, w, e, b)` is `Done(p)`, and
++//! `POLL | t` exactly when it is `Poll(t)`; it leaves the same budget, and
++//! every window slot holds the same `Number` (bit-identical, or both NaN).
++//!
++//! **Proof.** By induction over the ops `run` executes, with the invariant
++//! "the processor is at the first byte of op `pc`'s code, with the
++//! reference's window (slot by slot the same `Number`) and budget".
++//!
++//! 1. *Entry.* The code begins with `cmp_entry t; je start(t)` for each
++//!    back-edge target `t != 0`, then op 0. So entry `e` reaches op `e`'s
++//!    start if it is dispatched, and op 0's start otherwise, touching only
++//!    the flags; `run` starts at the same pc. (The whole-program harnesses
++//!    below check this for dispatched and undispatched entries.)
++//! 2. *One op* (machine-checked, `proofs::{x86,a64}::*`: all sixteen
++//!    [`NOp`] shapes on both processors, with every register and constant
++//!    symbolic, and one harness per arithmetic op, comparison, polarity
++//!    and jump target). From the op's start, with ANY window, ANY budget `>= 1`, ANY entry
++//!    selector and every scratch register and flag UNDEFINED, the
++//!    processor never reads an undefined register and never faults, and
++//!    reaches the start of the op `step` continues at (spending one unit
++//!    of budget exactly on a taken back-edge, and returning `POLL | t` when
++//!    that unit was the last), or returns `pc` for [`NOp::Other`]; every
++//!    window slot then holds what `step` leaves there. Because the
++//!    scratch state starts undefined, an op's code depends on nothing an
++//!    earlier op left in a register: the invariant is all that carries
++//!    over.
++//! 3. *Anywhere in any program.* The harnesses place the op at pc 1 of
++//!    `[Other, op, Other, Mov]`, and try one jump target of each kind:
++//!    0 (a back-edge without an entry dispatch), 1 (a back-edge to itself,
++//!    with one) and 3 (forward, past the next op). The bytes reached from an
++//!    op's start are its own templates, the out-of-line
++//!    `spend; jz poll; jmp start(t)` stub of a conditional back-edge, and
++//!    the `POLL | t` return; [`emit`] produces them the same way at every
++//!    pc. They differ between positions only in jump displacements, the
++//!    `pc` an [`NOp::Other`] returns, whether a target is `<= pc`, and
++//!    whether it is dispatched on entry, all of which the three targets
++//!    cover. No template's effect depends on
++//!    its own address except a jump's, and every jump is emitted to a
++//!    label whose displacement `link` sets to land on it (x86-64:
++//!    `rel32 = target - (at + 4)`, which the processor adds to the end of
++//!    the instruction; arm64: `imm = target - at` in words, range-checked).
++//! 4. *Step.* At op `pc`, step 2 (placed by step 3) takes the processor to
++//!    the start of the op `run` continues at, or to the same return. When
++//!    a fused op is the last one its skip lands on the end of the
++//!    program, whose code is `ret code.len()`, as `run` stops with
++//!    `Done(code.len())` past the end (`whole::*::off_the_end`).
++//! 5. *Values.* Step 2 is proved for an ARBITRARY function in place of the
++//!    four arithmetic operations (`Uf`: Ackermann's reduction, one table
++//!    shared by both sides), so it shows the code feeds the same operand
++//!    bits to the same operation and stores the result in the same slot.
++//!    The processor's arithmetic ([`crate::emu::Hardware`]) and the
++//!    reference's ([`chidori_kspec::Ieee`]) are the same IEEE operations
++//!    written with the same Rust operators, so the conclusion holds for
++//!    them. Comparisons are not abstracted: the harnesses check the
++//!    branch (or the materialized `1`/`0`) against
++//!    [`chidori_kspec::cmp`] / [`chidori_kspec::truthy`] on every pair
++//!    of doubles, NaNs and signed zeros included. The one IEEE fact used beyond that is `x * -1 == -x` up to NaN
++//!    payload, for every `x` (`mul_by_minus_one_is_negation`), since `Neg`
++//!    is emitted as a multiply. Across ops, operands are only known to be
++//!    the same `Number`, not bit-identical: an IEEE operation or comparison
++//!    maps same-`Number` operands to the same result (a NaN operand gives
++//!    NaN, and otherwise the operands are bit-identical), so the
++//!    invariant survives.
++//!
++//! The whole-program harnesses (`proofs::whole::{x86,a64}::*`) check the
++//! theorem end to end on three program shapes, with any window and
++//! constants, every budget up to 3 and every entry the protocol allows
++//! (fixed registers, arithmetic ops and comparisons): a loop over a fused
++//! op and its second half, closed by a conditional back-edge stub to a
++//! dispatched entry, in both polarities; a loop closed by an
++//! unconditional back-edge to pc 0 with a forward exit past an op the
++//! tier leaves to the interpreter; and a comparison and a fused op
++//! running off the end. (They are small because the harness code buffer
++//! holds 128 bytes.)
++//!
++//! **What is assumed** (trusted, not proved here):
++//!
++//! - The processor semantics in [`crate::emu`]: for x86-64 `movsd` load
++//!   and store, `addsd`/`subsd`/`mulsd`/`divsd`, `mov r64, imm64`, `movq
++//!   xmm, r64`, `ucomisd` (ZF, PF, CF: 111 unordered, 100 equal, 001
++//!   less, 000 greater), `sub rsi,
++//!   1`, `cmp edx, imm32`, `mov eax, imm32`, `jcc` for B, AE, E, NE, BE,
++//!   A, P, NP, `jmp rel32`, `ret`; for arm64 `ldr`/`str d0|d1`,
++//!   `fadd`/`fsub`/`fmul`/`fdiv`, `movz`/`movk x9`, `fmov d, x9`, `fcmp`
++//!   (NZCV: 0011 unordered, 0110 equal, 1000 less, 0010 greater), `subs x1, x1, #1`, `cmp w2, #imm`,
++//!   `movz`/`movk w0`, `b.cond` with every condition, `b`, `ret`. They are
++//!   cross-checked against the real processor (`tests/fuzz.rs`) and, for
++//!   arm64, against LLVM's encodings and x86-64 run natively
++//!   (`tests/a64.rs`); not proved.
++//! - IEEE 754 binary64 arithmetic with round-to-nearest-even and no
++//!   flush-to-zero (the MXCSR / FPCR state Linux starts a process with;
++//!   nothing in the engine changes it), which is what Rust's `f64`
++//!   operators compute and how CBMC models them.
++//! - That the interpreter's register routing is [`chidori_kspec::step`]:
++//!   the arithmetic and comparisons are shared code, but which register
++//!   each op reads and writes is written twice. `chidori-js` pins the twin
++//!   by running random programs of every implemented op through its
++//!   kernel interpreter and through `run` (`native::tests`), and by its
++//!   tier-identity tests; its `native::lower` is a field-for-field copy.
++//! - The loader runs the bytes as emitted (its `unsafe`), and Kani/CBMC
++//!   are sound.
++//! - Under Kani, the emitters append to fixed arrays instead of `Vec`s
++//!   ([`crate::store`]; the model checker cannot follow symbolic bytes
++//!   through a heap buffer). The emitting code is the same; only the
++//!   container differs, and its `push`, `at`, `set_at` and `len` mean
++//!   what `Vec`'s do (a harness program that outgrew it would fail an
++//!   assertion, not pass).
++//!
++//! NaN payloads are outside the theorem: ECMAScript leaves the bits of a
++//! NaN implementation-defined, and Rust does not fix which NaN an
++//! arithmetic operation returns, so the interpreter does not pin them
++//! either. They are visible only through a byte view of a `Float64Array`
++//! or `DataView`. One consequence: the interpreter's `-x` flips the sign
++//! of a NaN, the tier's `x * -1` returns the NaN unchanged.
++//!
++//! Run the proofs with
++//!
++//! ```text
++//! cargo kani -p chidori-native --harness tier::proofs \
++//!     -Z unstable-options --cbmc-args --max-field-sensitivity-array-size 128
++//! ```
++//!
++//! (the flag lets the model checker track the 128-byte code buffer byte
++//! by byte); the harness list and times are in the `proofs` module.
++
++use crate::asm::{Arith, Cc, Label};
++use crate::store::{Slots, Store};
++use chidori_kspec::{reg, Bin, Cmp, NOp, KWIN};
++
++/// Set in the return value when the code stopped at a back-edge poll.
++pub const POLL: u32 = 0x8000_0000;
++
++/// The template emitter interface, implemented by the x86-64
++/// [`crate::asm::Asm`] and the arm64 [`crate::a64::Asm`]; every method
++/// appends one template with the same meaning on both.
++pub trait Emitter {
++    /// An empty buffer with room for about `ops` kernel ops.
++    fn new() -> Self;
++    fn label(&mut self) -> Label;
++    fn bind(&mut self, l: Label);
++    fn load0(&mut self, slot: u32);
++    fn load1(&mut self, slot: u32);
++    fn store0(&mut self, slot: u32);
++    fn arith(&mut self, op: Arith);
++    fn const0(&mut self, k: f64);
++    fn const1(&mut self, k: f64);
++    fn cmp01(&mut self);
++    fn cmp10(&mut self);
++    fn jcc(&mut self, cc: Cc, l: Label);
++    fn jmp(&mut self, l: Label);
++    fn spend(&mut self);
++    fn ret_imm(&mut self, v: u32);
++    fn cmp_entry(&mut self, v: u32);
++    /// Byte offset of a bound label.
++    fn offset(&self, l: Label) -> Option<usize>;
++    fn link(&mut self) -> bool;
++    fn into_code(self) -> Store<u8>;
++}
++
++macro_rules! emitter_for {
++    ($t:ty) => {
++        impl Emitter for $t {
++            fn new() -> Self {
++                <$t>::new()
++            }
++            fn label(&mut self) -> Label {
++                <$t>::label(self)
++            }
++            fn bind(&mut self, l: Label) {
++                <$t>::bind(self, l)
++            }
++            fn load0(&mut self, slot: u32) {
++                <$t>::load0(self, slot)
++            }
++            fn load1(&mut self, slot: u32) {
++                <$t>::load1(self, slot)
++            }
++            fn store0(&mut self, slot: u32) {
++                <$t>::store0(self, slot)
++            }
++            fn arith(&mut self, op: Arith) {
++                <$t>::arith(self, op)
++            }
++            fn const0(&mut self, k: f64) {
++                <$t>::const0(self, k)
++            }
++            fn const1(&mut self, k: f64) {
++                <$t>::const1(self, k)
++            }
++            fn cmp01(&mut self) {
++                <$t>::cmp01(self)
++            }
++            fn cmp10(&mut self) {
++                <$t>::cmp10(self)
++            }
++            fn jcc(&mut self, cc: Cc, l: Label) {
++                <$t>::jcc(self, cc, l)
++            }
++            fn jmp(&mut self, l: Label) {
++                <$t>::jmp(self, l)
++            }
++            fn spend(&mut self) {
++                <$t>::spend(self)
++            }
++            fn ret_imm(&mut self, v: u32) {
++                <$t>::ret_imm(self, v)
++            }
++            fn cmp_entry(&mut self, v: u32) {
++                <$t>::cmp_entry(self, v)
++            }
++            fn offset(&self, l: Label) -> Option<usize> {
++                <$t>::offset(self, l)
++            }
++            fn link(&mut self) -> bool {
++                <$t>::link(self)
++            }
++            fn into_code(self) -> Store<u8> {
++                <$t>::into_code(self)
++            }
++        }
++    };
++}
++emitter_for!(crate::asm::Asm);
++emitter_for!(crate::a64::Asm);
++
++fn slot(r: u16) -> u32 {
++    reg(r) as u32
++}
++
++fn arith(op: Bin) -> Arith {
++    match op {
++        Bin::Add => Arith::Add,
++        Bin::Sub => Arith::Sub,
++        Bin::Mul => Arith::Mul,
++        Bin::Div => Arith::Div,
++    }
++}
++
++struct Emit<A> {
++    a: A,
++    /// one label per kernel pc, plus one past the end
++    labels: Store<Label>,
++    /// out-of-line `spend; jz poll; jmp target` for conditional back-edges
++    stubs: Store<(Label, u16)>,
++    /// poll exits, one per distinct back-edge target
++    polls: Store<(u16, Label)>,
++}
++
++impl<A: Emitter> Emit<A> {
++    fn poll(&mut self, t: u16) -> Label {
++        for k in 0..self.polls.len() {
++            let (pt, l) = self.polls.at(k);
++            if pt == t {
++                return l;
++            }
++        }
++        let l = self.a.label();
++        self.polls.push((t, l));
++        l
++    }
++
++    /// Unconditional jump from `pc` to kernel pc `t`.
++    fn jump(&mut self, pc: usize, t: u16) {
++        if t as usize <= pc {
++            let poll = self.poll(t);
++            self.a.spend();
++            self.a.jcc(Cc::E, poll);
++        }
++        self.a.jmp(self.labels.at(t as usize));
++    }
++
++    /// Where a conditional branch from `pc` to `t` should jump.
++    fn dest(&mut self, pc: usize, t: u16) -> Label {
++        if t as usize <= pc {
++            let l = self.a.label();
++            self.stubs.push((l, t));
++            l
++        } else {
++            self.labels.at(t as usize)
++        }
++    }
++
++    /// `xmm0 = a`, `xmm1 = b` are loaded; branch to `t` when
++    /// `cmp(a, b) == if_true`, with IEEE unordered semantics (every
++    /// comparison with NaN is false except `!=`).
++    fn cond(&mut self, pc: usize, cmp: Cmp, if_true: bool, t: u16) {
++        let d = self.dest(pc, t);
++        self.cond_to(cmp, if_true, d);
++    }
++
++    /// As [`Emit::cond`], to an explicit label.
++    fn cond_to(&mut self, cmp: Cmp, if_true: bool, d: Label) {
++        let a = &mut self.a;
++        match cmp {
++            Cmp::Lt | Cmp::Le => a.cmp10(),
++            _ => a.cmp01(),
++        }
++        match (cmp, if_true) {
++            (Cmp::Lt | Cmp::Gt, true) => a.jcc(Cc::A, d),
++            (Cmp::Lt | Cmp::Gt, false) => a.jcc(Cc::Be, d),
++            (Cmp::Le | Cmp::Ge, true) => a.jcc(Cc::Ae, d),
++            (Cmp::Le | Cmp::Ge, false) => a.jcc(Cc::B, d),
++            (Cmp::Eq, true) | (Cmp::Ne, false) => {
++                let skip = a.label();
++                a.jcc(Cc::P, skip);
++                a.jcc(Cc::E, d);
++                a.bind(skip);
++            }
++            (Cmp::Eq, false) | (Cmp::Ne, true) => {
++                a.jcc(Cc::Ne, d);
++                a.jcc(Cc::P, d);
++            }
++        }
++    }
++
++    fn bin_rr(&mut self, op: Bin, dst: u16, x: u16, y: u16) {
++        self.a.load0(slot(x));
++        self.a.load1(slot(y));
++        self.a.arith(arith(op));
++        self.a.store0(slot(dst));
++    }
++
++    fn bin_rk(&mut self, op: Bin, dst: u16, x: u16, k: f64) {
++        self.a.load0(slot(x));
++        self.a.const1(k);
++        self.a.arith(arith(op));
++        self.a.store0(slot(dst));
++    }
++
++    fn mov(&mut self, dst: u16, src: u16) {
++        self.a.load0(slot(src));
++        self.a.store0(slot(dst));
++    }
++
++    /// The templates for the op at `pc`. `false` for [`NOp::Other`],
++    /// which becomes a return of `pc`.
++    fn op(&mut self, pc: usize, op: NOp) -> bool {
++        let n = self.labels.len() - 1;
++        // A fused op continues past its landing pad.
++        let skip = |e: &mut Self| e.a.jmp(e.labels.at((pc + 2).min(n)));
++        match op {
++            NOp::Mov { dst, src } => self.mov(dst, src),
++            NOp::Mov2 { d1, s1, d2, s2 } => {
++                self.mov(d1, s1);
++                self.mov(d2, s2);
++                skip(self);
++            }
++            NOp::Const { dst, k } => {
++                self.a.const0(k);
++                self.a.store0(slot(dst));
++            }
++            NOp::Bin { op, dst, a, b } => self.bin_rr(op, dst, a, b),
++            NOp::BinK { op, dst, a, k } => self.bin_rk(op, dst, a, k),
++            NOp::AddKBr { dst, a, k, target } => {
++                self.bin_rk(Bin::Add, dst, a, k);
++                self.jump(pc, target);
++            }
++            NOp::BinAdd {
++                op,
++                dst,
++                a,
++                b,
++                d2,
++                a2,
++                b2,
++            } => {
++                self.bin_rr(op, dst, a, b);
++                self.bin_rr(Bin::Add, d2, a2, b2);
++                skip(self);
++            }
++            NOp::BinKAdd {
++                op,
++                dst,
++                a,
++                k,
++                d2,
++                a2,
++                b2,
++            } => {
++                self.bin_rk(op, dst, a, k);
++                self.bin_rr(Bin::Add, d2, a2, b2);
++                skip(self);
++            }
++            // `-x` as `x * -1`: exact for every input, signed zeros and
++            // infinities included; a NaN stays a NaN.
++            NOp::Neg { dst, src } => self.bin_rk(Bin::Mul, dst, src, -1.0),
++            // Truthiness is `x != 0 && !NaN`: after comparing with zero,
++            // "equal or unordered" is exactly ZF.
++            NOp::BrFalsy { src, target } => {
++                self.a.load0(slot(src));
++                self.a.const1(0.0);
++                self.a.cmp01();
++                let d = self.dest(pc, target);
++                self.a.jcc(Cc::E, d);
++            }
++            NOp::BrTruthy { src, target } => {
++                self.a.load0(slot(src));
++                self.a.const1(0.0);
++                self.a.cmp01();
++                let d = self.dest(pc, target);
++                self.a.jcc(Cc::Ne, d);
++            }
++            // A comparison materialized as 1.0 / 0.0.
++            NOp::CmpSet { cmp, dst, a, b } => {
++                let (yes, end) = (self.a.label(), self.a.label());
++                self.a.load0(slot(a));
++                self.a.load1(slot(b));
++                self.cond_to(cmp, true, yes);
++                self.a.const0(0.0);
++                self.a.store0(slot(dst));
++                self.a.jmp(end);
++                self.a.bind(yes);
++                self.a.const0(1.0);
++                self.a.store0(slot(dst));
++                self.a.bind(end);
++            }
++            NOp::Br { target } => self.jump(pc, target),
++            NOp::BrCmp {
++                cmp,
++                a,
++                b,
++                if_true,
++                target,
++            } => {
++                self.a.load0(slot(a));
++                self.a.load1(slot(b));
++                self.cond(pc, cmp, if_true, target);
++            }
++            NOp::BrCmpK {
++                cmp,
++                a,
++                k,
++                if_true,
++                target,
++            } => {
++                self.a.load0(slot(a));
++                self.a.const1(k);
++                self.cond(pc, cmp, if_true, target);
++            }
++            // Everything else hands control back to the kernel interpreter
++            // at this op.
++            NOp::Other => {
++                self.a.ret_imm(pc as u32);
++                return false;
++            }
++        }
++        true
++    }
++}
++
++/// The jump target of an op, if it has one.
++fn target(op: &NOp) -> Option<u16> {
++    match *op {
++        NOp::Br { target }
++        | NOp::AddKBr { target, .. }
++        | NOp::BrCmp { target, .. }
++        | NOp::BrCmpK { target, .. }
++        | NOp::BrFalsy { target, .. }
++        | NOp::BrTruthy { target, .. } => Some(target),
++        _ => None,
++    }
++}
++
++/// The emitted program: its bytes, and the byte offset at which the code
++/// of each op starts (`code.len() + 1` offsets, the last one the return of
++/// `code.len()`).
++#[derive(Default)]
++pub struct Emitted {
++    pub bytes: Store<u8>,
++    pub starts: Store<usize>,
++}
++
++/// Translate `code`. `None` when nothing in it is worth running natively,
++/// a jump target is out of range, or a value does not fit its field.
++pub fn emit<A: Emitter>(code: &[NOp]) -> Option<Emitted> {
++    let mut out = Emitted::default();
++    emit_into::<A>(code, &mut out).then_some(out)
++}
++
++/// [`emit`] into `out`; `false` for `None`. (The proofs below call this:
++/// the model checker loses track of the bytes of a program returned
++/// inside an `Option`.)
++pub fn emit_into<A: Emitter>(code: &[NOp], out: &mut Emitted) -> bool {
++    let n = code.len();
++    if n == 0 || n > u16::MAX as usize {
++        return false;
++    }
++    let mut a = A::new();
++    let mut labels = Store::new();
++    for _ in 0..=n {
++        labels.push(a.label());
++    }
++    let mut e = Emit {
++        a,
++        labels,
++        stubs: Store::new(),
++        polls: Store::new(),
++    };
++    // Entry dispatch: re-entry after a poll lands on a back-edge target.
++    let mut entries: Store<u16> = Store::new();
++    for (pc, op) in code.iter().enumerate() {
++        let Some(t) = target(op) else {
++            continue;
++        };
++        if t as usize >= n {
++            return false;
++        }
++        let mut seen = false;
++        for k in 0..entries.len() {
++            seen |= entries.at(k) == t;
++        }
++        if t as usize <= pc && t != 0 && !seen {
++            entries.push(t);
++        }
++    }
++    for k in 0..entries.len() {
++        let t = entries.at(k);
++        e.a.cmp_entry(t as u32);
++        e.a.jcc(Cc::E, e.labels.at(t as usize));
++    }
++    let mut native_ops = 0usize;
++    for (pc, &op) in code.iter().enumerate() {
++        e.a.bind(e.labels.at(pc));
++        native_ops += e.op(pc, op) as usize;
++    }
++    if native_ops == 0 {
++        return false;
++    }
++    // Falling past the last op reports pc == len, exactly where the
++    // interpreter loop would be.
++    e.a.bind(e.labels.at(n));
++    e.a.ret_imm(n as u32);
++    let stubs = std::mem::take(&mut e.stubs);
++    for k in 0..stubs.len() {
++        let (l, t) = stubs.at(k);
++        let poll = e.poll(t);
++        e.a.bind(l);
++        e.a.spend();
++        e.a.jcc(Cc::E, poll);
++        e.a.jmp(e.labels.at(t as usize));
++    }
++    let polls = std::mem::take(&mut e.polls);
++    for k in 0..polls.len() {
++        let (t, l) = polls.at(k);
++        e.a.bind(l);
++        e.a.ret_imm(POLL | t as u32);
++    }
++    for k in 0..e.labels.len() {
++        let Some(o) = e.a.offset(e.labels.at(k)) else {
++            return false;
++        };
++        out.starts.push(o);
++    }
++    let linked = e.a.link();
++    out.bytes = e.a.into_code();
++    linked
++}
++
++/// Translate `code` for this processor and load it over a [`KWIN`]-slot
++/// window.
++pub fn compile(code: &[NOp]) -> Option<crate::Unit> {
++    crate::Unit::new(&emit::<crate::Asm>(code)?.bytes, KWIN)
++}
++
++/// Machine-checked correctness of the translation: the emitted code
++/// computes [`chidori_kspec::step`] op by op and [`chidori_kspec::run`] as
++/// a whole, on the processor semantics of [`crate::emu`]. The theorem,
++/// the composition argument and the assumptions are in the module
++/// documentation above. Run with
++///
++/// ```text
++/// cargo kani -p chidori-native --harness tier::proofs \
++///     -Z unstable-options --cbmc-args --max-field-sensitivity-array-size 128
++/// ```
++///
++/// or one harness at a time with `--exact --harness <name>`. As verified
++/// (Kani 0.68, CBMC 6.11; one harness per process, two to four at a time
++/// on four shared cores; verification time per harness):
++///
++/// | harnesses (per processor) | x86-64 | arm64 |
++/// |---|---|---|
++/// | `mov`, `konst`, `neg`, `mov2`, `other` | 22-120 s | 37-139 s |
++/// | `bin_rr::*`, `bin_rk::*` (4 ops each) | 53-62 s | 54-75 s |
++/// | `bin_add::*`, `bin_k_add::*` (4 ops each) | 99-114 s | 85-119 s |
++/// | `cmp_set::*` (6 comparisons) | 121-140 s | 123-167 s |
++/// | `br`, `add_k_br`, `br_falsy`, `br_truthy` (3 targets each) | 28-130 s | 35-147 s |
++/// | `br_cmp_*::{rr,rk}::*` (72: comparison, polarity, target) | 56-149 s | 64-183 s |
++/// | `whole::*::off_the_end` | 113 s | 98 s |
++/// | `whole::*::exit_loop::budget_{1,2,3}` | 134-310 s | 150-338 s |
++/// | `whole::*::loop_if_{true,false}_entry_{0,1}::budget_{1,2,3}` | 60-301 s | 45-253 s |
++///
++/// 255 harnesses in all (111 per-op and 16 whole-program per processor,
++/// and `mul_by_minus_one_is_negation`, 0.2 s), about 7.5 hours of
++/// verification time. Removing the
++/// `jp` of `Eq`'s branch (so that NaN would compare equal) makes
++/// `x86::br_cmp_eq::rr::if_true::forward` fail in 71 s.
++///
++/// Making these tractable shaped the code they check (each change keeps
++/// the meaning; the reasons are next to the code): emitter storage in
++/// fixed arrays ([`crate::store`]); arm64 operand fields kept apart from
++/// opcodes until [`crate::a64::Asm::into_code`]; emulator faults recorded
++/// rather than returned, and flags packed in a byte ([`crate::emu`]);
++/// [`NOp`]'s `repr(u8)` and field order; one harness per code layout; a
++/// path-splitting driver (`split`); and a fixed entry and budget per
++/// whole-program harness.
++#[cfg(kani)]
++mod proofs {
++    use super::{emit_into, Emitted, Emitter, POLL};
++    use crate::emu::{self, Hardware, Machine, Outcome};
++    use crate::store::Slots;
++    use chidori_kspec::{neg, same, step_with, Bin, Cmp, Flow, Fpu, NOp, Window, KWIN};
++
++    /// The op under test sits at this pc of [`frame`], so that it has
++    /// back-edge targets (0 and itself) and a forward one (3) past its
++    /// successor.
++    const PC: usize = 1;
++    const N: usize = 4;
++
++    /// The program around the op: ops the tier leaves to the interpreter,
++    /// and a native op at the end so that the program translates even
++    /// when the op under test is [`NOp::Other`].
++    fn frame(op: NOp) -> [NOp; N] {
++        [NOp::Other, op, NOp::Other, NOp::Mov { dst: 0, src: 0 }]
++    }
++
++    /// An ARBITRARY function from (operation, operand bits) to result
++    /// bits, built lazily (Ackermann's reduction): each call returns a
++    /// fresh value, equal to the result of any earlier call with the same
++    /// operation and operand bits. The emulated processor and the
++    /// reference op share one, so a harness that passes proves the
++    /// machine code feeds the same operands to the same operation and
++    /// puts the result in the same place as the reference, whatever the
++    /// operation computes; in particular for IEEE arithmetic, which both
++    /// sides compute with the same Rust operators. (Comparing two
++    /// symbolic IEEE multipliers or dividers bit by bit is far beyond the
++    /// SAT solver; this abstraction is what makes the proof tractable.)
++    ///
++    /// One fact about IEEE is kept: `x * -1` is `-x` (up to NaN payload),
++    /// proved separately by `mul_by_minus_one_is_negation`, because the
++    /// tier implements `Neg` that way.
++    ///
++    /// `CAP` bounds the calls a harness makes (both sides together); it is
++    /// kept small because the model checker unrolls the consistency loop
++    /// to it at every call it cannot rule out.
++    struct Uf<const CAP: usize> {
++        calls: [(Bin, u64, u64, u64); CAP],
++        n: usize,
++    }
++
++    impl<const CAP: usize> Uf<CAP> {
++        fn new() -> Self {
++            Uf {
++                calls: [(Bin::Add, 0, 0, 0); CAP],
++                n: 0,
++            }
++        }
++    }
++
++    impl<const CAP: usize> Fpu for Uf<CAP> {
++        fn bin(&mut self, op: Bin, a: f64, b: f64) -> f64 {
++            let (a, b) = (a.to_bits(), b.to_bits());
++            let r: u64 = kani::any();
++            // A loop of fixed length: one over `calls[..n]` would be
++            // unrolled to the global bound wherever `n` is not constant.
++            for i in 0..CAP {
++                let (o, x, y, z) = self.calls[i];
++                if i < self.n && o == op && x == a && y == b {
++                    kani::assume(r == z);
++                }
++            }
++            if op == Bin::Mul && b == (-1.0f64).to_bits() {
++                kani::assume(same(f64::from_bits(r), neg(f64::from_bits(a))));
++            }
++            assert!(self.n < CAP, "more calls than the table holds");
++            self.calls[self.n] = (op, a, b, r);
++            self.n += 1;
++            f64::from_bits(r)
++        }
++    }
++
++    /// The one IEEE fact [`Uf`] keeps, for every `x`: subnormals, signed
++    /// zeros, infinities and NaN included.
++    #[kani::proof]
++    fn mul_by_minus_one_is_negation() {
++        let x: f64 = kani::any();
++        assert!(same(Hardware.bin(Bin::Mul, x, -1.0), neg(x)));
++        kani::cover!(x.is_subnormal() && x < 0.0, "a negative subnormal");
++        kani::cover!(x.is_nan(), "a NaN");
++    }
++
++    /// Calls one op makes: two per side for a fused op.
++    const OP_CALLS: usize = 4;
++    /// Calls a whole-program harness makes: two per loop iteration and side.
++    const RUN_CALLS: usize = 12;
++
++    /// [`emu::drive`], except that a taken conditional jump continues in
++    /// a call instead of in the loop. It runs the same instructions in the
++    /// same order with the same step count, so it returns what `drive`
++    /// returns; but along every path the model checker follows, the
++    /// program counter is a known constant, and decoding at a known offset
++    /// is cheap where decoding at a symbolic one is not.
++    #[allow(clippy::too_many_arguments)]
++    fn split<M: Machine, F: Fpu>(
++        m: &mut M,
++        f: &mut F,
++        code: &[u8],
++        w: &mut [f64],
++        budget: &mut u64,
++        stop: &[usize],
++        steps: u64,
++        first: bool,
++    ) -> Outcome {
++        let mut first = first;
++        for left in (0..steps).rev() {
++            if !first && stop.contains(&m.pc()) {
++                return Outcome::Stop(m.pc());
++            }
++            first = false;
++            let s = m.step(f, code, w, budget);
++            if let Some(o) = m.fault() {
++                return o;
++            }
++            if let Some(o) = s.end {
++                return o;
++            }
++            if let (Some(target), true) = (s.branch, s.taken) {
++                m.set_pc(target);
++                return split(m, f, code, w, budget, stop, left, false);
++            }
++        }
++        Outcome::OutOfSteps
++    }
++
++    /// Where each op's code starts, in an array of its own. (The proofs
++    /// read the emitted program out of [`Emitted`] by value, element by
++    /// element; see [`crate::store`].)
++    fn starts(e: &Emitted) -> [usize; N + 1] {
++        assert!(e.starts.len() == N + 1);
++        let mut s = [0; N + 1];
++        for (i, x) in s.iter_mut().enumerate() {
++            *x = e.starts.at(i);
++        }
++        s
++    }
++
++    /// A processor at a byte offset with an entry selector, scratch state
++    /// undefined: [`emu::X86::new`] or [`emu::A64::new`].
++    type New<M> = fn(usize, u32) -> M;
++
++    fn reg() -> u16 {
++        kani::any()
++    }
++
++    /// The jump targets the harnesses try, one of each kind of code a
++    /// jump makes: a back-edge to 0 (a poll stub, no entry dispatch), a
++    /// back-edge to the op itself (a poll stub and an entry dispatch for
++    /// it), and a forward jump over the next op (neither). Positions are
++    /// concrete: a symbolic choice between code layouts makes the model
++    /// checker merge buffers of different lengths, which it cannot afford.
++    /// Other targets of the same kind differ only in the displacement.
++    const TARGETS: [u16; 3] = [0, PC as u16, 3];
++
++    /// The per-op lemma. From the first byte of the op's code, with ANY
++    /// window, ANY budget >= 1, ANY entry selector, and every scratch
++    /// register and flag undefined, the emulated processor runs without
++    /// reading an undefined register or faulting and, within 24
++    /// instructions:
++    ///
++    /// - for [`Flow::Next`]`(p)` reaches the first byte of op `p`'s code,
++    ///   budget untouched;
++    /// - for a forward [`Flow::Jump`]`(t)` reaches op `t`'s code, budget
++    ///   untouched;
++    /// - for a back-edge [`Flow::Jump`]`(t)` (`t <= PC`) spends one unit of
++    ///   budget and reaches op `t`'s code, or, when that unit was the last,
++    ///   returns `POLL | t`;
++    /// - for [`Flow::Stop`] returns `PC`;
++    ///
++    /// with every window slot holding what [`chidori_kspec::step`] leaves
++    /// there (the same number; NaN payloads are not compared), for the
++    /// arithmetic of any [`Uf`].
++    fn op_lemma<A: Emitter, M: Machine>(op: NOp, new: New<M>) {
++        let code = frame(op);
++        let mut e = Emitted::default();
++        assert!(emit_into::<A>(&code, &mut e), "the program translates");
++        let mut f = Uf::<OP_CALLS>::new();
++        let w0: Window = kani::any();
++        let b0: u64 = kani::any();
++        kani::assume(b0 >= 1);
++        let (mut w, mut budget) = (w0, b0);
++        let (code, len, starts) = (e.bytes.array(), e.bytes.len(), starts(&e));
++        let mut m = new(starts[PC], kani::any());
++        let out = split(
++            &mut m,
++            &mut f,
++            &code[..len],
++            &mut w,
++            &mut budget,
++            &starts,
++            24,
++            true,
++        );
++        let mut ws = w0;
++        let (want, left) = match step_with(&mut f, op, PC, &mut ws) {
++            Flow::Next(p) => (Outcome::Stop(starts[p.min(N)]), b0),
++            Flow::Jump(t) if t > PC => (Outcome::Stop(starts[t]), b0),
++            Flow::Jump(t) if b0 == 1 => (Outcome::Ret(Some(POLL | t as u32)), 0),
++            Flow::Jump(t) => (Outcome::Stop(starts[t]), b0 - 1),
++            Flow::Stop => (Outcome::Ret(Some(PC as u32)), b0),
++        };
++        assert!(out == want, "control reaches the op step says");
++        assert!(budget == left, "budget spent exactly on a taken back-edge");
++        for i in 0..KWIN {
++            assert!(same(w[i], ws[i]), "window slot as step leaves it");
++        }
++        // Not vacuous: the assumptions leave runs that get here.
++        kani::cover!(true, "the lemma's conclusion is reached");
++    }
++
++    /// One harness per op shape and per choice of what changes the
++    /// code's layout or opcodes (jump target, comparison, polarity,
++    /// arithmetic op), each a single run of the lemma: one formula for
++    /// several runs costs far more than the runs one by one, and may not
++    /// fit in memory. Everything else (registers, constants, the window,
++    /// the budget, the entry selector) is symbolic.
++    macro_rules! harness {
++        ($name:ident, $op:expr) => {
++            #[kani::proof]
++            #[kani::unwind(34)]
++            fn $name() {
++                lemma($op);
++            }
++        };
++    }
++
++    /// `$op` with `$t` each jump target in [`TARGETS`].
++    macro_rules! targets {
++        ($name:ident, |$t:ident| $op:expr) => {
++            mod $name {
++                use super::*;
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn to_0() {
++                    let $t: u16 = TARGETS[0];
++                    lemma($op);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn to_self() {
++                    let $t: u16 = TARGETS[1];
++                    lemma($op);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn forward() {
++                    let $t: u16 = TARGETS[2];
++                    lemma($op);
++                }
++            }
++        };
++    }
++
++    /// `$op` with `$b` each arithmetic op.
++    macro_rules! bins {
++        ($name:ident, |$b:ident| $op:expr) => {
++            mod $name {
++                use super::*;
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn add() {
++                    let $b = Bin::Add;
++                    lemma($op);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn sub() {
++                    let $b = Bin::Sub;
++                    lemma($op);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn mul() {
++                    let $b = Bin::Mul;
++                    lemma($op);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(34)]
++                fn div() {
++                    let $b = Bin::Div;
++                    lemma($op);
++                }
++            }
++        };
++    }
++
++    /// `$op` with `$c` each comparison.
++    macro_rules! cmps {
++        ($name:ident, |$c:ident| $op:expr) => {
++            mod $name {
++                use super::*;
++
++                harness!(eq, {
++                    let $c = Cmp::Eq;
++                    $op
++                });
++                harness!(ne, {
++                    let $c = Cmp::Ne;
++                    $op
++                });
++                harness!(lt, {
++                    let $c = Cmp::Lt;
++                    $op
++                });
++                harness!(gt, {
++                    let $c = Cmp::Gt;
++                    $op
++                });
++                harness!(le, {
++                    let $c = Cmp::Le;
++                    $op
++                });
++                harness!(ge, {
++                    let $c = Cmp::Ge;
++                    $op
++                });
++            }
++        };
++    }
++
++    macro_rules! op_harnesses {
++        ($arch:ident, $asm:ty, $run:expr) => {
++            mod $arch {
++                use super::*;
++
++                fn lemma(op: NOp) {
++                    op_lemma::<$asm, _>(op, $run)
++                }
++
++                harness!(
++                    mov,
++                    NOp::Mov {
++                        dst: reg(),
++                        src: reg(),
++                    }
++                );
++                harness!(
++                    konst,
++                    NOp::Const {
++                        dst: reg(),
++                        k: kani::any(),
++                    }
++                );
++                bins!(bin_rr, |op| NOp::Bin {
++                    op,
++                    dst: reg(),
++                    a: reg(),
++                    b: reg(),
++                });
++                bins!(bin_rk, |op| NOp::BinK {
++                    op,
++                    dst: reg(),
++                    a: reg(),
++                    k: kani::any(),
++                });
++                harness!(
++                    neg,
++                    NOp::Neg {
++                        dst: reg(),
++                        src: reg(),
++                    }
++                );
++                harness!(
++                    mov2,
++                    NOp::Mov2 {
++                        d1: reg(),
++                        s1: reg(),
++                        d2: reg(),
++                        s2: reg(),
++                    }
++                );
++                bins!(bin_add, |op| NOp::BinAdd {
++                    op,
++                    dst: reg(),
++                    a: reg(),
++                    b: reg(),
++                    d2: reg(),
++                    a2: reg(),
++                    b2: reg(),
++                });
++                bins!(bin_k_add, |op| NOp::BinKAdd {
++                    op,
++                    dst: reg(),
++                    a: reg(),
++                    k: kani::any(),
++                    d2: reg(),
++                    a2: reg(),
++                    b2: reg(),
++                });
++                harness!(other, NOp::Other);
++                cmps!(cmp_set, |cmp| NOp::CmpSet {
++                    cmp,
++                    dst: reg(),
++                    a: reg(),
++                    b: reg(),
++                });
++                targets!(br, |t| NOp::Br { target: t });
++                targets!(add_k_br, |t| NOp::AddKBr {
++                    dst: reg(),
++                    a: reg(),
++                    k: kani::any(),
++                    target: t,
++                });
++                targets!(br_falsy, |t| NOp::BrFalsy {
++                    src: reg(),
++                    target: t,
++                });
++                targets!(br_truthy, |t| NOp::BrTruthy {
++                    src: reg(),
++                    target: t,
++                });
++                br_cmp_harnesses!(br_cmp_eq, Cmp::Eq);
++                br_cmp_harnesses!(br_cmp_ne, Cmp::Ne);
++                br_cmp_harnesses!(br_cmp_lt, Cmp::Lt);
++                br_cmp_harnesses!(br_cmp_gt, Cmp::Gt);
++                br_cmp_harnesses!(br_cmp_le, Cmp::Le);
++                br_cmp_harnesses!(br_cmp_ge, Cmp::Ge);
++            }
++        };
++    }
++
++    /// `BrCmp` (`rr`) and `BrCmpK` (`rk`) with one comparison, both
++    /// polarities, every target.
++    macro_rules! br_cmp_harnesses {
++        ($name:ident, $cmp:expr) => {
++            mod $name {
++                use super::*;
++
++                mod rr {
++                    use super::*;
++
++                    targets!(if_true, |t| NOp::BrCmp {
++                        cmp: $cmp,
++                        a: reg(),
++                        b: reg(),
++                        if_true: true,
++                        target: t,
++                    });
++                    targets!(if_false, |t| NOp::BrCmp {
++                        cmp: $cmp,
++                        a: reg(),
++                        b: reg(),
++                        if_true: false,
++                        target: t,
++                    });
++                }
++
++                mod rk {
++                    use super::*;
++
++                    targets!(if_true, |t| NOp::BrCmpK {
++                        cmp: $cmp,
++                        a: reg(),
++                        k: kani::any(),
++                        if_true: true,
++                        target: t,
++                    });
++                    targets!(if_false, |t| NOp::BrCmpK {
++                        cmp: $cmp,
++                        a: reg(),
++                        k: kani::any(),
++                        if_true: false,
++                        target: t,
++                    });
++                }
++            }
++        };
++    }
++
++    op_harnesses!(x86, crate::asm::Asm, emu::X86::new);
++    op_harnesses!(a64, crate::a64::Asm, emu::A64::new);
++
++    /// Whole programs, end to end: from offset 0 with entry selector
++    /// `entry` (0, or a back-edge target that the run returned in a
++    /// `POLL`), ANY window and budget `b0`, the emulated processor returns
++    /// exactly what [`chidori_kspec::run`] says (`Done(p)` as `p`,
++    /// `Poll(t)` as `POLL | t`), spends the same budget and leaves the
++    /// same window. This checks, on concrete layouts, what the
++    /// composition argument shows in general: the entry dispatch, op
++    /// segments meeting at their starts, out-of-line back-edge stubs, poll
++    /// exits, the fall-off-the-end return and the `.min(n)` clamp of a
++    /// fused op's skip. The harnesses fix the entry and the budget (one
++    /// harness per value): with both symbolic, every loop iteration
++    /// doubles the paths, and the formula outgrows memory.
++    ///
++    /// The reference runs for at most `steps` ops (the harness fails if
++    /// that is too few). Keep it tight: `run_with` loops, so after the
++    /// first data-dependent branch its pc is symbolic, and the model
++    /// checker then considers every kind of op at every further step.
++    fn whole_program<A: Emitter, M: Machine>(
++        code: &[NOp],
++        entry: usize,
++        b0: u64,
++        steps: usize,
++        new: New<M>,
++    ) {
++        let mut e = Emitted::default();
++        assert!(emit_into::<A>(code, &mut e), "the program translates");
++        let w0: Window = kani::any();
++        let mut f = Uf::<RUN_CALLS>::new();
++        let (mut w, mut budget) = (w0, b0);
++        let mut m = new(0, entry as u32);
++        let (bytes, len) = (e.bytes.array(), e.bytes.len());
++        let out = split(
++            &mut m,
++            &mut f,
++            &bytes[..len],
++            &mut w,
++            &mut budget,
++            &[],
++            90,
++            true,
++        );
++        let (mut ws, mut bs) = (w0, b0);
++        let want = match chidori_kspec::run_with(&mut f, code, &mut ws, entry, &mut bs, steps) {
++            chidori_kspec::Exit::Done(p) => p as u32,
++            chidori_kspec::Exit::Poll(t) => POLL | t as u32,
++            chidori_kspec::Exit::OutOfSteps => panic!("the reference ran out of steps"),
++        };
++        assert!(out == Outcome::Ret(Some(want)), "returns what run says");
++        assert!(budget == bs, "spends the budget run spends");
++        for i in 0..KWIN {
++            assert!(same(w[i], ws[i]), "window slot as run leaves it");
++        }
++        kani::cover!(true, "the conclusion is reached");
++    }
++
++    // The program shapes use fixed registers (with some aliasing),
++    // arithmetic ops and comparisons: these harnesses are about
++    // composition, which the per-op lemma already covers for every
++    // register and op.
++
++    /// A loop: a fused op with its second half as a landing pad, and a
++    /// conditional back-edge (an out-of-line stub) to a dispatched entry.
++    /// (Small enough for the 128-byte code buffer on both processors.)
++    fn counted_loop(if_true: bool) -> [NOp; 4] {
++        [
++            NOp::Other,
++            NOp::Mov2 {
++                d1: 1,
++                s1: 0,
++                d2: 3,
++                s2: 1,
++            },
++            NOp::Mov { dst: 1, src: 0 },
++            NOp::BrCmp {
++                cmp: Cmp::Lt,
++                a: 3,
++                b: 2,
++                if_true,
++                target: 1,
++            },
++        ]
++    }
++
++    /// An unconditional back-edge to pc 0 (never dispatched) behind a
++    /// forward exit, and an op the tier leaves to the interpreter.
++    fn exit_loop() -> [NOp; 3] {
++        [
++            NOp::BrTruthy { src: 1, target: 2 },
++            NOp::Other,
++            NOp::AddKBr {
++                dst: 1,
++                a: 1,
++                k: kani::any(),
++                target: 0,
++            },
++        ]
++    }
++
++    /// Ops that run off the end: a comparison, then a fused op in the
++    /// last slot, whose skip is clamped to the end.
++    fn off_the_end() -> [NOp; 2] {
++        [
++            NOp::CmpSet {
++                cmp: Cmp::Eq,
++                dst: 2,
++                a: 0,
++                b: 1,
++            },
++            NOp::Mov2 {
++                d1: 0,
++                s1: 2,
++                d2: 1,
++                s2: 0,
++            },
++        ]
++    }
++
++    /// `whole_program` with budget 1, 2 and 3: a poll on the first
++    /// back-edge, on the second, and two full iterations before it. Each
++    /// loop of the program shapes is two ops long, so the reference needs
++    /// at most `2 * budget + 2` steps.
++    macro_rules! budgets {
++        ($name:ident, $asm:ty, $run:expr, $code:expr, $entry:expr) => {
++            mod $name {
++                use super::*;
++
++                #[kani::proof]
++                #[kani::unwind(92)]
++                fn budget_1() {
++                    whole_program::<$asm, _>(&$code, $entry, 1, 4, $run);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(92)]
++                fn budget_2() {
++                    whole_program::<$asm, _>(&$code, $entry, 2, 6, $run);
++                }
++
++                #[kani::proof]
++                #[kani::unwind(92)]
++                fn budget_3() {
++                    whole_program::<$asm, _>(&$code, $entry, 3, 8, $run);
++                }
++            }
++        };
++    }
++
++    macro_rules! program_harnesses {
++        ($arch:ident, $asm:ty, $run:expr) => {
++            mod $arch {
++                use super::*;
++
++                budgets!(loop_if_true_entry_0, $asm, $run, counted_loop(true), 0);
++                budgets!(loop_if_true_entry_1, $asm, $run, counted_loop(true), 1);
++                budgets!(loop_if_false_entry_0, $asm, $run, counted_loop(false), 0);
++                budgets!(loop_if_false_entry_1, $asm, $run, counted_loop(false), 1);
++                budgets!(exit_loop, $asm, $run, exit_loop(), 0);
++
++                /// No back-edge, so any budget.
++                #[kani::proof]
++                #[kani::unwind(92)]
++                fn off_the_end() {
++                    let b: u64 = kani::any();
++                    kani::assume(b >= 1);
++                    whole_program::<$asm, _>(&super::off_the_end(), 0, b, 3, $run);
++                }
++            }
++        };
++    }
++
++    mod whole {
++        use super::*;
++        program_harnesses!(x86, crate::asm::Asm, emu::X86::new);
++        program_harnesses!(a64, crate::a64::Asm, emu::A64::new);
++    }
++}
+diff --git a/crates/chidori-native/tests/a64.rs b/crates/chidori-native/tests/a64.rs
+index 0e4d072..0c7773e 100644
+--- a/crates/chidori-native/tests/a64.rs
++++ b/crates/chidori-native/tests/a64.rs
+@@ -8,7 +8,7 @@
+ //! random program built by both emitters gives the same window and return
+ //! value: x86-64 run natively, arm64 run in the emulator.
+ 
+-use chidori_native::a64;
++use chidori_native::{a64, emu};
+ use chidori_native::{Arith, Cc, Label};
+ 
+ #[derive(Clone)]
+@@ -49,186 +49,15 @@ enum Outcome {
+     Fault(&'static str),
+ }
+ 
+-fn sext(v: u32, bits: u32) -> i64 {
+-    ((v as i64) << (64 - bits)) >> (64 - bits)
+-}
+-
+-/// Emulate A64 `code` one word at a time. `x0` is modelled as "still the
+-/// window pointer or not"; any access through it once destroyed is a fault.
+-fn emulate(code: &[u8], w: &mut [f64], entry: u32, budget: u64) -> Outcome {
+-    if !code.len().is_multiple_of(4) {
+-        return Outcome::Fault("not whole words");
+-    }
+-    let words: Vec<u32> = code
+-        .chunks(4)
+-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
+-        .collect();
+-    let mut d: [Option<f64>; 2] = [None, None];
+-    let mut x9: Option<u64> = None;
+-    let mut x1 = budget;
+-    let mut w0: Option<u32> = None; // None: x0 is still the window
+-    let mut w0_full = false;
+-    let mut nzcv: Option<(bool, bool, bool, bool)> = None;
+-    let mut pc = 0usize;
+-    for _ in 0..10_000_000u32 {
+-        let Some(&i) = words.get(pc) else {
+-            return Outcome::Fault("pc outside code");
+-        };
+-        let (rd, rn, rm) = (i & 31, (i >> 5) & 31, (i >> 16) & 31);
+-        if i & 0xFFC0_0000 == 0xFD40_0000 || i & 0xFFC0_0000 == 0xFD00_0000 {
+-            // ldr / str Dt, [Xn, #imm12*8]
+-            let slot = ((i >> 10) & 0xFFF) as usize;
+-            if rn != 0 || rd > 1 {
+-                return Outcome::Fault("memory access through another register");
+-            }
+-            if w0.is_some() {
+-                return Outcome::Fault("window pointer destroyed");
+-            }
+-            if slot >= w.len() {
+-                return Outcome::Fault("window access");
+-            }
+-            if i & 0x0040_0000 != 0 {
+-                d[rd as usize] = Some(w[slot]);
+-            } else {
+-                let Some(v) = d[rd as usize] else {
+-                    return Outcome::Undefined;
+-                };
+-                w[slot] = v;
+-            }
+-        } else if i & 0xFFE0_0C00 == 0x1E60_0800 {
+-            // fmul / fdiv / fadd / fsub Dd, Dn, Dm
+-            if rd > 1 || rn > 1 || rm > 1 {
+-                return Outcome::Fault("float register outside d0/d1");
+-            }
+-            let (Some(a), Some(b)) = (d[rn as usize], d[rm as usize]) else {
+-                return Outcome::Undefined;
+-            };
+-            d[rd as usize] = Some(match (i >> 12) & 0xF {
+-                0 => a * b,
+-                1 => a / b,
+-                2 => a + b,
+-                3 => a - b,
+-                _ => return Outcome::Fault("undecodable instruction reached"),
+-            });
+-        } else if i & 0xFFE0_FC1F == 0x1E60_2000 {
+-            // fcmp Dn, Dm
+-            if rn > 1 || rm > 1 {
+-                return Outcome::Fault("float register outside d0/d1");
+-            }
+-            let (Some(a), Some(b)) = (d[rn as usize], d[rm as usize]) else {
+-                return Outcome::Undefined;
+-            };
+-            nzcv = Some(if a.is_nan() || b.is_nan() {
+-                (false, false, true, true)
+-            } else if a == b {
+-                (false, true, true, false)
+-            } else if a < b {
+-                (true, false, false, false)
+-            } else {
+-                (false, false, true, false)
+-            });
+-        } else if i & 0xFF80_0000 == 0xD280_0000 || i & 0xFF80_0000 == 0xF280_0000 {
+-            // movz / movk Xd, #imm16, lsl #(16*hw)
+-            if rd != 9 {
+-                return Outcome::Fault("wide move to another register");
+-            }
+-            let sh = 16 * ((i >> 21) & 3);
+-            let imm = ((i >> 5) & 0xFFFF) as u64;
+-            if i & 0x2000_0000 == 0 {
+-                x9 = Some(imm << sh);
+-            } else {
+-                let Some(old) = x9 else {
+-                    return Outcome::Fault("stale x9");
+-                };
+-                x9 = Some(old & !(0xFFFF << sh) | imm << sh);
+-            }
+-        } else if i & 0xFFFF_FC00 == 0x9E67_0000 {
+-            // fmov Dd, Xn
+-            if rn != 9 || rd > 1 {
+-                return Outcome::Fault("fmov between other registers");
+-            }
+-            let Some(v) = x9 else {
+-                return Outcome::Fault("stale x9");
+-            };
+-            d[rd as usize] = Some(f64::from_bits(v));
+-            // A constant is consumed once; a second fmov without a fresh
+-            // movz would be reading a value the unit rule forbids.
+-            x9 = None;
+-        } else if i == 0xF100_0421 {
+-            // subs x1, x1, #1
+-            let r = x1.wrapping_sub(1);
+-            let v = (x1 as i64).checked_sub(1).is_none();
+-            nzcv = Some(((r as i64) < 0, r == 0, x1 >= 1, v));
+-            x1 = r;
+-        } else if i & 0xFFC0_03FF == 0x7100_005F {
+-            // cmp w2, #imm12
+-            let imm = (i >> 10) & 0xFFF;
+-            let r = entry.wrapping_sub(imm);
+-            let v = (entry as i32).checked_sub(imm as i32).is_none();
+-            nzcv = Some(((r as i32) < 0, r == 0, entry >= imm, v));
+-        } else if i & 0xFFE0_0000 == 0x5280_0000 {
+-            // movz Wd, #imm16
+-            if rd != 0 {
+-                return Outcome::Fault("move to another register");
+-            }
+-            w0 = Some((i >> 5) & 0xFFFF);
+-            w0_full = false;
+-        } else if i & 0xFFE0_0000 == 0x72A0_0000 {
+-            // movk Wd, #imm16, lsl #16
+-            if rd != 0 {
+-                return Outcome::Fault("move to another register");
+-            }
+-            let Some(lo) = w0 else {
+-                return Outcome::Fault("w0 built from the window pointer");
+-            };
+-            w0 = Some(lo & 0xFFFF | ((i >> 5) & 0xFFFF) << 16);
+-            w0_full = true;
+-        } else if i == 0xD65F_03C0 {
+-            return match w0 {
+-                Some(v) if w0_full => Outcome::Ret(Some(v)),
+-                Some(_) => Outcome::Ret(None),
+-                None => Outcome::Fault("returned the window pointer"),
+-            };
+-        } else if i & 0xFF00_0010 == 0x5400_0000 {
+-            let Some((n, z, c, v)) = nzcv else {
+-                return Outcome::Undefined;
+-            };
+-            let base = match (i >> 1) & 7 {
+-                0 => z,
+-                1 => c,
+-                2 => n,
+-                3 => v,
+-                4 => c && !z,
+-                5 => n == v,
+-                6 => n == v && !z,
+-                _ => true,
+-            };
+-            let taken = if i & 1 == 1 && i & 0xF != 0xF {
+-                !base
+-            } else {
+-                base
+-            };
+-            if taken {
+-                let t = pc as i64 + sext((i >> 5) & 0x7FFFF, 19);
+-                if t < 0 || t as usize >= words.len() {
+-                    return Outcome::Fault("jump outside code");
+-                }
+-                pc = t as usize;
+-                continue;
+-            }
+-        } else if i & 0xFC00_0000 == 0x1400_0000 {
+-            let t = pc as i64 + sext(i & 0x03FF_FFFF, 26);
+-            if t < 0 || t as usize >= words.len() {
+-                return Outcome::Fault("jump outside code");
+-            }
+-            pc = t as usize;
+-            continue;
+-        } else {
+-            return Outcome::Fault("undecodable instruction reached");
+-        }
+-        pc += 1;
++/// Run `code` from offset 0 in the crate's emulator (`chidori_native::emu`).
++fn emulate(code: &[u8], w: &mut [f64], entry: u32, mut budget: u64) -> Outcome {
++    match emu::a64(code, w, &mut budget, emu::Start::whole(entry)) {
++        emu::Outcome::Ret(v) => Outcome::Ret(v),
++        emu::Outcome::Undefined => Outcome::Undefined,
++        emu::Outcome::Fault(why) => Outcome::Fault(why),
++        emu::Outcome::Stop(_) => unreachable!("no stop offsets"),
++        emu::Outcome::OutOfSteps => Outcome::Fault("did not terminate"),
+     }
+-    Outcome::Fault("did not terminate")
+ }
+ 
+ /// The emitter interface both architectures share.
+diff --git a/crates/chidori-native/tests/fuzz.rs b/crates/chidori-native/tests/fuzz.rs
+index 1f8e6c0..ea3f0a6 100644
+--- a/crates/chidori-native/tests/fuzz.rs
++++ b/crates/chidori-native/tests/fuzz.rs
+@@ -1,6 +1,7 @@
+ //! Differential fuzzing of the checker and loader (design phase 3b).
+ //!
+-//! An independent emulator of the template set (`x86_common`) — its own
++//! An independent emulator of the template set (`chidori_native::emu`, via
++//! `x86_common`) — its own
+ //! decoder, written without reference to `check.rs` — runs every program
+ //! the checker accepts and must agree with the real machine code on the
+ //! final register window and the returned value. The emulator bounds-checks every window access
+diff --git a/crates/chidori-native/tests/x86_common/mod.rs b/crates/chidori-native/tests/x86_common/mod.rs
+index cae34bc..94e0d7a 100644
+--- a/crates/chidori-native/tests/x86_common/mod.rs
++++ b/crates/chidori-native/tests/x86_common/mod.rs
+@@ -1,11 +1,11 @@
+ //! Shared by the x86-64 differential tests (`fuzz.rs`, `x86_model.rs`):
+-//! the program generator, the byte-level mutator, and an independent
+-//! emulator of the template set — its own decoder, written without
+-//! reference to `check.rs`.
++//! the program generator, the byte-level mutator, and the entry points
++//! into the crate's emulator (`chidori_native::emu`) — its own decoder,
++//! written without reference to `check.rs`.
+ 
+ #![allow(dead_code)]
+ 
+-use chidori_native::{Arith, Asm, Cc, Label};
++use chidori_native::{emu, Arith, Asm, Cc, Label};
+ 
+ pub struct Rng(pub u64);
+ 
+@@ -57,8 +57,10 @@ pub struct Regs {
+     pub flags: Option<(bool, bool, bool)>,
+ }
+ 
+-/// Run `code` on `w` exactly as the processor would, for the templates the
+-/// tier uses, from unknown scratch registers.
++/// Run `code` on `w` from offset 0 in the crate's emulator
++/// ([`chidori_native::emu`], the processor semantics the tier's
++/// correctness proofs are stated against), from unknown scratch registers.
++/// These tests are what tie it to the real processor.
+ pub fn emulate(code: &[u8], w: &mut [f64], entry: u32, budget: u64) -> Outcome {
+     let mut regs = Regs::default();
+     let mut budget = budget;
+@@ -74,155 +76,36 @@ pub fn emulate_from(
+     budget: &mut u64,
+     regs: &mut Regs,
+ ) -> Outcome {
+-    let Regs { x0, x1, rax, flags } = regs;
+-    let mut pc = 0usize;
+-    let mut steps = 0u64;
+-    let u32_at = |at: usize| -> Option<u32> {
+-        Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
++    let start = emu::Start::whole(entry);
++    let mut m = emu::X86::new(start.at, entry);
++    m.x0 = regs.x0;
++    m.x1 = regs.x1;
++    m.rax = regs.rax;
++    m.flags = regs.flags.map(|(zf, pf, cf)| emu::Flags::new([zf, pf, cf]));
++    let out = emu::drive(
++        &mut m,
++        &mut emu::Hardware,
++        code,
++        w,
++        budget,
++        start.stop,
++        start.max_steps,
++    );
++    *regs = Regs {
++        x0: m.x0,
++        x1: m.x1,
++        rax: m.rax,
++        flags: m.flags.map(|f| {
++            let [zf, pf, cf] = f.get::<3>();
++            (zf, pf, cf)
++        }),
+     };
+-    let parity = |v: u64| (v as u8).count_ones().is_multiple_of(2);
+-    loop {
+-        steps += 1;
+-        if steps > 10_000_000 {
+-            return Outcome::Fault("did not terminate");
+-        }
+-        let Some(rest) = code.get(pc..) else {
+-            return Outcome::Fault("pc outside code");
+-        };
+-        let slot = |at: usize| -> Result<usize, Outcome> {
+-            let d = u32_at(at).ok_or(Outcome::Fault("truncated"))? as usize;
+-            if !d.is_multiple_of(8) || d / 8 >= w.len() {
+-                return Err(Outcome::Fault("window access"));
+-            }
+-            Ok(d / 8)
+-        };
+-        match rest {
+-            [0xF2, 0x0F, 0x10, 0x87, ..] => match slot(pc + 4) {
+-                Ok(i) => {
+-                    *x0 = Some(w[i]);
+-                    pc += 8;
+-                }
+-                Err(o) => return o,
+-            },
+-            [0xF2, 0x0F, 0x10, 0x8F, ..] => match slot(pc + 4) {
+-                Ok(i) => {
+-                    *x1 = Some(w[i]);
+-                    pc += 8;
+-                }
+-                Err(o) => return o,
+-            },
+-            [0xF2, 0x0F, 0x11, 0x87, ..] => match slot(pc + 4) {
+-                Ok(i) => {
+-                    let Some(v) = *x0 else {
+-                        return Outcome::Undefined;
+-                    };
+-                    w[i] = v;
+-                    pc += 8;
+-                }
+-                Err(o) => return o,
+-            },
+-            [0xF2, 0x0F, op @ (0x58 | 0x59 | 0x5C | 0x5E), 0xC1, ..] => {
+-                let (Some(a), Some(b)) = (*x0, *x1) else {
+-                    return Outcome::Undefined;
+-                };
+-                *x0 = Some(match op {
+-                    0x58 => a + b,
+-                    0x59 => a * b,
+-                    0x5C => a - b,
+-                    _ => a / b,
+-                });
+-                pc += 4;
+-            }
+-            [0x48, 0xB8, ..] => {
+-                let Some(b) = code.get(pc + 2..pc + 10) else {
+-                    return Outcome::Fault("truncated");
+-                };
+-                *rax = Some(u64::from_le_bytes(b.try_into().unwrap()));
+-                pc += 10;
+-            }
+-            [0x66, 0x48, 0x0F, 0x6E, r @ (0xC0 | 0xC8), ..] => {
+-                let Some(v) = *rax else {
+-                    return Outcome::Undefined;
+-                };
+-                if *r == 0xC0 {
+-                    *x0 = Some(f64::from_bits(v));
+-                } else {
+-                    *x1 = Some(f64::from_bits(v));
+-                }
+-                pc += 5;
+-            }
+-            [0x66, 0x0F, 0x2E, r @ (0xC1 | 0xC8), ..] => {
+-                let (Some(a), Some(b)) = (*x0, *x1) else {
+-                    return Outcome::Undefined;
+-                };
+-                let (l, r) = if *r == 0xC1 { (a, b) } else { (b, a) };
+-                *flags = Some(if l.is_nan() || r.is_nan() {
+-                    (true, true, true)
+-                } else {
+-                    (l == r, false, l < r)
+-                });
+-                pc += 4;
+-            }
+-            [0x48, 0x83, 0xEE, 0x01, ..] => {
+-                let new = budget.wrapping_sub(1);
+-                *flags = Some((new == 0, parity(new), *budget < 1));
+-                *budget = new;
+-                pc += 4;
+-            }
+-            [0x81, 0xFA, ..] => {
+-                let Some(imm) = u32_at(pc + 2) else {
+-                    return Outcome::Fault("truncated");
+-                };
+-                let r = entry.wrapping_sub(imm);
+-                *flags = Some((r == 0, parity(r as u64), entry < imm));
+-                pc += 6;
+-            }
+-            [0xB8, ..] => {
+-                let Some(imm) = u32_at(pc + 1) else {
+-                    return Outcome::Fault("truncated");
+-                };
+-                *rax = Some(imm as u64);
+-                pc += 5;
+-            }
+-            [0x0F, cc @ (0x82..=0x87 | 0x8A | 0x8B), ..] => {
+-                let Some(rel) = u32_at(pc + 2) else {
+-                    return Outcome::Fault("truncated");
+-                };
+-                let Some((zf, pf, cf)) = *flags else {
+-                    return Outcome::Undefined;
+-                };
+-                let taken = match cc {
+-                    0x82 => cf,
+-                    0x83 => !cf,
+-                    0x84 => zf,
+-                    0x85 => !zf,
+-                    0x86 => cf || zf,
+-                    0x87 => !cf && !zf,
+-                    0x8A => pf,
+-                    _ => !pf,
+-                };
+-                pc += 6;
+-                if taken {
+-                    let t = pc as i64 + rel as i32 as i64;
+-                    if t < 0 || t as usize >= code.len() {
+-                        return Outcome::Fault("jump outside code");
+-                    }
+-                    pc = t as usize;
+-                }
+-            }
+-            [0xE9, ..] => {
+-                let Some(rel) = u32_at(pc + 1) else {
+-                    return Outcome::Fault("truncated");
+-                };
+-                let t = pc as i64 + 5 + rel as i32 as i64;
+-                if t < 0 || t as usize >= code.len() {
+-                    return Outcome::Fault("jump outside code");
+-                }
+-                pc = t as usize;
+-            }
+-            [0xC3, ..] => return Outcome::Ret(rax.map(|v| v as u32)),
+-            _ => return Outcome::Fault("undecodable instruction reached"),
+-        }
++    match out {
++        emu::Outcome::Ret(v) => Outcome::Ret(v),
++        emu::Outcome::Undefined => Outcome::Undefined,
++        emu::Outcome::Fault(why) => Outcome::Fault(why),
++        emu::Outcome::Stop(_) => unreachable!("no stop offsets"),
++        emu::Outcome::OutOfSteps => Outcome::Fault("did not terminate"),
+     }
+ }
+ 
+diff --git a/crates/chidori-native/tests/x86_model.rs b/crates/chidori-native/tests/x86_model.rs
+index d2e0104..b64570b 100644
+--- a/crates/chidori-native/tests/x86_model.rs
++++ b/crates/chidori-native/tests/x86_model.rs
+@@ -1,7 +1,7 @@
+ //! A third, independent oracle for x86-64: a formal model of the processor.
+ //!
+ //! `tests/fuzz.rs` compares checker-accepted code run natively with our own
+-//! emulator (`x86_common`). Both of those could share a misreading of an
++//! emulator (`chidori_native::emu`, via `x86_common`). Both of those could share a misreading of an
+ //! instruction; this file adds a model of x86-64 that we did not write: the
+ //! executable x86 semantics from Anthropic's Rattle research repository
+ //! (`x86-model`, Lean 4, Apache-2.0), whose `x86-run` runner executes a
+-- 
+2.43.0
+

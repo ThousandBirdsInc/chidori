@@ -1,0 +1,294 @@
+From 88362498c637e61687b6e8b8eaf82732a3e04094 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Sun, 20 Dec 2026 13:21:01 +0000
+Subject: [PATCH] actors: register an actor in its hub before its thread may
+ run
+
+start_actor spawned the actor's supervision thread and only then inserted
+its ActorEntry into the hub. The actor's first host calls address itself
+through the hub by pid (receive looks up its own mailbox, a nested spawn
+looks up its range as owner, a "parent" send looks up its owner), so an
+actor scheduled ahead of its spawner failed with "unknown actor" /
+"unknown owning actor". This is a production race, not test isolation:
+pids and hubs are per-run, and it showed up as intermittent failures of
+the host_actor tests under parallel release runs.
+
+The thread is now parked on a start gate (a one-slot channel) until its
+entry, JoinHandle included, is published under the hub lock; the
+send/recv pair is the happens-before edge. A failed thread spawn also
+releases the name it had reserved.
+
+A test-only hook holds the spawner between thread start and registration
+until the actor settles (or 2s), which made the new regression test fail
+deterministically before the fix; a concurrent stress test runs many
+self-addressing actors in parallel.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori/src/runtime/host_actor.rs | 212 ++++++++++++++++++++++-
+ 1 file changed, 211 insertions(+), 1 deletion(-)
+
+diff --git a/crates/chidori/src/runtime/host_actor.rs b/crates/chidori/src/runtime/host_actor.rs
+index 3d47d32..9fec706 100644
+--- a/crates/chidori/src/runtime/host_actor.rs
++++ b/crates/chidori/src/runtime/host_actor.rs
+@@ -846,6 +846,18 @@ fn start_actor(
+         }
+     }
+ 
++    // Start gate: the actor thread must not run until its entry is in the
++    // hub. Everything the actor does first addresses itself through the hub
++    // by pid — `receive` looks up its own mailbox, a nested `spawn` looks up
++    // its own range as the owner, a `parent` send looks up its owner — so an
++    // actor that ran before registration would fail with "unknown actor".
++    // The thread is created first (so its `JoinHandle` can be stored in the
++    // entry atomically with the insert, leaving no window where a reaper sees
++    // a registered actor without a handle), then parked on this channel until
++    // the entry is published. The channel send/recv is the happens-before
++    // edge that makes the insert visible to the actor.
++    let (start_tx, start_rx) = std::sync::mpsc::sync_channel::<()>(1);
++
+     let thread = {
+         let backend = backend.clone();
+         let parent_ctx = ctx.clone();
+@@ -861,6 +873,20 @@ fn start_actor(
+         // A pooled VM thread: its object-slot pool is reused by the next
+         // actor instead of being stranded when this one settles.
+         chidori_js::threads::spawn(ACTOR_THREAD_STACK_BYTES, move || {
++            if start_rx.recv().is_err() {
++                // The spawner dropped the gate without publishing this actor
++                // (it is not in the hub): nothing may observe or join it, so
++                // settle without running any agent code.
++                shared.set_lifecycle(Lifecycle::Terminal("failed".to_string()));
++                return ActorOutcome {
++                    status: "failed",
++                    output: None,
++                    error: Some(format!("actor `{pid}` was never registered")),
++                    pending_prompt: None,
++                    restarts: 0,
++                    records: Vec::new(),
++                };
++            }
+             let outcome = supervise(
+                 &backend,
+                 &parent_ctx,
+@@ -910,9 +936,27 @@ fn start_actor(
+             hub.parent_notify.notify_all();
+             outcome
+         })
+-        .map_err(|err| format!("chidori.actors.spawn: spawning actor thread: {err}"))?
++    };
++    let thread = match thread {
++        Ok(thread) => thread,
++        Err(err) => {
++            // Nothing will run under this pid: release the name it reserved
++            // so a retry (or another spawn) can claim it.
++            if let Some(ref name) = options.name {
++                let mut inner = hub.inner.lock().unwrap();
++                if inner.names.get(name) == Some(&pid) {
++                    inner.names.remove(name);
++                }
++            }
++            return Err(format!(
++                "chidori.actors.spawn: spawning actor thread: {err}"
++            ));
++        }
+     };
+ 
++    #[cfg(test)]
++    test_hooks::before_registration(&shared);
++
+     hub.inner.lock().unwrap().actors.insert(
+         pid.clone(),
+         ActorEntry {
+@@ -926,6 +970,9 @@ fn start_actor(
+             settled_outcome: None,
+         },
+     );
++    // Registered: let the actor run. The receiver is alive until the thread
++    // receives (it blocks on it first thing), so this cannot fail.
++    let _ = start_tx.send(());
+ 
+     let mut spawned = json!({ "pid": pid });
+     if let Some(ref name) = options.name {
+@@ -1893,6 +1940,46 @@ fn wait_for_message(
+     }
+ }
+ 
++/// Test-only seams for widening otherwise-microscopic race windows so a
++/// regression test can hit them deterministically.
++#[cfg(test)]
++mod test_hooks {
++    use std::cell::Cell;
++    use std::time::{Duration, Instant};
++
++    use super::{ActorShared, Lifecycle};
++
++    thread_local! {
++        /// When set on the spawning thread, [`before_registration`] holds the
++        /// spawner between starting the actor thread and publishing the actor
++        /// in its hub, for up to this long or until the actor settles.
++        static HOLD_BEFORE_REGISTRATION: Cell<Option<Duration>> = const { Cell::new(None) };
++    }
++
++    pub(super) fn hold_before_registration(hold: Option<Duration>) {
++        HOLD_BEFORE_REGISTRATION.with(|cell| cell.set(hold));
++    }
++
++    /// Park the spawner (if armed) until the freshly started actor settles or
++    /// the hold elapses. An actor that can run before it is registered would
++    /// settle here (and fail to find itself); a correctly gated one cannot
++    /// make progress, so the hold simply times out.
++    pub(super) fn before_registration(shared: &ActorShared) {
++        let Some(hold) = HOLD_BEFORE_REGISTRATION.with(Cell::get) else {
++            return;
++        };
++        let deadline = Instant::now() + hold;
++        let mut state = shared.state.lock().unwrap();
++        while !matches!(state.lifecycle, Lifecycle::Terminal(_)) {
++            let now = Instant::now();
++            if now >= deadline {
++                break;
++            }
++            state = shared.signal.wait_timeout(state, deadline - now).unwrap().0;
++        }
++    }
++}
++
+ #[cfg(test)]
+ mod tests {
+     use std::sync::atomic::{AtomicUsize, Ordering};
+@@ -2234,6 +2321,129 @@ mod tests {
+         let _ = std::fs::remove_dir_all(dir);
+     }
+ 
++    #[test]
++    fn an_actor_cannot_run_before_it_is_registered_in_its_hub() {
++        // Regression: the actor thread used to be started before its pid was
++        // inserted into the hub, so an actor that immediately addressed
++        // itself (`receive` looks its own mailbox up by pid) or spawned a
++        // child could find no entry and fail with "unknown actor". The hold
++        // keeps the spawner between thread start and registration until the
++        // actor settles (or 2s pass); a correctly gated actor cannot run
++        // in that window, so it must still complete its round trip.
++        let dir = test_dir("register-before-run");
++        let leaf = write_agent(
++            &dir,
++            "leaf.ts",
++            r#"
++            export async function agent() { return { leaf: true }; }
++            "#,
++        );
++        let worker = write_agent(
++            &dir,
++            "early.ts",
++            &r#"
++            export async function agent() {
++                const child = await chidori.actors.spawn("__LEAF__");
++                const joined = await chidori.actors.join(child.pid);
++                const task = await chidori.receive("task");
++                await chidori.actors.send("parent", "done", { n: task.payload.n, child: joined.status });
++                return { ok: true };
++            }
++            "#
++            .replace("__LEAF__", &leaf),
++        );
++        let path = dir.join("agent.ts");
++        let src = r#"
++            export async function agent() {
++                const { pid } = await chidori.actors.spawn("__WORKER__", {}, { name: "early" });
++                await chidori.actors.send("early", "task", { n: 7 });
++                const reply = await chidori.receive("done", { timeoutMs: 30000 });
++                const outcome = await chidori.actors.join(pid);
++                return { n: reply.payload.n, child: reply.payload.child, status: outcome.status, error: outcome.error ?? null };
++            }
++        "#
++        .replace("__WORKER__", &worker);
++        std::fs::write(&path, &src).unwrap();
++
++        let ctx = RuntimeContext::new();
++        let backend = test_backend(ctx.clone(), Arc::new(ToolRegistry::new()));
++        super::test_hooks::hold_before_registration(Some(Duration::from_secs(2)));
++        let output = run_agent(&path, &src, &json!({}), &backend);
++        super::test_hooks::hold_before_registration(None);
++        assert_eq!(
++            output.unwrap(),
++            json!({ "n": 7, "child": "completed", "status": "completed", "error": null })
++        );
++
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
++    #[test]
++    fn concurrent_actor_runs_never_observe_an_unregistered_actor() {
++        // Stress companion to the deterministic test above: many runs, each
++        // spawning actors that address themselves immediately, in parallel so
++        // the spawner is likely to be descheduled right after thread start.
++        let dir = test_dir("register-stress");
++        let worker = write_agent(
++            &dir,
++            "echo.ts",
++            r#"
++            export async function agent() {
++                const task = await chidori.receive("task");
++                await chidori.actors.send("parent", "done", { n: task.payload.n });
++                return { ok: true };
++            }
++            "#,
++        );
++        let path = dir.join("agent.ts");
++        let src = r#"
++            export async function agent() {
++                const pids = [];
++                for (let i = 0; i < 4; i++) {
++                    const { pid } = await chidori.actors.spawn("__WORKER__");
++                    await chidori.actors.send(pid, "task", { n: i });
++                    pids.push(pid);
++                }
++                let sum = 0;
++                for (let i = 0; i < 4; i++) {
++                    const reply = await chidori.receive("done", { timeoutMs: 30000 });
++                    sum += reply.payload.n;
++                }
++                const statuses = [];
++                for (const pid of pids) statuses.push((await chidori.actors.join(pid)).status);
++                return { sum, statuses };
++            }
++        "#
++        .replace("__WORKER__", &worker);
++        std::fs::write(&path, &src).unwrap();
++
++        let threads: Vec<_> = (0..8)
++            .map(|_| {
++                let path = path.clone();
++                let src = src.clone();
++                std::thread::Builder::new()
++                    .stack_size(64 * 1024 * 1024)
++                    .spawn(move || {
++                        for _ in 0..4 {
++                            let ctx = RuntimeContext::new();
++                            let backend = test_backend(ctx.clone(), Arc::new(ToolRegistry::new()));
++                            let output = run_agent(&path, &src, &json!({}), &backend).unwrap();
++                            assert_eq!(
++                                output,
++                                json!({ "sum": 6, "statuses": ["completed", "completed", "completed", "completed"] })
++                            );
++                        }
++                    })
++                    .unwrap()
++            })
++            .collect();
++        for thread in threads {
++            thread.join().unwrap();
++        }
++
++        let _ = std::fs::remove_dir_all(dir);
++    }
++
+     #[test]
+     fn resume_past_a_replayed_spawn_recreates_the_actor_at_the_join() {
+         // A run that crashed between a spawn and its join resumes with the
+-- 
+2.43.0
+
