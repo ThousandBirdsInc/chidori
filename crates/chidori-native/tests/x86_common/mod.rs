@@ -1,11 +1,11 @@
 //! Shared by the x86-64 differential tests (`fuzz.rs`, `x86_model.rs`):
-//! the program generator, the byte-level mutator, and an independent
-//! emulator of the template set — its own decoder, written without
-//! reference to `check.rs`.
+//! the program generator, the byte-level mutator, and the entry points
+//! into the crate's emulator (`chidori_native::emu`) — its own decoder,
+//! written without reference to `check.rs`.
 
 #![allow(dead_code)]
 
-use chidori_native::{Arith, Asm, Cc, Label};
+use chidori_native::{emu, Arith, Asm, Cc, Label};
 
 pub struct Rng(pub u64);
 
@@ -57,8 +57,10 @@ pub struct Regs {
     pub flags: Option<(bool, bool, bool)>,
 }
 
-/// Run `code` on `w` exactly as the processor would, for the templates the
-/// tier uses, from unknown scratch registers.
+/// Run `code` on `w` from offset 0 in the crate's emulator
+/// ([`chidori_native::emu`], the processor semantics the tier's
+/// correctness proofs are stated against), from unknown scratch registers.
+/// These tests are what tie it to the real processor.
 pub fn emulate(code: &[u8], w: &mut [f64], entry: u32, budget: u64) -> Outcome {
     let mut regs = Regs::default();
     let mut budget = budget;
@@ -74,155 +76,36 @@ pub fn emulate_from(
     budget: &mut u64,
     regs: &mut Regs,
 ) -> Outcome {
-    let Regs { x0, x1, rax, flags } = regs;
-    let mut pc = 0usize;
-    let mut steps = 0u64;
-    let u32_at = |at: usize| -> Option<u32> {
-        Some(u32::from_le_bytes(code.get(at..at + 4)?.try_into().ok()?))
+    let start = emu::Start::whole(entry);
+    let mut m = emu::X86::new(start.at, entry);
+    m.x0 = regs.x0;
+    m.x1 = regs.x1;
+    m.rax = regs.rax;
+    m.flags = regs.flags.map(|(zf, pf, cf)| emu::Flags::new([zf, pf, cf]));
+    let out = emu::drive(
+        &mut m,
+        &mut emu::Hardware,
+        code,
+        w,
+        budget,
+        start.stop,
+        start.max_steps,
+    );
+    *regs = Regs {
+        x0: m.x0,
+        x1: m.x1,
+        rax: m.rax,
+        flags: m.flags.map(|f| {
+            let [zf, pf, cf] = f.get::<3>();
+            (zf, pf, cf)
+        }),
     };
-    let parity = |v: u64| (v as u8).count_ones().is_multiple_of(2);
-    loop {
-        steps += 1;
-        if steps > 10_000_000 {
-            return Outcome::Fault("did not terminate");
-        }
-        let Some(rest) = code.get(pc..) else {
-            return Outcome::Fault("pc outside code");
-        };
-        let slot = |at: usize| -> Result<usize, Outcome> {
-            let d = u32_at(at).ok_or(Outcome::Fault("truncated"))? as usize;
-            if !d.is_multiple_of(8) || d / 8 >= w.len() {
-                return Err(Outcome::Fault("window access"));
-            }
-            Ok(d / 8)
-        };
-        match rest {
-            [0xF2, 0x0F, 0x10, 0x87, ..] => match slot(pc + 4) {
-                Ok(i) => {
-                    *x0 = Some(w[i]);
-                    pc += 8;
-                }
-                Err(o) => return o,
-            },
-            [0xF2, 0x0F, 0x10, 0x8F, ..] => match slot(pc + 4) {
-                Ok(i) => {
-                    *x1 = Some(w[i]);
-                    pc += 8;
-                }
-                Err(o) => return o,
-            },
-            [0xF2, 0x0F, 0x11, 0x87, ..] => match slot(pc + 4) {
-                Ok(i) => {
-                    let Some(v) = *x0 else {
-                        return Outcome::Undefined;
-                    };
-                    w[i] = v;
-                    pc += 8;
-                }
-                Err(o) => return o,
-            },
-            [0xF2, 0x0F, op @ (0x58 | 0x59 | 0x5C | 0x5E), 0xC1, ..] => {
-                let (Some(a), Some(b)) = (*x0, *x1) else {
-                    return Outcome::Undefined;
-                };
-                *x0 = Some(match op {
-                    0x58 => a + b,
-                    0x59 => a * b,
-                    0x5C => a - b,
-                    _ => a / b,
-                });
-                pc += 4;
-            }
-            [0x48, 0xB8, ..] => {
-                let Some(b) = code.get(pc + 2..pc + 10) else {
-                    return Outcome::Fault("truncated");
-                };
-                *rax = Some(u64::from_le_bytes(b.try_into().unwrap()));
-                pc += 10;
-            }
-            [0x66, 0x48, 0x0F, 0x6E, r @ (0xC0 | 0xC8), ..] => {
-                let Some(v) = *rax else {
-                    return Outcome::Undefined;
-                };
-                if *r == 0xC0 {
-                    *x0 = Some(f64::from_bits(v));
-                } else {
-                    *x1 = Some(f64::from_bits(v));
-                }
-                pc += 5;
-            }
-            [0x66, 0x0F, 0x2E, r @ (0xC1 | 0xC8), ..] => {
-                let (Some(a), Some(b)) = (*x0, *x1) else {
-                    return Outcome::Undefined;
-                };
-                let (l, r) = if *r == 0xC1 { (a, b) } else { (b, a) };
-                *flags = Some(if l.is_nan() || r.is_nan() {
-                    (true, true, true)
-                } else {
-                    (l == r, false, l < r)
-                });
-                pc += 4;
-            }
-            [0x48, 0x83, 0xEE, 0x01, ..] => {
-                let new = budget.wrapping_sub(1);
-                *flags = Some((new == 0, parity(new), *budget < 1));
-                *budget = new;
-                pc += 4;
-            }
-            [0x81, 0xFA, ..] => {
-                let Some(imm) = u32_at(pc + 2) else {
-                    return Outcome::Fault("truncated");
-                };
-                let r = entry.wrapping_sub(imm);
-                *flags = Some((r == 0, parity(r as u64), entry < imm));
-                pc += 6;
-            }
-            [0xB8, ..] => {
-                let Some(imm) = u32_at(pc + 1) else {
-                    return Outcome::Fault("truncated");
-                };
-                *rax = Some(imm as u64);
-                pc += 5;
-            }
-            [0x0F, cc @ (0x82..=0x87 | 0x8A | 0x8B), ..] => {
-                let Some(rel) = u32_at(pc + 2) else {
-                    return Outcome::Fault("truncated");
-                };
-                let Some((zf, pf, cf)) = *flags else {
-                    return Outcome::Undefined;
-                };
-                let taken = match cc {
-                    0x82 => cf,
-                    0x83 => !cf,
-                    0x84 => zf,
-                    0x85 => !zf,
-                    0x86 => cf || zf,
-                    0x87 => !cf && !zf,
-                    0x8A => pf,
-                    _ => !pf,
-                };
-                pc += 6;
-                if taken {
-                    let t = pc as i64 + rel as i32 as i64;
-                    if t < 0 || t as usize >= code.len() {
-                        return Outcome::Fault("jump outside code");
-                    }
-                    pc = t as usize;
-                }
-            }
-            [0xE9, ..] => {
-                let Some(rel) = u32_at(pc + 1) else {
-                    return Outcome::Fault("truncated");
-                };
-                let t = pc as i64 + 5 + rel as i32 as i64;
-                if t < 0 || t as usize >= code.len() {
-                    return Outcome::Fault("jump outside code");
-                }
-                pc = t as usize;
-            }
-            [0xC3, ..] => return Outcome::Ret(rax.map(|v| v as u32)),
-            _ => return Outcome::Fault("undecodable instruction reached"),
-        }
+    match out {
+        emu::Outcome::Ret(v) => Outcome::Ret(v),
+        emu::Outcome::Undefined => Outcome::Undefined,
+        emu::Outcome::Fault(why) => Outcome::Fault(why),
+        emu::Outcome::Stop(_) => unreachable!("no stop offsets"),
+        emu::Outcome::OutOfSteps => Outcome::Fault("did not terminate"),
     }
 }
 

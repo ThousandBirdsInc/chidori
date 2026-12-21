@@ -61,7 +61,7 @@ As in Rattle's threat model, nothing checks these at run time:
 Totals:
 
 - build script: 1
-- crate lint: 3
+- crate lint: 4
 - extern block: 1
 - global allocator: 4
 - unsafe block: 30
@@ -109,6 +109,10 @@ Totals:
 ### `crates/chidori-js/src/value.rs`
 
 - unsafe block: `return unsafe { std::str::from_utf8_unchecked(bytes) }` `dffa87de50fa9a08`
+
+### `crates/chidori-kspec/src/lib.rs`
+
+- crate lint: `#![forbid(unsafe_code)]` `1ac66e371b73deac`
 
 ### `crates/chidori-native/src/lib.rs`
 

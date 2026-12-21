@@ -11,7 +11,8 @@ the design and the safety argument.
 
 - `tests/fuzz.rs`: checker-accepted programs (emitter output, byte-level
   mutants, truncations, random bytes) run natively through the loader and on
-  our own emulator of the template set (`tests/x86_common`); both must agree.
+  our own emulator of the template set (`src/emu.rs`, the semantics the
+  tier's correctness proofs use; driven through `tests/x86_common`); both must agree.
 - `tests/a64.rs`: the arm64 emitter against LLVM's assembler and an arm64
   emulator.
 - `tests/x86_model.rs`, native half: the ELF wrapper used by the oracle below,

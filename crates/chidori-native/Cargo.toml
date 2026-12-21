@@ -11,5 +11,8 @@ publish = false
 [lints]
 workspace = true
 
+[dependencies]
+chidori-kspec = { path = "../chidori-kspec", version = "0.5.0" }
+
 [target.'cfg(all(any(target_arch = "x86_64", target_arch = "aarch64"), target_os = "linux"))'.dependencies]
 libc = "0.2"

@@ -73,7 +73,9 @@
 //! What the argument does not cover: that the bytes mean what the comments
 //! in `decode` say (checked against the processor by `tests/fuzz.rs`, and
 //! for arm64 against LLVM's assembler in `tests/a64.rs`), and the loader's
-//! own `unsafe` blocks.
+//! own `unsafe` blocks. Nor does it say anything about the numbers the code
+//! computes; that the tier's own code computes the interpreter's results
+//! is proved separately, in [`crate::tier`].
 //!
 //! Harnesses as verified (Kani 0.68, CBMC 6.11, one at a time on four
 //! shared cores, with `--no-assertion-reach-checks`), with verification

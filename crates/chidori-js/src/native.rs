@@ -1,13 +1,16 @@
 //! Template native tier for numeric kernels (`native` feature; design
 //! phase 3a spike).
 //!
-//! This module is SAFE code: it translates a kernel's [`KOp`] program into
-//! bytes with the template emitter in `chidori-native` and hands them to
-//! that crate's loader, which runs its checker before mapping anything. A
-//! translation bug here can produce a wrong number, never a memory error:
-//! whatever bytes come out, the checker only lets through code that stays
-//! inside the kernel's `f64` register window and returns within its poll
-//! budget.
+//! This module is SAFE code: it maps a kernel's [`KOp`] program onto the
+//! reference ops of `chidori-kspec` ([`lower`], field for field) and hands
+//! them to `chidori-native`, which translates them to templates, runs its
+//! checker and maps the result. A translation bug can produce a wrong
+//! number, never a memory error: whatever bytes come out, the checker only
+//! lets through code that stays inside the kernel's `f64` register window
+//! and returns within its poll budget. That the numbers are right is
+//! proved in `chidori-native` (`tier::proofs`) against
+//! [`chidori_kspec::step`], whose arithmetic and comparisons are the very
+//! functions the kernel interpreter calls.
 //!
 //! Protocol (the same one the Cranelift tier uses): native code runs from
 //! kernel pc 0 and returns the index of the first op it does not implement
@@ -16,13 +19,14 @@
 //! back-edges it returns `POLL | target` so safe code can check the
 //! interrupt flag and re-enter at `target`.
 
-use crate::bytecode::{CmpOp, KOp, KWIN, KWIN_MASK};
+use crate::bytecode::KOp;
 use crate::exec::ArithKind;
-use chidori_native::{Arith, Asm, Cc, Label, Unit};
+use chidori_kspec::{Bin, NOp};
+use chidori_native::Unit;
 use std::cell::OnceCell;
 
 /// Set in the return value when the code stopped at a back-edge poll.
-pub const POLL: u32 = 0x8000_0000;
+pub const POLL: u32 = chidori_native::tier::POLL;
 /// Taken back-edges between interrupt polls (the interpreter's cadence).
 pub const POLL_BUDGET: u64 = 256;
 
@@ -50,316 +54,301 @@ impl std::fmt::Debug for TemplateCache {
     }
 }
 
-fn slot(r: u16) -> u32 {
-    (r as usize & KWIN_MASK) as u32
-}
-
-fn arith_of(kind: ArithKind) -> Option<Arith> {
+/// The IEEE ops among the arithmetic kinds; the rest (`%`, `**`, bitwise)
+/// stay with the interpreter.
+fn bin(kind: ArithKind) -> Option<Bin> {
     match kind {
-        ArithKind::Sub => Some(Arith::Sub),
-        ArithKind::Mul => Some(Arith::Mul),
-        ArithKind::Div => Some(Arith::Div),
+        ArithKind::Sub => Some(Bin::Sub),
+        ArithKind::Mul => Some(Bin::Mul),
+        ArithKind::Div => Some(Bin::Div),
         _ => None,
     }
 }
 
-struct Emit {
-    a: Asm,
-    /// one label per kernel pc, plus one past the end
-    labels: Vec<Label>,
-    /// out-of-line `spend; jz poll; jmp target` for conditional back-edges
-    stubs: Vec<(Label, u16)>,
-    /// poll exits, one per distinct back-edge target
-    polls: Vec<(u16, Label)>,
-}
-
-impl Emit {
-    fn poll(&mut self, t: u16) -> Label {
-        if let Some(&(_, l)) = self.polls.iter().find(|(pt, _)| *pt == t) {
-            return l;
-        }
-        let l = self.a.label();
-        self.polls.push((t, l));
-        l
-    }
-
-    /// Unconditional jump from `pc` to kernel pc `t`.
-    fn jump(&mut self, pc: usize, t: u16) {
-        if t as usize <= pc {
-            let poll = self.poll(t);
-            self.a.spend();
-            self.a.jcc(Cc::E, poll);
-        }
-        self.a.jmp(self.labels[t as usize]);
-    }
-
-    /// Where a conditional branch from `pc` to `t` should jump.
-    fn dest(&mut self, pc: usize, t: u16) -> Label {
-        if t as usize <= pc {
-            let l = self.a.label();
-            self.stubs.push((l, t));
-            l
-        } else {
-            self.labels[t as usize]
-        }
-    }
-
-    /// `xmm0 = a`, `xmm1 = b` are loaded; branch to `t` when
-    /// `cmp(a, b) == if_true`, with IEEE unordered semantics (every
-    /// comparison with NaN is false except `!=`).
-    fn cond(&mut self, pc: usize, cmp: CmpOp, if_true: bool, t: u16) {
-        let d = self.dest(pc, t);
-        self.cond_to(cmp, if_true, d);
-    }
-
-    /// As [`Emit::cond`], to an explicit label.
-    fn cond_to(&mut self, cmp: CmpOp, if_true: bool, d: Label) {
-        let a = &mut self.a;
-        match cmp {
-            CmpOp::Lt | CmpOp::Le => a.cmp10(),
-            _ => a.cmp01(),
-        }
-        match (cmp, if_true) {
-            (CmpOp::Lt | CmpOp::Gt, true) => a.jcc(Cc::A, d),
-            (CmpOp::Lt | CmpOp::Gt, false) => a.jcc(Cc::Be, d),
-            (CmpOp::Le | CmpOp::Ge, true) => a.jcc(Cc::Ae, d),
-            (CmpOp::Le | CmpOp::Ge, false) => a.jcc(Cc::B, d),
-            (CmpOp::Eq | CmpOp::StrictEq, true) | (CmpOp::Ne | CmpOp::StrictNe, false) => {
-                let skip = a.label();
-                a.jcc(Cc::P, skip);
-                a.jcc(Cc::E, d);
-                a.bind(skip);
-            }
-            (CmpOp::Eq | CmpOp::StrictEq, false) | (CmpOp::Ne | CmpOp::StrictNe, true) => {
-                a.jcc(Cc::Ne, d);
-                a.jcc(Cc::P, d);
-            }
-        }
+/// The reference op a kernel op is, field for field; [`NOp::Other`] for
+/// every op the native tier leaves to the interpreter. What the native
+/// tier compiles, and what its proofs are about, is the result.
+pub fn lower(op: &KOp) -> NOp {
+    match *op {
+        KOp::Mov { dst, src } => NOp::Mov { dst, src },
+        KOp::Mov2 { d1, s1, d2, s2 } => NOp::Mov2 { d1, s1, d2, s2 },
+        KOp::Const { dst, k } => NOp::Const { dst, k },
+        KOp::Add { dst, a, b } => NOp::Bin {
+            op: Bin::Add,
+            dst,
+            a,
+            b,
+        },
+        KOp::AddK { dst, a, k } => NOp::BinK {
+            op: Bin::Add,
+            dst,
+            a,
+            k,
+        },
+        KOp::AddKBr { dst, a, k, target } => NOp::AddKBr { dst, a, k, target },
+        KOp::Arith { kind, dst, a, b } => match bin(kind) {
+            Some(op) => NOp::Bin { op, dst, a, b },
+            None => NOp::Other,
+        },
+        KOp::ArithK { kind, dst, a, k } => match bin(kind) {
+            Some(op) => NOp::BinK { op, dst, a, k },
+            None => NOp::Other,
+        },
+        KOp::ArithAdd {
+            kind,
+            dst,
+            a,
+            b,
+            d2,
+            a2,
+            b2,
+        } => match bin(kind) {
+            Some(op) => NOp::BinAdd {
+                op,
+                dst,
+                a,
+                b,
+                d2,
+                a2,
+                b2,
+            },
+            None => NOp::Other,
+        },
+        KOp::ArithKAdd {
+            kind,
+            dst,
+            a,
+            k,
+            d2,
+            a2,
+            b2,
+        } => match bin(kind) {
+            Some(op) => NOp::BinKAdd {
+                op,
+                dst,
+                a,
+                k,
+                d2,
+                a2,
+                b2,
+            },
+            None => NOp::Other,
+        },
+        KOp::Neg { dst, src } => NOp::Neg { dst, src },
+        KOp::BrFalsy { src, target } => NOp::BrFalsy { src, target },
+        KOp::BrTruthy { src, target } => NOp::BrTruthy { src, target },
+        KOp::CmpSet { cmp, dst, a, b } => NOp::CmpSet {
+            cmp: cmp.num(),
+            dst,
+            a,
+            b,
+        },
+        KOp::Br { target } => NOp::Br { target },
+        KOp::BrCmp {
+            cmp,
+            a,
+            b,
+            if_true,
+            target,
+        } => NOp::BrCmp {
+            cmp: cmp.num(),
+            a,
+            b,
+            if_true,
+            target,
+        },
+        KOp::BrCmpK {
+            cmp,
+            a,
+            k,
+            if_true,
+            target,
+        } => NOp::BrCmpK {
+            cmp: cmp.num(),
+            a,
+            k,
+            if_true,
+            target,
+        },
+        // Element access, calls, `Exit`, ...
+        _ => NOp::Other,
     }
 }
 
 /// Translate `code` and load it. `None` when nothing in it is worth
 /// running natively, a target is malformed, or the loader declines.
 pub fn compile(code: &[KOp]) -> Option<Unit> {
-    let n = code.len();
-    if n == 0 || n > u16::MAX as usize {
-        return None;
-    }
-    let in_range = |t: u16| (t as usize) < n;
-    let mut a = Asm::new();
-    let labels: Vec<Label> = (0..=n).map(|_| a.label()).collect();
-    let mut e = Emit {
-        a,
-        labels,
-        stubs: Vec::new(),
-        polls: Vec::new(),
-    };
-    // Entry dispatch: re-entry after a poll lands on a back-edge target.
-    let mut entries: Vec<u16> = Vec::new();
-    for (pc, op) in code.iter().enumerate() {
-        let t = match *op {
-            KOp::Br { target }
-            | KOp::AddKBr { target, .. }
-            | KOp::BrCmp { target, .. }
-            | KOp::BrCmpK { target, .. }
-            | KOp::BrFalsy { target, .. }
-            | KOp::BrTruthy { target, .. } => target,
-            _ => continue,
-        };
-        if !in_range(t) {
-            return None;
-        }
-        if t as usize <= pc && t != 0 && !entries.contains(&t) {
-            entries.push(t);
-        }
-    }
-    for &t in &entries {
-        e.a.cmp_entry(t as u32);
-        e.a.jcc(Cc::E, e.labels[t as usize]);
-    }
-    let mut native_ops = 0usize;
-    for (pc, op) in code.iter().enumerate() {
-        e.a.bind(e.labels[pc]);
-        native_ops += 1;
-        match *op {
-            KOp::Mov { dst, src } => {
-                e.a.load0(slot(src));
-                e.a.store0(slot(dst));
-            }
-            KOp::Mov2 { d1, s1, d2, s2 } => {
-                e.a.load0(slot(s1));
-                e.a.store0(slot(d1));
-                e.a.load0(slot(s2));
-                e.a.store0(slot(d2));
-                // skip the landing-pad copy of the second op
-                e.a.jmp(e.labels[(pc + 2).min(n)]);
-            }
-            KOp::Const { dst, k } => {
-                e.a.const0(k);
-                e.a.store0(slot(dst));
-            }
-            KOp::Add { dst, a, b } => {
-                e.a.load0(slot(a));
-                e.a.load1(slot(b));
-                e.a.arith(Arith::Add);
-                e.a.store0(slot(dst));
-            }
-            KOp::AddK { dst, a, k } => {
-                e.a.load0(slot(a));
-                e.a.const1(k);
-                e.a.arith(Arith::Add);
-                e.a.store0(slot(dst));
-            }
-            KOp::AddKBr { dst, a, k, target } => {
-                e.a.load0(slot(a));
-                e.a.const1(k);
-                e.a.arith(Arith::Add);
-                e.a.store0(slot(dst));
-                e.jump(pc, target);
-            }
-            KOp::Arith { kind, dst, a, b } if arith_of(kind).is_some() => {
-                e.a.load0(slot(a));
-                e.a.load1(slot(b));
-                e.a.arith(arith_of(kind)?);
-                e.a.store0(slot(dst));
-            }
-            KOp::ArithK { kind, dst, a, k } if arith_of(kind).is_some() => {
-                e.a.load0(slot(a));
-                e.a.const1(k);
-                e.a.arith(arith_of(kind)?);
-                e.a.store0(slot(dst));
-            }
-            KOp::ArithAdd {
-                kind,
-                dst,
-                a,
-                b,
-                d2,
-                a2,
-                b2,
-            } if arith_of(kind).is_some() => {
-                e.a.load0(slot(a));
-                e.a.load1(slot(b));
-                e.a.arith(arith_of(kind)?);
-                e.a.store0(slot(dst));
-                e.a.load0(slot(a2));
-                e.a.load1(slot(b2));
-                e.a.arith(Arith::Add);
-                e.a.store0(slot(d2));
-                e.a.jmp(e.labels[(pc + 2).min(n)]);
-            }
-            KOp::ArithKAdd {
-                kind,
-                dst,
-                a,
-                k,
-                d2,
-                a2,
-                b2,
-            } if arith_of(kind).is_some() => {
-                e.a.load0(slot(a));
-                e.a.const1(k);
-                e.a.arith(arith_of(kind)?);
-                e.a.store0(slot(dst));
-                e.a.load0(slot(a2));
-                e.a.load1(slot(b2));
-                e.a.arith(Arith::Add);
-                e.a.store0(slot(d2));
-                e.a.jmp(e.labels[(pc + 2).min(n)]);
-            }
-            // `-x` as `x * -1`: exact for every input, signed zeros and
-            // infinities included.
-            KOp::Neg { dst, src } => {
-                e.a.load0(slot(src));
-                e.a.const1(-1.0);
-                e.a.arith(Arith::Mul);
-                e.a.store0(slot(dst));
-            }
-            // Truthiness is `x != 0 && !NaN`: after comparing with zero,
-            // "equal or unordered" is exactly ZF.
-            KOp::BrFalsy { src, target } => {
-                e.a.load0(slot(src));
-                e.a.const1(0.0);
-                e.a.cmp01();
-                let d = e.dest(pc, target);
-                e.a.jcc(Cc::E, d);
-            }
-            KOp::BrTruthy { src, target } => {
-                e.a.load0(slot(src));
-                e.a.const1(0.0);
-                e.a.cmp01();
-                let d = e.dest(pc, target);
-                e.a.jcc(Cc::Ne, d);
-            }
-            // A comparison materialized as 1.0 / 0.0.
-            KOp::CmpSet { cmp, dst, a, b } => {
-                let (yes, end) = (e.a.label(), e.a.label());
-                e.a.load0(slot(a));
-                e.a.load1(slot(b));
-                e.cond_to(cmp, true, yes);
-                e.a.const0(0.0);
-                e.a.store0(slot(dst));
-                e.a.jmp(end);
-                e.a.bind(yes);
-                e.a.const0(1.0);
-                e.a.store0(slot(dst));
-                e.a.bind(end);
-            }
-            KOp::Br { target } => e.jump(pc, target),
-            KOp::BrCmp {
-                cmp,
-                a,
-                b,
-                if_true,
-                target,
-            } => {
-                e.a.load0(slot(a));
-                e.a.load1(slot(b));
-                e.cond(pc, cmp, if_true, target);
-            }
-            KOp::BrCmpK {
-                cmp,
-                a,
-                k,
-                if_true,
-                target,
-            } => {
-                e.a.load0(slot(a));
-                e.a.const1(k);
-                e.cond(pc, cmp, if_true, target);
-            }
-            // Everything else — element access, calls, `Exit` — hands
-            // control back to the kernel interpreter at this op.
-            _ => {
-                native_ops -= 1;
-                e.a.ret_imm(pc as u32);
-            }
-        }
-    }
-    if native_ops == 0 {
-        return None;
-    }
-    // Falling past the last op reports pc == len, exactly where the
-    // interpreter loop would be.
-    e.a.bind(e.labels[n]);
-    e.a.ret_imm(n as u32);
-    for (l, t) in std::mem::take(&mut e.stubs) {
-        let poll = e.poll(t);
-        e.a.bind(l);
-        e.a.spend();
-        e.a.jcc(Cc::E, poll);
-        e.a.jmp(e.labels[t as usize]);
-    }
-    for (t, l) in std::mem::take(&mut e.polls) {
-        e.a.bind(l);
-        e.a.ret_imm(POLL | t as u32);
-    }
-    Unit::new(&e.a.finish()?, KWIN)
+    let ops: Vec<NOp> = code.iter().map(lower).collect();
+    chidori_native::tier::compile(&ops)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::bytecode::{CmpOp, KWIN};
+    use crate::exec::{exec_fn_kernel_code, FnKernelOut};
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn reg(&mut self) -> u16 {
+            self.below(6) as u16
+        }
+        fn f64(&mut self) -> f64 {
+            match self.below(8) {
+                0 => f64::NAN,
+                1 => f64::INFINITY,
+                2 => -0.0,
+                3 => 0.0,
+                4 => f64::from_bits(self.next()),
+                _ => (self.below(41) as f64 - 20.0) / 4.0,
+            }
+        }
+        fn kind(&mut self) -> ArithKind {
+            [ArithKind::Sub, ArithKind::Mul, ArithKind::Div][self.below(3) as usize]
+        }
+        fn cmp(&mut self) -> CmpOp {
+            [
+                CmpOp::Eq,
+                CmpOp::Ne,
+                CmpOp::StrictEq,
+                CmpOp::StrictNe,
+                CmpOp::Lt,
+                CmpOp::Gt,
+                CmpOp::Le,
+                CmpOp::Ge,
+            ][self.below(8) as usize]
+        }
+    }
+
+    /// A random op the native tier implements, at `pc` of `n`, branching
+    /// forward only (so every program ends).
+    fn random_op(rng: &mut Rng, pc: usize, n: usize) -> KOp {
+        let t = (pc + 1 + rng.below((n - pc - 1) as u64) as usize) as u16;
+        let fused_ok = pc + 2 < n;
+        let (dst, a, b, k) = (rng.reg(), rng.reg(), rng.reg(), rng.f64());
+        let (d2, a2, b2) = (rng.reg(), rng.reg(), rng.reg());
+        match rng.below(if fused_ok { 18 } else { 14 }) {
+            0 => KOp::Mov { dst, src: a },
+            1 => KOp::Const { dst, k },
+            2 => KOp::Add { dst, a, b },
+            3 => KOp::AddK { dst, a, k },
+            4 => KOp::Arith {
+                kind: rng.kind(),
+                dst,
+                a,
+                b,
+            },
+            5 => KOp::ArithK {
+                kind: rng.kind(),
+                dst,
+                a,
+                k,
+            },
+            6 => KOp::Neg { dst, src: a },
+            7 => KOp::BrFalsy { src: a, target: t },
+            8 => KOp::BrTruthy { src: a, target: t },
+            9 => KOp::CmpSet {
+                cmp: rng.cmp(),
+                dst,
+                a,
+                b,
+            },
+            10 => KOp::Br { target: t },
+            11 => KOp::BrCmp {
+                cmp: rng.cmp(),
+                a,
+                b,
+                if_true: rng.below(2) == 0,
+                target: t,
+            },
+            12 => KOp::BrCmpK {
+                cmp: rng.cmp(),
+                a,
+                k,
+                if_true: rng.below(2) == 0,
+                target: t,
+            },
+            13 => KOp::AddKBr {
+                dst,
+                a,
+                k,
+                target: t,
+            },
+            14 => KOp::Mov2 {
+                d1: dst,
+                s1: a,
+                d2,
+                s2: b2,
+            },
+            15 => KOp::ArithAdd {
+                kind: rng.kind(),
+                dst,
+                a,
+                b,
+                d2,
+                a2,
+                b2,
+            },
+            16 => KOp::ArithKAdd {
+                kind: rng.kind(),
+                dst,
+                a,
+                k,
+                d2,
+                a2,
+                b2,
+            },
+            _ => KOp::Neg { dst: d2, src: b2 },
+        }
+    }
+
+    /// The reference ops are a twin of the interpreter's register routing
+    /// (the arithmetic and comparisons themselves are shared). Pin the
+    /// twin: on random programs of every op the tier implements, the
+    /// kernel interpreter and [`chidori_kspec::run`] over [`lower`]ed ops
+    /// leave the same window. Together with the proofs in
+    /// `chidori-native`, the native tier's result is the interpreter's.
+    #[test]
+    fn lowered_ops_run_as_the_interpreter_runs_them() {
+        let mut rng = Rng(0x9E37_79B9_7F4A_7C15);
+        for _ in 0..20_000 {
+            let n = 2 + rng.below(12) as usize;
+            let mut code: Vec<KOp> = (0..n - 1).map(|pc| random_op(&mut rng, pc, n)).collect();
+            code.push(KOp::Ret {
+                src: rng.reg(),
+                boolean: false,
+            });
+            let mut w0 = [0.0; KWIN];
+            for x in w0.iter_mut().take(6) {
+                *x = rng.f64();
+            }
+            let mut wi = w0;
+            let mut poll = 0;
+            let ret = exec_fn_kernel_code(&code, &mut wi, &None, &mut poll);
+            assert!(matches!(ret, FnKernelOut::Ret(_)), "{code:?}");
+            let lowered: Vec<NOp> = code.iter().map(lower).collect();
+            let mut ws = w0;
+            let mut budget = u64::MAX;
+            let exit = chidori_kspec::run(&lowered, &mut ws, 0, &mut budget, 1000);
+            assert_eq!(exit, chidori_kspec::Exit::Done(n - 1), "{code:?}");
+            for (x, y) in wi.iter().zip(&ws) {
+                assert!(
+                    chidori_kspec::same(*x, *y),
+                    "{code:?}\n start {w0:?}\n interpreter {wi:?}\n reference {ws:?}"
+                );
+            }
+        }
+    }
 
     /// The tier falls back silently when the checker declines, so a checker
     /// rule that rejected the emitter's own loop shape would only show up as

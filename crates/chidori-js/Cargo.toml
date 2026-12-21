@@ -68,6 +68,9 @@ native = ["dep:chidori-native"]
 # closure is one allocation, not two. Already in the tree through oxc.
 smallvec = { version = "1", features = ["union"] }
 chidori-native = { path = "../chidori-native", version = "0.5.0", optional = true }
+# Reference semantics of the kernel register ops: the interpreter calls it,
+# and the native tier is proved against it. Safe, no_std, no dependencies.
+chidori-kspec = { path = "../chidori-kspec", version = "0.5.0" }
 # Front end only: we consume the oxc AST and write no lexer/parser of our own.
 # Parser + semantic analysis — deliberately NO `transformer` / `codegen`:
 # TypeScript and JSX are compiled straight from their AST to bytecode

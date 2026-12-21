@@ -1,6 +1,7 @@
 //! Differential fuzzing of the checker and loader (design phase 3b).
 //!
-//! An independent emulator of the template set (`x86_common`) — its own
+//! An independent emulator of the template set (`chidori_native::emu`, via
+//! `x86_common`) — its own
 //! decoder, written without reference to `check.rs` — runs every program
 //! the checker accepts and must agree with the real machine code on the
 //! final register window and the returned value. The emulator bounds-checks every window access

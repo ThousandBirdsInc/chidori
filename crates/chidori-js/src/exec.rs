@@ -8,6 +8,7 @@ use std::rc::Rc;
 use crate::bytecode::{CmpOp, Const, FuncKind, KOp, Op, UpvalueSource, KWIN, KWIN_MASK};
 use crate::value::*;
 use crate::vm::*;
+use chidori_kspec as kspec;
 
 /// The outcome of a [`crate::reg::ROp::Switch`] for `v`: the arm of the
 /// first case constant strictly equal to it, or the default. Only a number
@@ -1586,10 +1587,10 @@ impl Vm {
                 KOp::Const { dst, k } => w[dst as usize & KWIN_MASK] = k,
                 KOp::Add { dst, a, b } => {
                     w[dst as usize & KWIN_MASK] =
-                        w[a as usize & KWIN_MASK] + w[b as usize & KWIN_MASK]
+                        kspec::add(w[a as usize & KWIN_MASK], w[b as usize & KWIN_MASK])
                 }
                 KOp::AddK { dst, a, k } => {
-                    w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k
+                    w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k)
                 }
                 KOp::Arith { kind, dst, a, b } => {
                     w[dst as usize & KWIN_MASK] =
@@ -1599,7 +1600,9 @@ impl Vm {
                     w[dst as usize & KWIN_MASK] =
                         number_arith_raw(w[a as usize & KWIN_MASK], k, kind)
                 }
-                KOp::Neg { dst, src } => w[dst as usize & KWIN_MASK] = -w[src as usize & KWIN_MASK],
+                KOp::Neg { dst, src } => {
+                    w[dst as usize & KWIN_MASK] = kspec::neg(w[src as usize & KWIN_MASK])
+                }
                 KOp::BitNot { dst, src } => {
                     w[dst as usize & KWIN_MASK] =
                         !crate::vm::to_int32(w[src as usize & KWIN_MASK]) as f64
@@ -1705,12 +1708,11 @@ impl Vm {
                     }
                 }
                 KOp::CmpSet { cmp, dst, a, b } => {
-                    w[dst as usize & KWIN_MASK] =
-                        if knum_cmp(cmp, w[a as usize & KWIN_MASK], w[b as usize & KWIN_MASK]) {
-                            1.0
-                        } else {
-                            0.0
-                        }
+                    w[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
+                        cmp,
+                        w[a as usize & KWIN_MASK],
+                        w[b as usize & KWIN_MASK],
+                    ))
                 }
                 KOp::BoolNot { dst, src } => {
                     w[dst as usize & KWIN_MASK] = if knum_truthy(w[src as usize & KWIN_MASK]) {
@@ -1763,11 +1765,11 @@ impl Vm {
                         kind,
                     );
                     w[d2 as usize & KWIN_MASK] =
-                        w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
+                        kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
                     pc += 1;
                 }
                 KOp::AddKBr { dst, a, k, target } => {
-                    w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k;
+                    w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k);
                     branch!(target)
                 }
                 KOp::ArithKAdd {
@@ -1782,7 +1784,7 @@ impl Vm {
                     w[dst as usize & KWIN_MASK] =
                         number_arith_raw(w[a as usize & KWIN_MASK], k, kind);
                     w[d2 as usize & KWIN_MASK] =
-                        w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
+                        kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
                     pc += 1;
                 }
                 // Fused `i < a.length` header test: LoadLen's semantics (and
@@ -1824,7 +1826,7 @@ impl Vm {
                         None => branch!(bail),
                     }
                     w[d2 as usize & KWIN_MASK] =
-                        w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
+                        kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
                     pc += 1;
                 }
                 // Fused `a[i] <op> …` (the dot-product second load feeding
@@ -2328,10 +2330,10 @@ impl Vm {
                         KOp::Const { dst, k } => w[dst as usize & KWIN_MASK] = k,
                         KOp::Add { dst, a, b } => {
                             w[dst as usize & KWIN_MASK] =
-                                w[a as usize & KWIN_MASK] + w[b as usize & KWIN_MASK]
+                                kspec::add(w[a as usize & KWIN_MASK], w[b as usize & KWIN_MASK])
                         }
                         KOp::AddK { dst, a, k } => {
-                            w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k
+                            w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k)
                         }
                         KOp::Arith { kind, dst, a, b } => {
                             w[dst as usize & KWIN_MASK] = number_arith_raw(
@@ -2345,7 +2347,7 @@ impl Vm {
                                 number_arith_raw(w[a as usize & KWIN_MASK], k, kind)
                         }
                         KOp::Neg { dst, src } => {
-                            w[dst as usize & KWIN_MASK] = -w[src as usize & KWIN_MASK]
+                            w[dst as usize & KWIN_MASK] = kspec::neg(w[src as usize & KWIN_MASK])
                         }
                         KOp::BitNot { dst, src } => {
                             w[dst as usize & KWIN_MASK] =
@@ -2387,15 +2389,11 @@ impl Vm {
                             }
                         }
                         KOp::CmpSet { cmp, dst, a, b } => {
-                            w[dst as usize & KWIN_MASK] = if knum_cmp(
+                            w[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
                                 cmp,
                                 w[a as usize & KWIN_MASK],
                                 w[b as usize & KWIN_MASK],
-                            ) {
-                                1.0
-                            } else {
-                                0.0
-                            }
+                            ))
                         }
                         KOp::BoolNot { dst, src } => {
                             w[dst as usize & KWIN_MASK] =
@@ -2432,11 +2430,11 @@ impl Vm {
                                 kind,
                             );
                             w[d2 as usize & KWIN_MASK] =
-                                w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
+                                kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
                             pc += 1;
                         }
                         KOp::AddKBr { dst, a, k, target } => {
-                            w[dst as usize & KWIN_MASK] = w[a as usize & KWIN_MASK] + k;
+                            w[dst as usize & KWIN_MASK] = kspec::add(w[a as usize & KWIN_MASK], k);
                             branch!(target)
                         }
                         KOp::ArithKAdd {
@@ -2451,7 +2449,7 @@ impl Vm {
                             w[dst as usize & KWIN_MASK] =
                                 number_arith_raw(w[a as usize & KWIN_MASK], k, kind);
                             w[d2 as usize & KWIN_MASK] =
-                                w[a2 as usize & KWIN_MASK] + w[b2 as usize & KWIN_MASK];
+                                kspec::add(w[a2 as usize & KWIN_MASK], w[b2 as usize & KWIN_MASK]);
                             pc += 1;
                         }
                         KOp::SelfCall {
@@ -11833,7 +11831,7 @@ fn callee_cell_writes_alias(
 /// kernels are pure (registers only; cell flushes happen after the executor
 /// returns), so a caller with a generic path re-runs there, and one without
 /// throws a catchable internal error. Never a process abort.
-enum FnKernelOut {
+pub(crate) enum FnKernelOut {
     Ret(Value),
     Interrupted,
     BadOp,
@@ -11845,7 +11843,7 @@ enum FnKernelOut {
 /// entry and the prepared-callback path ([`Vm::exec_prepared_kernel`]).
 /// Returns `Interrupted` when the cooperative interrupt flag latched on a
 /// back-edge poll — the caller owns the budget-zeroing unwind.
-fn exec_fn_kernel_code(
+pub(crate) fn exec_fn_kernel_code(
     code: &[KOp],
     regs: &mut [f64; KWIN],
     interrupt: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
@@ -11877,10 +11875,10 @@ fn exec_fn_kernel_code(
             KOp::Const { dst, k } => regs[dst as usize & KWIN_MASK] = k,
             KOp::Add { dst, a, b } => {
                 regs[dst as usize & KWIN_MASK] =
-                    regs[a as usize & KWIN_MASK] + regs[b as usize & KWIN_MASK]
+                    kspec::add(regs[a as usize & KWIN_MASK], regs[b as usize & KWIN_MASK])
             }
             KOp::AddK { dst, a, k } => {
-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k
+                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k)
             }
             KOp::Arith { kind, dst, a, b } => {
                 regs[dst as usize & KWIN_MASK] = number_arith_raw(
@@ -11894,7 +11892,7 @@ fn exec_fn_kernel_code(
                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind)
             }
             KOp::Neg { dst, src } => {
-                regs[dst as usize & KWIN_MASK] = -regs[src as usize & KWIN_MASK]
+                regs[dst as usize & KWIN_MASK] = kspec::neg(regs[src as usize & KWIN_MASK])
             }
             KOp::BitNot { dst, src } => {
                 regs[dst as usize & KWIN_MASK] =
@@ -11939,15 +11937,11 @@ fn exec_fn_kernel_code(
                 }
             }
             KOp::CmpSet { cmp, dst, a, b } => {
-                regs[dst as usize & KWIN_MASK] = if knum_cmp(
+                regs[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
                     cmp,
                     regs[a as usize & KWIN_MASK],
                     regs[b as usize & KWIN_MASK],
-                ) {
-                    1.0
-                } else {
-                    0.0
-                }
+                ))
             }
             KOp::BoolNot { dst, src } => {
                 regs[dst as usize & KWIN_MASK] = if knum_truthy(regs[src as usize & KWIN_MASK]) {
@@ -11988,11 +11982,11 @@ fn exec_fn_kernel_code(
                     kind,
                 );
                 regs[d2 as usize & KWIN_MASK] =
-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
+                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
                 pc += 1;
             }
             KOp::AddKBr { dst, a, k, target } => {
-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k;
+                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k);
                 branch!(target)
             }
             KOp::ArithKAdd {
@@ -12007,7 +12001,7 @@ fn exec_fn_kernel_code(
                 regs[dst as usize & KWIN_MASK] =
                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind);
                 regs[d2 as usize & KWIN_MASK] =
-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
+                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
                 pc += 1;
             }
             KOp::Ret { src, boolean } => {
@@ -12087,10 +12081,10 @@ fn run_callee_window(
             KOp::Const { dst, k } => regs[dst as usize & KWIN_MASK] = k,
             KOp::Add { dst, a, b } => {
                 regs[dst as usize & KWIN_MASK] =
-                    regs[a as usize & KWIN_MASK] + regs[b as usize & KWIN_MASK]
+                    kspec::add(regs[a as usize & KWIN_MASK], regs[b as usize & KWIN_MASK])
             }
             KOp::AddK { dst, a, k } => {
-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k
+                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k)
             }
             KOp::Arith { kind, dst, a, b } => {
                 regs[dst as usize & KWIN_MASK] = number_arith_raw(
@@ -12104,7 +12098,7 @@ fn run_callee_window(
                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind)
             }
             KOp::Neg { dst, src } => {
-                regs[dst as usize & KWIN_MASK] = -regs[src as usize & KWIN_MASK]
+                regs[dst as usize & KWIN_MASK] = kspec::neg(regs[src as usize & KWIN_MASK])
             }
             KOp::BitNot { dst, src } => {
                 regs[dst as usize & KWIN_MASK] =
@@ -12149,15 +12143,11 @@ fn run_callee_window(
                 }
             }
             KOp::CmpSet { cmp, dst, a, b } => {
-                regs[dst as usize & KWIN_MASK] = if knum_cmp(
+                regs[dst as usize & KWIN_MASK] = kspec::flag(knum_cmp(
                     cmp,
                     regs[a as usize & KWIN_MASK],
                     regs[b as usize & KWIN_MASK],
-                ) {
-                    1.0
-                } else {
-                    0.0
-                }
+                ))
             }
             KOp::BoolNot { dst, src } => {
                 regs[dst as usize & KWIN_MASK] = if knum_truthy(regs[src as usize & KWIN_MASK]) {
@@ -12196,11 +12186,11 @@ fn run_callee_window(
                     kind,
                 );
                 regs[d2 as usize & KWIN_MASK] =
-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
+                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
                 pc += 1;
             }
             KOp::AddKBr { dst, a, k, target } => {
-                regs[dst as usize & KWIN_MASK] = regs[a as usize & KWIN_MASK] + k;
+                regs[dst as usize & KWIN_MASK] = kspec::add(regs[a as usize & KWIN_MASK], k);
                 branch!(target)
             }
             KOp::ArithKAdd {
@@ -12215,7 +12205,7 @@ fn run_callee_window(
                 regs[dst as usize & KWIN_MASK] =
                     number_arith_raw(regs[a as usize & KWIN_MASK], k, kind);
                 regs[d2 as usize & KWIN_MASK] =
-                    regs[a2 as usize & KWIN_MASK] + regs[b2 as usize & KWIN_MASK];
+                    kspec::add(regs[a2 as usize & KWIN_MASK], regs[b2 as usize & KWIN_MASK]);
                 pc += 1;
             }
             KOp::Ret { src, boolean: _ } => {
@@ -12251,20 +12241,13 @@ fn run_callee_window(
 /// comparisons are false on NaN, and `==` gives NaN != NaN, +0 == -0.
 #[inline]
 fn knum_cmp(cmp: CmpOp, a: f64, b: f64) -> bool {
-    match cmp {
-        CmpOp::Eq | CmpOp::StrictEq => a == b,
-        CmpOp::Ne | CmpOp::StrictNe => a != b,
-        CmpOp::Lt => a < b,
-        CmpOp::Gt => a > b,
-        CmpOp::Le => a <= b,
-        CmpOp::Ge => a >= b,
-    }
+    kspec::cmp(cmp.num(), a, b)
 }
 
 /// ToBoolean restricted to `Number`: false for `0`, `-0`, and NaN.
 #[inline]
 fn knum_truthy(x: f64) -> bool {
-    x != 0.0 && !x.is_nan()
+    kspec::truthy(x)
 }
 
 /// Kernel Math dispatch — every arm is the SAME core its builtin uses, so a
@@ -12471,9 +12454,9 @@ fn number_arith(x: f64, y: f64, kind: ArithKind) -> Value {
 pub(crate) fn number_arith_raw(x: f64, y: f64, kind: ArithKind) -> f64 {
     use crate::vm::{to_int32, to_uint32};
     match kind {
-        ArithKind::Sub => x - y,
-        ArithKind::Mul => x * y,
-        ArithKind::Div => x / y,
+        ArithKind::Sub => kspec::sub(x, y),
+        ArithKind::Mul => kspec::mul(x, y),
+        ArithKind::Div => kspec::div(x, y),
         ArithKind::Mod => js_mod(x, y),
         // `**` shares Math.pow's spec special cases (pow(±1, ±Inf) is NaN,
         // pow(x, ±0) is 1 even for NaN x), which `f64::powf` does not honor.

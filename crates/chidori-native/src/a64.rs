@@ -17,6 +17,7 @@
 
 use crate::asm::{Arith, Cc, Label};
 use crate::check::{certified_unit, certify, control_flow, Buf, CheckError, Kind, Mark};
+use crate::store::{Slots, Store};
 
 const LDR_D0: u32 = 0xFD40_0000; // ldr d0, [x0, #imm12*8]
 const LDR_D1: u32 = 0xFD40_0001;
@@ -52,8 +53,9 @@ const LT: u32 = 0xB; // less, or unordered
 const GT: u32 = 0xC; // greater, ordered
 const LE: u32 = 0xD; // less or equal, or unordered
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Default)]
 enum Fix {
+    #[default]
     Cond,
     Uncond,
 }
@@ -62,9 +64,16 @@ enum Fix {
 /// condition code, as the x86-64 [`crate::asm::Asm`].
 #[derive(Default, Debug)]
 pub struct Asm {
-    words: Vec<u32>,
-    labels: Vec<Option<u32>>,
-    fixups: Vec<(usize, Label, Fix)>,
+    /// Each word without its operand field (the part labels patch).
+    words: Store<u32>,
+    /// Each word's operand field (a register slot or a constant's 16
+    /// bits), and the mask of the bits it may occupy; `(0, 0)` for
+    /// words with none. The word is `words[i] | field`. Kept apart so
+    /// that the bytes outside a field are plain constants to the model
+    /// checker in `crate::tier`'s proofs when the field is symbolic.
+    fields: Store<(u32, u32)>,
+    labels: Store<Option<u32>>,
+    fixups: Store<(usize, Label, Fix)>,
     /// The flags were last set by an integer template (`spend`,
     /// `cmp_entry`), not by a float compare.
     int_flags: bool,
@@ -83,12 +92,30 @@ impl Asm {
     }
 
     pub fn bind(&mut self, l: Label) {
-        self.labels[l.0 as usize] = Some(self.words.len() as u32);
+        self.labels
+            .set_at(l.0 as usize, Some(self.words.len() as u32));
+    }
+
+    /// Byte offset `l` is bound to, if it is bound.
+    pub fn offset(&self, l: Label) -> Option<usize> {
+        self.labels.at(l.0 as usize).map(|o| o as usize * 4)
+    }
+
+    /// Append a word with no operand field.
+    fn word(&mut self, w: u32) {
+        self.words.push(w);
+        self.fields.push((0, 0));
+    }
+
+    /// Append `base | field`, with `field` confined to `mask`.
+    fn word_with(&mut self, base: u32, field: u32, mask: u32) {
+        self.words.push(base);
+        self.fields.push((field & mask, mask));
     }
 
     fn slot(&mut self, base: u32, slot: u32) {
         self.overflow |= slot > 0xFFF;
-        self.words.push(base | (slot & 0xFFF) << 10);
+        self.word_with(base, (slot & 0xFFF) << 10, 0xFFF << 10);
     }
 
     /// `ldr d0, [x0, #slot*8]`
@@ -108,7 +135,7 @@ impl Asm {
 
     /// `d0 = d0 <op> d1`
     pub fn arith(&mut self, op: Arith) {
-        self.words.push(match op {
+        self.word(match op {
             Arith::Add => FADD,
             Arith::Sub => FSUB,
             Arith::Mul => FMUL,
@@ -121,9 +148,9 @@ impl Asm {
         for hw in 0..4u32 {
             let imm = (bits >> (16 * hw)) as u32 & 0xFFFF;
             let base = if hw == 0 { MOVZ_X9 } else { MOVK_X9 };
-            self.words.push(base | hw << 21 | imm << 5);
+            self.word_with(base | hw << 21, imm << 5, 0xFFFF << 5);
         }
-        self.words.push(fmov);
+        self.word(fmov);
     }
 
     /// `d0 = k`
@@ -138,19 +165,19 @@ impl Asm {
 
     /// `fcmp d0, d1`
     pub fn cmp01(&mut self) {
-        self.words.push(FCMP_01);
+        self.word(FCMP_01);
         self.int_flags = false;
     }
 
     /// `fcmp d1, d0`
     pub fn cmp10(&mut self) {
-        self.words.push(FCMP_10);
+        self.word(FCMP_10);
         self.int_flags = false;
     }
 
     fn b_cond(&mut self, cond: u32, l: Label) {
         self.fixups.push((self.words.len(), l, Fix::Cond));
-        self.words.push(B_COND | cond);
+        self.word(B_COND | cond);
     }
 
     /// Conditional jump with the x86 meaning of `cc`: after a float
@@ -179,7 +206,7 @@ impl Asm {
             }
             Cc::Ne => {
                 // b.vs over the next word; b.ne l
-                self.words.push(B_COND | 2 << 5 | VS);
+                self.word(B_COND | 2 << 5 | VS);
                 self.b_cond(NE, l);
             }
         }
@@ -188,47 +215,73 @@ impl Asm {
     /// `b l`
     pub fn jmp(&mut self, l: Label) {
         self.fixups.push((self.words.len(), l, Fix::Uncond));
-        self.words.push(B);
+        self.word(B);
     }
 
     /// `subs x1, x1, #1` — spend one unit of poll budget.
     pub fn spend(&mut self) {
-        self.words.push(SUBS_X1_1);
+        self.word(SUBS_X1_1);
         self.int_flags = true;
     }
 
     /// `movz w0, #lo; movk w0, #hi, lsl #16; ret`
     pub fn ret_imm(&mut self, v: u32) {
-        self.words.push(MOVZ_W0 | (v & 0xFFFF) << 5);
-        self.words.push(MOVK_W0_16 | (v >> 16) << 5);
-        self.words.push(RET);
+        self.word(MOVZ_W0 | (v & 0xFFFF) << 5);
+        self.word(MOVK_W0_16 | (v >> 16) << 5);
+        self.word(RET);
     }
 
     /// `cmp w2, #v` — entry selector test (`v` below 4096).
     pub fn cmp_entry(&mut self, v: u32) {
         self.overflow |= v > 0xFFF;
-        self.words.push(CMP_W2 | (v & 0xFFF) << 10);
+        self.word(CMP_W2 | (v & 0xFFF) << 10);
         self.int_flags = true;
     }
 
     /// Resolve labels. `None` if a used label was never bound or a value
     /// did not fit its field.
-    pub fn finish(mut self) -> Option<Vec<u8>> {
-        if self.overflow {
-            return None;
-        }
-        for &(at, l, fix) in &self.fixups {
-            let rel = self.labels[l.0 as usize]? as i64 - at as i64;
+    pub fn finish(mut self) -> Option<Store<u8>> {
+        self.link().then(|| self.into_code())
+    }
+
+    /// Resolve labels in place; `false` if a used label was never bound
+    /// or a value did not fit its field. (See `crate::asm::Asm::link`.)
+    pub fn link(&mut self) -> bool {
+        // An operand that did not fit fails the link, but only after the
+        // jumps are patched: whether a symbolic operand fits must not
+        // change the bytes the model checker sees (`crate::tier`).
+        let fits = !self.overflow;
+        for k in 0..self.fixups.len() {
+            let (at, l, fix) = self.fixups.at(k);
+            let Some(target) = self.labels.at(l.0 as usize) else {
+                return false;
+            };
+            let rel = target as i64 - at as i64;
             let (bits, shift) = match fix {
                 Fix::Cond => (19, 5),
                 Fix::Uncond => (26, 0),
             };
             if rel < -(1 << (bits - 1)) || rel >= 1 << (bits - 1) {
-                return None;
+                return false;
             }
-            self.words[at] |= (rel as u32 & ((1 << bits) - 1)) << shift;
+            let w = self.words.at(at) | (rel as u32 & ((1 << bits) - 1)) << shift;
+            self.words.set_at(at, w);
         }
-        Some(self.words.iter().flat_map(|w| w.to_le_bytes()).collect())
+        fits
+    }
+
+    /// The code as bytes, after [`Asm::link`].
+    pub fn into_code(self) -> Store<u8> {
+        let mut out = Store::new();
+        for k in 0..self.words.len() {
+            let (w, (f, m)) = (self.words.at(k), self.fields.at(k));
+            for i in 0..4 {
+                // `f & m == f`: masking again changes nothing, but tells
+                // the model checker which bytes `f` cannot touch.
+                out.push((w >> (8 * i)) as u8 | (f >> (8 * i)) as u8 & (m >> (8 * i)) as u8);
+            }
+        }
+        out
     }
 }
 

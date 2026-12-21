@@ -1,7 +1,7 @@
 //! A third, independent oracle for x86-64: a formal model of the processor.
 //!
 //! `tests/fuzz.rs` compares checker-accepted code run natively with our own
-//! emulator (`x86_common`). Both of those could share a misreading of an
+//! emulator (`chidori_native::emu`, via `x86_common`). Both of those could share a misreading of an
 //! instruction; this file adds a model of x86-64 that we did not write: the
 //! executable x86 semantics from Anthropic's Rattle research repository
 //! (`x86-model`, Lean 4, Apache-2.0), whose `x86-run` runner executes a

@@ -1,0 +1,11 @@
+[package]
+name = "chidori-kspec"
+version = "0.5.0"
+edition = "2021"
+rust-version = "1.95"
+license = "Apache-2.0"
+repository.workspace = true
+description = "Reference semantics of chidori-js kernel register ops: the code the kernel interpreter runs, and the specification the template native tier is proved against."
+
+[lints]
+workspace = true

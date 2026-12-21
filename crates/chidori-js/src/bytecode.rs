@@ -841,6 +841,22 @@ pub enum CmpOp {
 }
 
 impl CmpOp {
+    /// The comparison on numbers, as the kernel reference semantics
+    /// (`chidori_kspec`) names it. The kernel interpreter compares through
+    /// this (`exec::knum_cmp`) and the native tier lowers through it, so
+    /// the mapping is shared, not twinned.
+    #[inline(always)]
+    pub fn num(self) -> chidori_kspec::Cmp {
+        use chidori_kspec::Cmp;
+        match self {
+            CmpOp::Eq | CmpOp::StrictEq => Cmp::Eq,
+            CmpOp::Ne | CmpOp::StrictNe => Cmp::Ne,
+            CmpOp::Lt => Cmp::Lt,
+            CmpOp::Gt => Cmp::Gt,
+            CmpOp::Le => Cmp::Le,
+            CmpOp::Ge => Cmp::Ge,
+        }
+    }
     /// One of `==`, `!=`, `===`, `!==`.
     #[inline(always)]
     pub fn is_equality(self) -> bool {
@@ -1545,10 +1561,11 @@ pub enum Op {
 /// the compiler, eliminating the per-access bounds check (measured at 12–17%
 /// of kernel-owned workloads) with zero `unsafe`. Translation guarantees every
 /// register index is `< n_regs ≤ KWIN`, so the mask never changes a valid
-/// index; it only removes the panic branch.
-pub const KWIN: usize = 32;
+/// index; it only removes the panic branch. The reference semantics of the
+/// kernel ops (`chidori_kspec`) owns the constant.
+pub const KWIN: usize = chidori_kspec::KWIN;
 /// `KWIN - 1`, the index mask (KWIN is a power of two).
-pub const KWIN_MASK: usize = KWIN - 1;
+pub const KWIN_MASK: usize = chidori_kspec::KWIN_MASK;
 
 /// The kernel register machine's instruction set: unboxed `f64` registers, no
 /// operand stack, no heap values. Produced by `kernel.rs` from an eligible

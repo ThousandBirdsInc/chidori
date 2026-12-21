@@ -435,6 +435,7 @@ name = "chidori-js"
 version = "0.5.0"
 dependencies = [
  "bincode",
+ "chidori-kspec",
  "chidori-native",
  "cranelift-codegen",
  "cranelift-frontend",
@@ -462,9 +463,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "chidori-kspec"
+version = "0.5.0"
+
+[[package]]
 name = "chidori-native"
 version = "0.5.0"
 dependencies = [
+ "chidori-kspec",
  "libc",
 ]
 

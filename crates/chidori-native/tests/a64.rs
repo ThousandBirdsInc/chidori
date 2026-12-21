@@ -8,7 +8,7 @@
 //! random program built by both emitters gives the same window and return
 //! value: x86-64 run natively, arm64 run in the emulator.
 
-use chidori_native::a64;
+use chidori_native::{a64, emu};
 use chidori_native::{Arith, Cc, Label};
 
 #[derive(Clone)]
@@ -49,186 +49,15 @@ enum Outcome {
     Fault(&'static str),
 }
 
-fn sext(v: u32, bits: u32) -> i64 {
-    ((v as i64) << (64 - bits)) >> (64 - bits)
-}
-
-/// Emulate A64 `code` one word at a time. `x0` is modelled as "still the
-/// window pointer or not"; any access through it once destroyed is a fault.
-fn emulate(code: &[u8], w: &mut [f64], entry: u32, budget: u64) -> Outcome {
-    if !code.len().is_multiple_of(4) {
-        return Outcome::Fault("not whole words");
+/// Run `code` from offset 0 in the crate's emulator (`chidori_native::emu`).
+fn emulate(code: &[u8], w: &mut [f64], entry: u32, mut budget: u64) -> Outcome {
+    match emu::a64(code, w, &mut budget, emu::Start::whole(entry)) {
+        emu::Outcome::Ret(v) => Outcome::Ret(v),
+        emu::Outcome::Undefined => Outcome::Undefined,
+        emu::Outcome::Fault(why) => Outcome::Fault(why),
+        emu::Outcome::Stop(_) => unreachable!("no stop offsets"),
+        emu::Outcome::OutOfSteps => Outcome::Fault("did not terminate"),
     }
-    let words: Vec<u32> = code
-        .chunks(4)
-        .map(|c| u32::from_le_bytes(c.try_into().unwrap()))
-        .collect();
-    let mut d: [Option<f64>; 2] = [None, None];
-    let mut x9: Option<u64> = None;
-    let mut x1 = budget;
-    let mut w0: Option<u32> = None; // None: x0 is still the window
-    let mut w0_full = false;
-    let mut nzcv: Option<(bool, bool, bool, bool)> = None;
-    let mut pc = 0usize;
-    for _ in 0..10_000_000u32 {
-        let Some(&i) = words.get(pc) else {
-            return Outcome::Fault("pc outside code");
-        };
-        let (rd, rn, rm) = (i & 31, (i >> 5) & 31, (i >> 16) & 31);
-        if i & 0xFFC0_0000 == 0xFD40_0000 || i & 0xFFC0_0000 == 0xFD00_0000 {
-            // ldr / str Dt, [Xn, #imm12*8]
-            let slot = ((i >> 10) & 0xFFF) as usize;
-            if rn != 0 || rd > 1 {
-                return Outcome::Fault("memory access through another register");
-            }
-            if w0.is_some() {
-                return Outcome::Fault("window pointer destroyed");
-            }
-            if slot >= w.len() {
-                return Outcome::Fault("window access");
-            }
-            if i & 0x0040_0000 != 0 {
-                d[rd as usize] = Some(w[slot]);
-            } else {
-                let Some(v) = d[rd as usize] else {
-                    return Outcome::Undefined;
-                };
-                w[slot] = v;
-            }
-        } else if i & 0xFFE0_0C00 == 0x1E60_0800 {
-            // fmul / fdiv / fadd / fsub Dd, Dn, Dm
-            if rd > 1 || rn > 1 || rm > 1 {
-                return Outcome::Fault("float register outside d0/d1");
-            }
-            let (Some(a), Some(b)) = (d[rn as usize], d[rm as usize]) else {
-                return Outcome::Undefined;
-            };
-            d[rd as usize] = Some(match (i >> 12) & 0xF {
-                0 => a * b,
-                1 => a / b,
-                2 => a + b,
-                3 => a - b,
-                _ => return Outcome::Fault("undecodable instruction reached"),
-            });
-        } else if i & 0xFFE0_FC1F == 0x1E60_2000 {
-            // fcmp Dn, Dm
-            if rn > 1 || rm > 1 {
-                return Outcome::Fault("float register outside d0/d1");
-            }
-            let (Some(a), Some(b)) = (d[rn as usize], d[rm as usize]) else {
-                return Outcome::Undefined;
-            };
-            nzcv = Some(if a.is_nan() || b.is_nan() {
-                (false, false, true, true)
-            } else if a == b {
-                (false, true, true, false)
-            } else if a < b {
-                (true, false, false, false)
-            } else {
-                (false, false, true, false)
-            });
-        } else if i & 0xFF80_0000 == 0xD280_0000 || i & 0xFF80_0000 == 0xF280_0000 {
-            // movz / movk Xd, #imm16, lsl #(16*hw)
-            if rd != 9 {
-                return Outcome::Fault("wide move to another register");
-            }
-            let sh = 16 * ((i >> 21) & 3);
-            let imm = ((i >> 5) & 0xFFFF) as u64;
-            if i & 0x2000_0000 == 0 {
-                x9 = Some(imm << sh);
-            } else {
-                let Some(old) = x9 else {
-                    return Outcome::Fault("stale x9");
-                };
-                x9 = Some(old & !(0xFFFF << sh) | imm << sh);
-            }
-        } else if i & 0xFFFF_FC00 == 0x9E67_0000 {
-            // fmov Dd, Xn
-            if rn != 9 || rd > 1 {
-                return Outcome::Fault("fmov between other registers");
-            }
-            let Some(v) = x9 else {
-                return Outcome::Fault("stale x9");
-            };
-            d[rd as usize] = Some(f64::from_bits(v));
-            // A constant is consumed once; a second fmov without a fresh
-            // movz would be reading a value the unit rule forbids.
-            x9 = None;
-        } else if i == 0xF100_0421 {
-            // subs x1, x1, #1
-            let r = x1.wrapping_sub(1);
-            let v = (x1 as i64).checked_sub(1).is_none();
-            nzcv = Some(((r as i64) < 0, r == 0, x1 >= 1, v));
-            x1 = r;
-        } else if i & 0xFFC0_03FF == 0x7100_005F {
-            // cmp w2, #imm12
-            let imm = (i >> 10) & 0xFFF;
-            let r = entry.wrapping_sub(imm);
-            let v = (entry as i32).checked_sub(imm as i32).is_none();
-            nzcv = Some(((r as i32) < 0, r == 0, entry >= imm, v));
-        } else if i & 0xFFE0_0000 == 0x5280_0000 {
-            // movz Wd, #imm16
-            if rd != 0 {
-                return Outcome::Fault("move to another register");
-            }
-            w0 = Some((i >> 5) & 0xFFFF);
-            w0_full = false;
-        } else if i & 0xFFE0_0000 == 0x72A0_0000 {
-            // movk Wd, #imm16, lsl #16
-            if rd != 0 {
-                return Outcome::Fault("move to another register");
-            }
-            let Some(lo) = w0 else {
-                return Outcome::Fault("w0 built from the window pointer");
-            };
-            w0 = Some(lo & 0xFFFF | ((i >> 5) & 0xFFFF) << 16);
-            w0_full = true;
-        } else if i == 0xD65F_03C0 {
-            return match w0 {
-                Some(v) if w0_full => Outcome::Ret(Some(v)),
-                Some(_) => Outcome::Ret(None),
-                None => Outcome::Fault("returned the window pointer"),
-            };
-        } else if i & 0xFF00_0010 == 0x5400_0000 {
-            let Some((n, z, c, v)) = nzcv else {
-                return Outcome::Undefined;
-            };
-            let base = match (i >> 1) & 7 {
-                0 => z,
-                1 => c,
-                2 => n,
-                3 => v,
-                4 => c && !z,
-                5 => n == v,
-                6 => n == v && !z,
-                _ => true,
-            };
-            let taken = if i & 1 == 1 && i & 0xF != 0xF {
-                !base
-            } else {
-                base
-            };
-            if taken {
-                let t = pc as i64 + sext((i >> 5) & 0x7FFFF, 19);
-                if t < 0 || t as usize >= words.len() {
-                    return Outcome::Fault("jump outside code");
-                }
-                pc = t as usize;
-                continue;
-            }
-        } else if i & 0xFC00_0000 == 0x1400_0000 {
-            let t = pc as i64 + sext(i & 0x03FF_FFFF, 26);
-            if t < 0 || t as usize >= words.len() {
-                return Outcome::Fault("jump outside code");
-            }
-            pc = t as usize;
-            continue;
-        } else {
-            return Outcome::Fault("undecodable instruction reached");
-        }
-        pc += 1;
-    }
-    Outcome::Fault("did not terminate")
 }
 
 /// The emitter interface both architectures share.
