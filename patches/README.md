@@ -196,6 +196,7 @@ Numbers are medians from `crates/chidori-js/bench/bench.sh` on one machine;
 | 0187 | Op-budget overrides are scoped to the thread | Test fix |
 | 0188 | Native tier: machine-checked templates match the interpreter | Proof |
 | 0189 | GC tears down dead objects in batches | Performance (about −1%) |
+| 0190 | Code cache keeps inlined calls (load 50 → 12 ms) | Performance and correctness fix |
 
 Every patch passed the chidori-js, chidori-wasm and chidori test suites and
 the Test262 gate (no regressions) and renders the same output as Bun.

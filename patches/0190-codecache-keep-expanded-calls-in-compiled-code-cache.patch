@@ -1,0 +1,549 @@
+From a0fbf1c627939670c806e64dc264b2e8f80b4d88 Mon Sep 17 00:00:00 2001
+From: Claude <noreply@anthropic.com>
+Date: Mon, 21 Dec 2026 07:37:53 +0000
+Subject: [PATCH] codecache: keep expanded calls in compiled-code cache files
+
+A script read back from the on-disk code cache had no inline sites: the
+cache skipped RegProto::inlines (and inline_pos), so every InlineCall
+guard failed and each expanded call ran as an ordinary call. On the
+React console benchmark that made a run from the cache slower than a
+fresh compile (load+mount 121 ms vs 118 ms for a cold-start, full run
+about 1.48 s vs 1.26 s median), which cancelled out what the cache saves
+at load time.
+
+The cache now stores each inline site: its guard data, its exit
+information, and the function the copy came from, named by that
+function's index in the file. A function's index is fixed only once it
+has been written, and the caller can come first, so encode runs twice.
+The second pass uses the indices from the first and checks that the
+order did not change. On decode, each function reference records its
+slot by index. A site finds its function the first time its guard asks
+(InlineSite::callee); before that function has been read, no closure of
+it can exist. The guard's memory of what it last allowed through starts
+out empty. The format magic is bumped, so older files are recompiled.
+
+`run --compile-only <file>` with CHIDORI_CODE_CACHE=<dir> fills the
+cache without running the program, as a deploy step.
+
+Measured on the React benchmark (CPU time, 15 interleaved rounds,
+median):
+- load phase: 50 ms cold, 11.7 ms from the cache
+- load+mount: 146 ms cold, 109 ms from the cache (was 121 ms)
+- full run: 1.26-1.32 s cold, 1.23 s from the cache (was 1.48 s)
+Output is unchanged: mount 4c2fc255, edit 3b886822.
+
+Tests: a decoded script keeps every expanded call, each naming the same
+function as in a fresh compile; programs with expanded calls, including
+one whose guard declines and one that throws from inside a copy, behave
+and report stacks the same from the cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Claude-Session: https://claude.ai/code/session_01Xg1GT98s3qQE3dqejYy3vG
+---
+ crates/chidori-js/examples/run.rs     |  24 +++-
+ crates/chidori-js/src/codecache.rs    | 171 +++++++++++++++++++++++---
+ crates/chidori-js/src/exec.rs         |   4 +-
+ crates/chidori-js/src/inline.rs       |   1 +
+ crates/chidori-js/src/reg.rs          |  38 ++++--
+ crates/chidori-js/tests/code_cache.rs | 110 +++++++++++++++++
+ 6 files changed, 322 insertions(+), 26 deletions(-)
+
+diff --git a/crates/chidori-js/examples/run.rs b/crates/chidori-js/examples/run.rs
+index c6260a7..48a5e80 100644
+--- a/crates/chidori-js/examples/run.rs
++++ b/crates/chidori-js/examples/run.rs
+@@ -14,7 +14,25 @@ fn main() {
+     // CHIDORI_NO_HUGEPAGES=1 measures without it).
+     chidori_js::hugepage_malloc::start_with_hugepage_malloc();
+ 
+-    let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
++    // `run --compile-only <file>` with CHIDORI_CODE_CACHE=<dir>: fill the
++    // compiled-code cache for <file> without running it (a deploy step, so
++    // the first real run starts from bytecode).
++    let compile_only = std::env::args().nth(1).as_deref() == Some("--compile-only");
++    let file = std::env::args().nth(if compile_only { 2 } else { 1 }).unwrap();
++    let src = std::fs::read_to_string(file).unwrap();
++    if compile_only {
++        let Some(dir) = std::env::var_os("CHIDORI_CODE_CACHE") else {
++            eprintln!("--compile-only needs CHIDORI_CODE_CACHE=<dir>");
++            std::process::exit(2);
++        };
++        if let Err(err) =
++            chidori_js::codecache::compile_script_on_disk(&src, std::path::Path::new(&dir))
++        {
++            println!("ERROR: {err}");
++            std::process::exit(1);
++        }
++        return;
++    }
+     let mut e = Engine::new();
+     // CHIDORI_RUN_OP_BUDGET=<n> installs an op budget, as every production
+     // agent run has (the runtime's default is 5e9): budgeted execution
+@@ -31,7 +49,9 @@ fn main() {
+     if std::env::var("CHIDORI_NATIVE").is_ok_and(|v| v == "0") {
+         e.vm.native_enabled = false;
+     }
+-    // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
++    // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs:
++    // a later run of the same source with the same build loads the bytecode
++    // instead of compiling it.
+     let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
+         Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),
+         None => e.eval(&src),
+diff --git a/crates/chidori-js/src/codecache.rs b/crates/chidori-js/src/codecache.rs
+index d8a1727..447ca4f 100644
+--- a/crates/chidori-js/src/codecache.rs
++++ b/crates/chidori-js/src/codecache.rs
+@@ -21,7 +21,7 @@ use std::hash::Hasher;
+ use std::path::{Path, PathBuf};
+ use std::rc::Rc;
+ 
+-const MAGIC: &[u8; 8] = b"chdrjs\x00\x01";
++const MAGIC: &[u8; 8] = b"chdrjs\x00\x02";
+ const BUILD_ID: &str = env!("CHIDORI_JS_BUILD_ID");
+ /// Refuse absurd lengths in a file before allocating for them.
+ const MAX_LEN: u32 = 1 << 24;
+@@ -41,6 +41,9 @@ struct DecodeCtx {
+     /// stored as its index here.
+     table: Vec<u8>,
+     spans: Vec<(usize, usize)>,
++    /// Per function of the file: the reference read for it so far, if
++    /// any, for the expanded calls that name it ([`LazyCallee`]).
++    refs: RefCell<Vec<std::rc::Weak<FuncSlot>>>,
+ }
+ 
+ impl DecodeCtx {
+@@ -55,9 +58,115 @@ impl DecodeCtx {
+     }
+ }
+ 
++/// An encode in progress.
++struct EncodeCtx {
++    /// The function table so far.
++    table: Vec<Vec<u8>>,
++    /// Each function's index in the table, by address, as this pass
++    /// assigns them.
++    index: HashMap<usize, u32>,
++    /// The same, from the pass before (see [`encode`]): what an expanded
++    /// call names its function by, since the function may come after it.
++    known: HashMap<usize, u32>,
++}
++
+ thread_local! {
+-    /// The encode in progress on this thread: the function table so far.
+-    static ENCODE: RefCell<Option<Vec<Vec<u8>>>> = const { RefCell::new(None) };
++    /// The encode in progress on this thread.
++    static ENCODE: RefCell<Option<EncodeCtx>> = const { RefCell::new(None) };
++}
++
++/// The function an expanded call ([`crate::reg::InlineSite`]) read back
++/// from the cache was copied from: its index in the file. It is the
++/// function decoded for that index, found once the cache has read the
++/// reference to it (which is before any closure of it can be made).
++pub struct LazyCallee {
++    index: u32,
++    ctx: Rc<DecodeCtx>,
++}
++
++impl std::fmt::Debug for LazyCallee {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        write!(f, "LazyCallee({})", self.index)
++    }
++}
++
++impl LazyCallee {
++    pub(crate) fn resolve(&self) -> Option<Rc<FuncProto>> {
++        let slot = self.ctx.refs.borrow().get(self.index as usize)?.upgrade()?;
++        Some(FuncRef(slot).get().clone())
++    }
++}
++
++/// The cache form of a [`crate::reg::InlineSite`].
++#[derive(serde::Serialize)]
++struct InlineSiteOut<'a> {
++    callee: Option<u32>,
++    ups: &'a [(u32, u32)],
++    cell_ups: u32,
++    call_pos: u32,
++    exit: &'a Option<Box<crate::reg::InlineExitInfo>>,
++}
++
++#[derive(serde::Deserialize)]
++struct InlineSiteIn {
++    callee: Option<u32>,
++    ups: Box<[(u32, u32)]>,
++    cell_ups: u32,
++    call_pos: u32,
++    exit: Option<Box<crate::reg::InlineExitInfo>>,
++}
++
++impl serde::Serialize for crate::reg::InlineSite {
++    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
++        // A function the file does not hold (none, after a compile) is
++        // written as no function: the guard then never passes, and the
++        // call is taken, as before the expansion.
++        let callee = self.proto.get().and_then(|p| {
++            let at = Rc::as_ptr(p) as *const () as usize;
++            ENCODE.with(|st| st.borrow().as_ref()?.known.get(&at).copied())
++        });
++        InlineSiteOut {
++            callee,
++            ups: &self.ups,
++            cell_ups: u32::try_from(self.cell_ups).map_err(serde::ser::Error::custom)?,
++            call_pos: self.call_pos,
++            exit: &self.exit,
++        }
++        .serialize(s)
++    }
++}
++
++impl<'de> serde::Deserialize<'de> for crate::reg::InlineSite {
++    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
++        let w = <InlineSiteIn as serde::Deserialize>::deserialize(d)?;
++        if w.cell_ups as usize > w.ups.len() {
++            return Err(serde::de::Error::custom("inline site cell count out of range"));
++        }
++        let lazy = match w.callee {
++            Some(index) => {
++                let ctx = DECODE
++                    .with(|st| st.borrow().clone())
++                    .ok_or_else(|| serde::de::Error::custom("no decode in progress"))?;
++                if index as usize >= ctx.spans.len() {
++                    return Err(serde::de::Error::custom("inline callee out of range"));
++                }
++                Some(LazyCallee { index, ctx })
++            }
++            None => None,
++        };
++        Ok(crate::reg::InlineSite {
++            addr: 0,
++            proto: std::cell::OnceCell::new(),
++            lazy: RefCell::new(lazy),
++            ups: w.ups,
++            cell_ups: w.cell_ups as usize,
++            call_pos: w.call_pos,
++            seen: Default::default(),
++            seen_at: Default::default(),
++            seen_obj: Default::default(),
++            exit: w.exit,
++        })
++    }
+ }
+ 
+ /// A nested function inside a compiled script (`Const::Func`).
+@@ -287,10 +396,13 @@ impl serde::Serialize for FuncRef {
+     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+         // Children first, so a function's own index is known once it is done.
+         let bytes = wire_encode(self.get()).map_err(serde::ser::Error::custom)?;
++        let at = Rc::as_ptr(self.get()) as *const () as usize;
+         let index = ENCODE.with(|st| {
+-            st.borrow_mut().as_mut().map(|table| {
+-                table.push(bytes);
+-                table.len() - 1
++            st.borrow_mut().as_mut().map(|cx| {
++                cx.table.push(bytes);
++                let index = cx.table.len() - 1;
++                cx.index.entry(at).or_insert(index as u32);
++                index
+             })
+         });
+         let Some(index) = index else {
+@@ -315,12 +427,18 @@ impl<'de> serde::Deserialize<'de> for FuncRef {
+         let ctx = DECODE
+             .with(|st| st.borrow().clone())
+             .ok_or_else(|| serde::de::Error::custom("no decode in progress"))?;
+-        Ok(FuncRef(Rc::new(FuncSlot {
++        let slot = Rc::new(FuncSlot {
+             ready: std::cell::OnceCell::new(),
+-            pending: RefCell::new(Some((index, ctx))),
++            pending: RefCell::new(Some((index, ctx.clone()))),
+             head: Some(head),
+             closure_slots: std::cell::OnceCell::new(),
+-        })))
++        });
++        if let Some(r) = ctx.refs.borrow_mut().get_mut(index) {
++            if r.strong_count() == 0 {
++                *r = Rc::downgrade(&slot);
++            }
++        }
++        Ok(FuncRef(slot))
+     }
+ }
+ 
+@@ -503,12 +621,36 @@ fn cache_path(dir: &Path, src: &str) -> PathBuf {
+ ///
+ /// Layout after the header: the function count, each function's length,
+ /// then the functions back to back. The script itself is the last one.
++///
++/// An expanded call names the function it was copied from by that
++/// function's index, which may come after it in the table; so the table is
++/// made twice, the second time with the first time's indices (the order
++/// does not depend on them, which the second pass checks).
+ pub fn encode(proto: &FuncProto, src: &str) -> Result<Vec<u8>, String> {
+-    let prev = ENCODE.with(|st| st.replace(Some(Vec::new())));
+-    let root = wire_encode(proto);
+-    let table = ENCODE.with(|st| std::mem::replace(&mut *st.borrow_mut(), prev));
+-    let mut table = table.unwrap_or_default();
+-    table.push(root.map_err(|e| e.to_string())?);
++    let pass = |known: HashMap<usize, u32>| -> Result<EncodeCtx, String> {
++        let prev = ENCODE.with(|st| {
++            st.replace(Some(EncodeCtx {
++                table: Vec::new(),
++                index: HashMap::new(),
++                known,
++            }))
++        });
++        let root = wire_encode(proto);
++        let cx = ENCODE.with(|st| std::mem::replace(&mut *st.borrow_mut(), prev));
++        let mut cx = cx.ok_or("code cache: encode state lost")?;
++        cx.table.push(root.map_err(|e| e.to_string())?);
++        Ok(cx)
++    };
++    let first = pass(HashMap::new())?;
++    let table = if first.index.is_empty() {
++        first.table
++    } else {
++        let second = pass(first.index.clone())?;
++        if second.index != first.index || second.table.len() != first.table.len() {
++            return Err("code cache: function order differs between passes".into());
++        }
++        second.table
++    };
+ 
+     let mut body = Vec::with_capacity(table.iter().map(|f| f.len() + 4).sum::<usize>() + 4);
+     body.extend_from_slice(&(table.len() as u32).to_le_bytes());
+@@ -565,6 +707,7 @@ pub fn decode(bytes: &[u8], src: &str) -> Option<FuncProto> {
+         source_info: Rc::new(SourceInfo::new(Rc::from(src))),
+         strings: RefCell::new(HashMap::new()),
+         table: rest.to_vec(),
++        refs: RefCell::new(vec![std::rc::Weak::new(); spans.len()]),
+         spans,
+     });
+     ctx.function(count as usize - 1).ok()
+diff --git a/crates/chidori-js/src/exec.rs b/crates/chidori-js/src/exec.rs
+index e5bb139..f6fc69e 100644
+--- a/crates/chidori-js/src/exec.rs
++++ b/crates/chidori-js/src/exec.rs
+@@ -135,7 +135,7 @@ fn inline_guard_full(
+     caller: &Rc<BytecodeFunction>,
+     cells: &[Rc<RefCell<Value>>],
+ ) -> bool {
+-    let Some(proto) = site.proto.get() else {
++    let Some(proto) = site.callee() else {
+         return false;
+     };
+     let ok = Rc::ptr_eq(bf.proto.get(), proto)
+@@ -7974,7 +7974,7 @@ impl Vm {
+                 }
+             }
+             self.call_depth -= 1;
+-            if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
++            if let (Completion::Throw(e), Some(callee)) = (comp, s.callee()) {
+                 let at = (cpos != crate::reg::NO_POS).then_some(cpos);
+                 self.record_unwind_frame(e, callee, at);
+             }
+diff --git a/crates/chidori-js/src/inline.rs b/crates/chidori-js/src/inline.rs
+index 13bebc7..0555419 100644
+--- a/crates/chidori-js/src/inline.rs
++++ b/crates/chidori-js/src/inline.rs
+@@ -1686,6 +1686,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
+         inlines.push(InlineSite {
+             addr: cp.addr,
+             proto: std::cell::OnceCell::new(),
++            lazy: Default::default(),
+             cell_ups: ups.iter().filter(|u| u.1 & UP_CELL != 0).count(),
+             ups: ups.as_slice().into(),
+             call_pos: reg.pos[pc],
+diff --git a/crates/chidori-js/src/reg.rs b/crates/chidori-js/src/reg.rs
+index 74e8ef5..1f71067 100644
+--- a/crates/chidori-js/src/reg.rs
++++ b/crates/chidori-js/src/reg.rs
+@@ -235,28 +235,34 @@ pub struct RegProto {
+     /// Jump tables of the [`ROp::Switch`] ops, indexed by the op's `table`.
+     pub switches: Box<[SwitchTable]>,
+     /// The calls expanded in place by inline.rs, indexed by the `site` of
+-    /// their [`ROp::InlineCall`]. Not kept in the compiled-code cache: a
+-    /// program read back from it has none, and each `InlineCall` then always
+-    /// takes its call.
+-    #[serde(skip)]
++    /// their [`ROp::InlineCall`]. Kept in the compiled-code cache with each
++    /// site's function named by its place in the cache file
++    /// ([`crate::codecache::LazyCallee`]), so a program read back from it
++    /// runs its expanded calls as a fresh compile does.
+     pub inlines: Box<[InlineSite]>,
+     /// Where an op of an expanded body stands in the function it was copied
+     /// from: the [`RegProto::pos`] entry of such an op is
+     /// `INLINE_POS | k`, and entry `k` here is `(site, position in the
+     /// callee)` ([`NO_POS`] for none). A throw there reports the callee's
+     /// frame at that position, then this one at the call.
+-    #[serde(skip)]
+     pub inline_pos: Box<[(u32, u32)]>,
+ }
+ 
+-/// One call expanded in place ([`RegProto::inlines`]).
++/// One call expanded in place ([`RegProto::inlines`]). Its compiled-code
++/// cache form (`codecache.rs`) keeps what the copy was made from; the
++/// guard's memory of what it last let through starts empty.
+ #[derive(Debug)]
+ pub struct InlineSite {
+     /// The address of the function whose body was copied, while the unit
+     /// is being rewritten.
+     pub addr: usize,
+-    /// That function (set once the whole unit is rewritten).
++    /// That function (set once the whole unit is rewritten). Stored in the
++    /// compiled-code cache as the function's index in the file.
+     pub proto: std::cell::OnceCell<std::rc::Rc<crate::bytecode::FuncProto>>,
++    /// For a site read back from the compiled-code cache: the function
++    /// `proto` is to be, found the first time the guard asks
++    /// ([`InlineSite::callee`]), which then lets go of the cache file.
++    pub lazy: std::cell::RefCell<Option<crate::codecache::LazyCallee>>,
+     /// `(callee upvalue, caller upvalue)`: the captured variables the copy
+     /// reads through the caller's upvalue of the same variable. The guard
+     /// checks each pair holds the same cell. The first `cell_ups` pairs
+@@ -290,8 +296,24 @@ pub struct InlineSite {
+     pub exit: Option<Box<InlineExitInfo>>,
+ }
+ 
++impl InlineSite {
++    /// The function whose body was copied here, when it is known: always
++    /// after a compile; for a site read back from the compiled-code cache,
++    /// once the cache has read the function that holds it (until then no
++    /// closure of it can exist, so no guard can want it).
++    #[inline]
++    pub fn callee(&self) -> Option<&std::rc::Rc<crate::bytecode::FuncProto>> {
++        if let Some(p) = self.proto.get() {
++            return Some(p);
++        }
++        let p = self.lazy.borrow().as_ref()?.resolve()?;
++        *self.lazy.borrow_mut() = None;
++        Some(self.proto.get_or_init(|| p))
++    }
++}
++
+ /// How a copy's state becomes a frame of its callee ([`ROp::InlineExit`]).
+-#[derive(Debug)]
++#[derive(Debug, serde::Serialize, serde::Deserialize)]
+ pub struct InlineExitInfo {
+     /// Per callee register: the caller register holding it, tagged
+     /// [`TAKE`] when it is the copy's own (it moves into the frame) and
+diff --git a/crates/chidori-js/tests/code_cache.rs b/crates/chidori-js/tests/code_cache.rs
+index 70288d8..065be19 100644
+--- a/crates/chidori-js/tests/code_cache.rs
++++ b/crates/chidori-js/tests/code_cache.rs
+@@ -198,3 +198,113 @@ fn string_constants_are_deduplicated_in_long_tables() {
+     let v = e.eval(&src).unwrap();
+     assert_eq!(e.vm.to_string_lossy(&v), "2");
+ }
++
++/// Calls the compiler expands in place: small helpers called directly, a
++/// helper reading a captured variable, a callee that throws from inside
++/// the copy, and a binding reassigned so the guard turns the copy down.
++const INLINED: &str = r##"
++var out = [];
++function outer() {
++    var k = 3;
++    function add(a, b) { return a + b; }
++    function scale(x) { return x * k; }
++    function check(x) { if (x > 1e9) throw new RangeError("big " + x); return x; }
++    var acc = 0;
++    for (var i = 0; i < 200; i++) acc = check(add(acc, scale(i)) % 100003);
++    out.push(acc);
++    k = 5;
++    out.push(scale(7));
++    var f = function (x) { return x + 1; };
++    var s = 0;
++    for (var j = 0; j < 50; j++) { s = f(s); if (j === 20) f = function (x) { return x + 10; }; }
++    out.push(s);
++    try { check(2e9); } catch (e) { out.push(e.message); }
++    return out.join(",");
++}
++function thrower() {
++    function deep(x) { return x.missing.field; }
++    function mid(x) { return deep(x) + 1; }
++    var s = "";
++    for (var i = 0; i < 3; i++) {
++        try { mid(i < 2 ? { missing: { field: i } } : {}); } catch (e) { s = e.stack; }
++    }
++    return s;
++}
++"##;
++
++/// Every expanded call's function, as the const path to it from the root.
++fn inline_callees(root: &chidori_js::bytecode::FuncProto) -> Vec<(Vec<u32>, usize, Option<Vec<u32>>)> {
++    use chidori_js::bytecode::{Const, FuncProto};
++    use std::collections::HashMap;
++    fn paths(p: &FuncProto, at: &mut Vec<u32>, out: &mut HashMap<usize, Vec<u32>>) {
++        for (i, k) in p.consts.iter().enumerate() {
++            if let Const::Func(c) = k {
++                at.push(i as u32);
++                out.insert(Rc::as_ptr(c.get()) as usize, at.clone());
++                paths(c.get(), at, out);
++                at.pop();
++            }
++        }
++    }
++    let mut by_ptr = HashMap::new();
++    paths(root, &mut Vec::new(), &mut by_ptr);
++    let mut sites = Vec::new();
++    fn walk(
++        p: &FuncProto,
++        at: &mut Vec<u32>,
++        by_ptr: &HashMap<usize, Vec<u32>>,
++        sites: &mut Vec<(Vec<u32>, usize, Option<Vec<u32>>)>,
++    ) {
++        if let Some(reg) = &p.reg {
++            for (n, s) in reg.inlines.iter().enumerate() {
++                let callee = s
++                    .callee()
++                    .and_then(|c| by_ptr.get(&(Rc::as_ptr(c) as usize)).cloned());
++                sites.push((at.clone(), n, callee));
++            }
++        }
++        for (i, k) in p.consts.iter().enumerate() {
++            if let Const::Func(c) = k {
++                at.push(i as u32);
++                walk(c.get(), at, by_ptr, sites);
++                at.pop();
++            }
++        }
++    }
++    walk(root, &mut Vec::new(), &by_ptr, &mut sites);
++    sites
++}
++
++/// A script read back from the cache keeps its expanded calls, each
++/// naming the same function a fresh compile's does (a decoded program
++/// used to have none, and ran every such call as a call).
++#[test]
++fn a_decoded_script_keeps_its_expanded_calls() {
++    let src = format!("{INLINED}\nouter()");
++    let fresh = compile_script(&src).unwrap();
++    let cached = decode(&encode(&fresh, &src).unwrap(), &src).unwrap();
++    let want = inline_callees(&fresh);
++    assert!(
++        want.iter().filter(|s| s.2.is_some()).count() >= 3,
++        "the program expands calls: {want:?}"
++    );
++    assert_eq!(inline_callees(&cached), want);
++}
++
++#[test]
++fn expanded_calls_from_the_cache_behave_as_compiled() {
++    let src = format!("{INLINED}\nouter()");
++    let fresh = compile_script(&src).unwrap();
++    let cached = decode(&encode(&fresh, &src).unwrap(), &src).unwrap();
++    let expected = run(fresh);
++    assert!(expected.contains("big 2000000000"), "{expected}");
++    assert_eq!(run(cached), expected);
++
++    // A throw inside an expanded copy reports the callee's frames.
++    let src = format!("{INLINED}\nthrower()");
++    let fresh = compile_script(&src).unwrap();
++    let cached = decode(&encode(&fresh, &src).unwrap(), &src).unwrap();
++    let expected = run(fresh);
++    assert!(expected.contains("deep") && expected.contains("mid"), "{expected}");
++    assert_eq!(run(cached), expected);
++}
+-- 
+2.43.0
+
