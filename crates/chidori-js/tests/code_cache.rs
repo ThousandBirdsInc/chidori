@@ -198,3 +198,113 @@ fn string_constants_are_deduplicated_in_long_tables() {
     let v = e.eval(&src).unwrap();
     assert_eq!(e.vm.to_string_lossy(&v), "2");
 }
+
+/// Calls the compiler expands in place: small helpers called directly, a
+/// helper reading a captured variable, a callee that throws from inside
+/// the copy, and a binding reassigned so the guard turns the copy down.
+const INLINED: &str = r##"
+var out = [];
+function outer() {
+    var k = 3;
+    function add(a, b) { return a + b; }
+    function scale(x) { return x * k; }
+    function check(x) { if (x > 1e9) throw new RangeError("big " + x); return x; }
+    var acc = 0;
+    for (var i = 0; i < 200; i++) acc = check(add(acc, scale(i)) % 100003);
+    out.push(acc);
+    k = 5;
+    out.push(scale(7));
+    var f = function (x) { return x + 1; };
+    var s = 0;
+    for (var j = 0; j < 50; j++) { s = f(s); if (j === 20) f = function (x) { return x + 10; }; }
+    out.push(s);
+    try { check(2e9); } catch (e) { out.push(e.message); }
+    return out.join(",");
+}
+function thrower() {
+    function deep(x) { return x.missing.field; }
+    function mid(x) { return deep(x) + 1; }
+    var s = "";
+    for (var i = 0; i < 3; i++) {
+        try { mid(i < 2 ? { missing: { field: i } } : {}); } catch (e) { s = e.stack; }
+    }
+    return s;
+}
+"##;
+
+/// Every expanded call's function, as the const path to it from the root.
+fn inline_callees(root: &chidori_js::bytecode::FuncProto) -> Vec<(Vec<u32>, usize, Option<Vec<u32>>)> {
+    use chidori_js::bytecode::{Const, FuncProto};
+    use std::collections::HashMap;
+    fn paths(p: &FuncProto, at: &mut Vec<u32>, out: &mut HashMap<usize, Vec<u32>>) {
+        for (i, k) in p.consts.iter().enumerate() {
+            if let Const::Func(c) = k {
+                at.push(i as u32);
+                out.insert(Rc::as_ptr(c.get()) as usize, at.clone());
+                paths(c.get(), at, out);
+                at.pop();
+            }
+        }
+    }
+    let mut by_ptr = HashMap::new();
+    paths(root, &mut Vec::new(), &mut by_ptr);
+    let mut sites = Vec::new();
+    fn walk(
+        p: &FuncProto,
+        at: &mut Vec<u32>,
+        by_ptr: &HashMap<usize, Vec<u32>>,
+        sites: &mut Vec<(Vec<u32>, usize, Option<Vec<u32>>)>,
+    ) {
+        if let Some(reg) = &p.reg {
+            for (n, s) in reg.inlines.iter().enumerate() {
+                let callee = s
+                    .callee()
+                    .and_then(|c| by_ptr.get(&(Rc::as_ptr(c) as usize)).cloned());
+                sites.push((at.clone(), n, callee));
+            }
+        }
+        for (i, k) in p.consts.iter().enumerate() {
+            if let Const::Func(c) = k {
+                at.push(i as u32);
+                walk(c.get(), at, by_ptr, sites);
+                at.pop();
+            }
+        }
+    }
+    walk(root, &mut Vec::new(), &by_ptr, &mut sites);
+    sites
+}
+
+/// A script read back from the cache keeps its expanded calls, each
+/// naming the same function a fresh compile's does (a decoded program
+/// used to have none, and ran every such call as a call).
+#[test]
+fn a_decoded_script_keeps_its_expanded_calls() {
+    let src = format!("{INLINED}\nouter()");
+    let fresh = compile_script(&src).unwrap();
+    let cached = decode(&encode(&fresh, &src).unwrap(), &src).unwrap();
+    let want = inline_callees(&fresh);
+    assert!(
+        want.iter().filter(|s| s.2.is_some()).count() >= 3,
+        "the program expands calls: {want:?}"
+    );
+    assert_eq!(inline_callees(&cached), want);
+}
+
+#[test]
+fn expanded_calls_from_the_cache_behave_as_compiled() {
+    let src = format!("{INLINED}\nouter()");
+    let fresh = compile_script(&src).unwrap();
+    let cached = decode(&encode(&fresh, &src).unwrap(), &src).unwrap();
+    let expected = run(fresh);
+    assert!(expected.contains("big 2000000000"), "{expected}");
+    assert_eq!(run(cached), expected);
+
+    // A throw inside an expanded copy reports the callee's frames.
+    let src = format!("{INLINED}\nthrower()");
+    let fresh = compile_script(&src).unwrap();
+    let cached = decode(&encode(&fresh, &src).unwrap(), &src).unwrap();
+    let expected = run(fresh);
+    assert!(expected.contains("deep") && expected.contains("mid"), "{expected}");
+    assert_eq!(run(cached), expected);
+}

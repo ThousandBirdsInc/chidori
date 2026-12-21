@@ -235,28 +235,34 @@ pub struct RegProto {
     /// Jump tables of the [`ROp::Switch`] ops, indexed by the op's `table`.
     pub switches: Box<[SwitchTable]>,
     /// The calls expanded in place by inline.rs, indexed by the `site` of
-    /// their [`ROp::InlineCall`]. Not kept in the compiled-code cache: a
-    /// program read back from it has none, and each `InlineCall` then always
-    /// takes its call.
-    #[serde(skip)]
+    /// their [`ROp::InlineCall`]. Kept in the compiled-code cache with each
+    /// site's function named by its place in the cache file
+    /// ([`crate::codecache::LazyCallee`]), so a program read back from it
+    /// runs its expanded calls as a fresh compile does.
     pub inlines: Box<[InlineSite]>,
     /// Where an op of an expanded body stands in the function it was copied
     /// from: the [`RegProto::pos`] entry of such an op is
     /// `INLINE_POS | k`, and entry `k` here is `(site, position in the
     /// callee)` ([`NO_POS`] for none). A throw there reports the callee's
     /// frame at that position, then this one at the call.
-    #[serde(skip)]
     pub inline_pos: Box<[(u32, u32)]>,
 }
 
-/// One call expanded in place ([`RegProto::inlines`]).
+/// One call expanded in place ([`RegProto::inlines`]). Its compiled-code
+/// cache form (`codecache.rs`) keeps what the copy was made from; the
+/// guard's memory of what it last let through starts empty.
 #[derive(Debug)]
 pub struct InlineSite {
     /// The address of the function whose body was copied, while the unit
     /// is being rewritten.
     pub addr: usize,
-    /// That function (set once the whole unit is rewritten).
+    /// That function (set once the whole unit is rewritten). Stored in the
+    /// compiled-code cache as the function's index in the file.
     pub proto: std::cell::OnceCell<std::rc::Rc<crate::bytecode::FuncProto>>,
+    /// For a site read back from the compiled-code cache: the function
+    /// `proto` is to be, found the first time the guard asks
+    /// ([`InlineSite::callee`]), which then lets go of the cache file.
+    pub lazy: std::cell::RefCell<Option<crate::codecache::LazyCallee>>,
     /// `(callee upvalue, caller upvalue)`: the captured variables the copy
     /// reads through the caller's upvalue of the same variable. The guard
     /// checks each pair holds the same cell. The first `cell_ups` pairs
@@ -290,8 +296,24 @@ pub struct InlineSite {
     pub exit: Option<Box<InlineExitInfo>>,
 }
 
+impl InlineSite {
+    /// The function whose body was copied here, when it is known: always
+    /// after a compile; for a site read back from the compiled-code cache,
+    /// once the cache has read the function that holds it (until then no
+    /// closure of it can exist, so no guard can want it).
+    #[inline]
+    pub fn callee(&self) -> Option<&std::rc::Rc<crate::bytecode::FuncProto>> {
+        if let Some(p) = self.proto.get() {
+            return Some(p);
+        }
+        let p = self.lazy.borrow().as_ref()?.resolve()?;
+        *self.lazy.borrow_mut() = None;
+        Some(self.proto.get_or_init(|| p))
+    }
+}
+
 /// How a copy's state becomes a frame of its callee ([`ROp::InlineExit`]).
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct InlineExitInfo {
     /// Per callee register: the caller register holding it, tagged
     /// [`TAKE`] when it is the copy's own (it moves into the frame) and

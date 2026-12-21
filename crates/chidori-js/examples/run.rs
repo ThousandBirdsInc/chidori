@@ -14,7 +14,25 @@ fn main() {
     // CHIDORI_NO_HUGEPAGES=1 measures without it).
     chidori_js::hugepage_malloc::start_with_hugepage_malloc();
 
-    let src = std::fs::read_to_string(std::env::args().nth(1).unwrap()).unwrap();
+    // `run --compile-only <file>` with CHIDORI_CODE_CACHE=<dir>: fill the
+    // compiled-code cache for <file> without running it (a deploy step, so
+    // the first real run starts from bytecode).
+    let compile_only = std::env::args().nth(1).as_deref() == Some("--compile-only");
+    let file = std::env::args().nth(if compile_only { 2 } else { 1 }).unwrap();
+    let src = std::fs::read_to_string(file).unwrap();
+    if compile_only {
+        let Some(dir) = std::env::var_os("CHIDORI_CODE_CACHE") else {
+            eprintln!("--compile-only needs CHIDORI_CODE_CACHE=<dir>");
+            std::process::exit(2);
+        };
+        if let Err(err) =
+            chidori_js::codecache::compile_script_on_disk(&src, std::path::Path::new(&dir))
+        {
+            println!("ERROR: {err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let mut e = Engine::new();
     // CHIDORI_RUN_OP_BUDGET=<n> installs an op budget, as every production
     // agent run has (the runtime's default is 5e9): budgeted execution
@@ -31,7 +49,9 @@ fn main() {
     if std::env::var("CHIDORI_NATIVE").is_ok_and(|v| v == "0") {
         e.vm.native_enabled = false;
     }
-    // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs.
+    // CHIDORI_CODE_CACHE=<dir> keeps compiled scripts on disk between runs:
+    // a later run of the same source with the same build loads the bytecode
+    // instead of compiling it.
     let result = match std::env::var_os("CHIDORI_CODE_CACHE") {
         Some(dir) => e.eval_with_code_cache(&src, std::path::Path::new(&dir)),
         None => e.eval(&src),

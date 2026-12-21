@@ -1686,6 +1686,7 @@ fn rewrite_calls(f: &mut FuncProto, chain: &mut [Level], unit: &mut Unit) {
         inlines.push(InlineSite {
             addr: cp.addr,
             proto: std::cell::OnceCell::new(),
+            lazy: Default::default(),
             cell_ups: ups.iter().filter(|u| u.1 & UP_CELL != 0).count(),
             ups: ups.as_slice().into(),
             call_pos: reg.pos[pc],

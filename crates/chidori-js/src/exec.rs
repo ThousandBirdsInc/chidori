@@ -135,7 +135,7 @@ fn inline_guard_full(
     caller: &Rc<BytecodeFunction>,
     cells: &[Rc<RefCell<Value>>],
 ) -> bool {
-    let Some(proto) = site.proto.get() else {
+    let Some(proto) = site.callee() else {
         return false;
     };
     let ok = Rc::ptr_eq(bf.proto.get(), proto)
@@ -7974,7 +7974,7 @@ impl Vm {
                 }
             }
             self.call_depth -= 1;
-            if let (Completion::Throw(e), Some(callee)) = (comp, s.proto.get()) {
+            if let (Completion::Throw(e), Some(callee)) = (comp, s.callee()) {
                 let at = (cpos != crate::reg::NO_POS).then_some(cpos);
                 self.record_unwind_frame(e, callee, at);
             }

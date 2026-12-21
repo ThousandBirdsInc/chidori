@@ -21,7 +21,7 @@ use std::hash::Hasher;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
-const MAGIC: &[u8; 8] = b"chdrjs\x00\x01";
+const MAGIC: &[u8; 8] = b"chdrjs\x00\x02";
 const BUILD_ID: &str = env!("CHIDORI_JS_BUILD_ID");
 /// Refuse absurd lengths in a file before allocating for them.
 const MAX_LEN: u32 = 1 << 24;
@@ -41,6 +41,9 @@ struct DecodeCtx {
     /// stored as its index here.
     table: Vec<u8>,
     spans: Vec<(usize, usize)>,
+    /// Per function of the file: the reference read for it so far, if
+    /// any, for the expanded calls that name it ([`LazyCallee`]).
+    refs: RefCell<Vec<std::rc::Weak<FuncSlot>>>,
 }
 
 impl DecodeCtx {
@@ -55,9 +58,115 @@ impl DecodeCtx {
     }
 }
 
+/// An encode in progress.
+struct EncodeCtx {
+    /// The function table so far.
+    table: Vec<Vec<u8>>,
+    /// Each function's index in the table, by address, as this pass
+    /// assigns them.
+    index: HashMap<usize, u32>,
+    /// The same, from the pass before (see [`encode`]): what an expanded
+    /// call names its function by, since the function may come after it.
+    known: HashMap<usize, u32>,
+}
+
 thread_local! {
-    /// The encode in progress on this thread: the function table so far.
-    static ENCODE: RefCell<Option<Vec<Vec<u8>>>> = const { RefCell::new(None) };
+    /// The encode in progress on this thread.
+    static ENCODE: RefCell<Option<EncodeCtx>> = const { RefCell::new(None) };
+}
+
+/// The function an expanded call ([`crate::reg::InlineSite`]) read back
+/// from the cache was copied from: its index in the file. It is the
+/// function decoded for that index, found once the cache has read the
+/// reference to it (which is before any closure of it can be made).
+pub struct LazyCallee {
+    index: u32,
+    ctx: Rc<DecodeCtx>,
+}
+
+impl std::fmt::Debug for LazyCallee {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "LazyCallee({})", self.index)
+    }
+}
+
+impl LazyCallee {
+    pub(crate) fn resolve(&self) -> Option<Rc<FuncProto>> {
+        let slot = self.ctx.refs.borrow().get(self.index as usize)?.upgrade()?;
+        Some(FuncRef(slot).get().clone())
+    }
+}
+
+/// The cache form of a [`crate::reg::InlineSite`].
+#[derive(serde::Serialize)]
+struct InlineSiteOut<'a> {
+    callee: Option<u32>,
+    ups: &'a [(u32, u32)],
+    cell_ups: u32,
+    call_pos: u32,
+    exit: &'a Option<Box<crate::reg::InlineExitInfo>>,
+}
+
+#[derive(serde::Deserialize)]
+struct InlineSiteIn {
+    callee: Option<u32>,
+    ups: Box<[(u32, u32)]>,
+    cell_ups: u32,
+    call_pos: u32,
+    exit: Option<Box<crate::reg::InlineExitInfo>>,
+}
+
+impl serde::Serialize for crate::reg::InlineSite {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        // A function the file does not hold (none, after a compile) is
+        // written as no function: the guard then never passes, and the
+        // call is taken, as before the expansion.
+        let callee = self.proto.get().and_then(|p| {
+            let at = Rc::as_ptr(p) as *const () as usize;
+            ENCODE.with(|st| st.borrow().as_ref()?.known.get(&at).copied())
+        });
+        InlineSiteOut {
+            callee,
+            ups: &self.ups,
+            cell_ups: u32::try_from(self.cell_ups).map_err(serde::ser::Error::custom)?,
+            call_pos: self.call_pos,
+            exit: &self.exit,
+        }
+        .serialize(s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for crate::reg::InlineSite {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let w = <InlineSiteIn as serde::Deserialize>::deserialize(d)?;
+        if w.cell_ups as usize > w.ups.len() {
+            return Err(serde::de::Error::custom("inline site cell count out of range"));
+        }
+        let lazy = match w.callee {
+            Some(index) => {
+                let ctx = DECODE
+                    .with(|st| st.borrow().clone())
+                    .ok_or_else(|| serde::de::Error::custom("no decode in progress"))?;
+                if index as usize >= ctx.spans.len() {
+                    return Err(serde::de::Error::custom("inline callee out of range"));
+                }
+                Some(LazyCallee { index, ctx })
+            }
+            None => None,
+        };
+        Ok(crate::reg::InlineSite {
+            addr: 0,
+            proto: std::cell::OnceCell::new(),
+            lazy: RefCell::new(lazy),
+            ups: w.ups,
+            cell_ups: w.cell_ups as usize,
+            call_pos: w.call_pos,
+            seen: Default::default(),
+            seen_at: Default::default(),
+            seen_obj: Default::default(),
+            exit: w.exit,
+        })
+    }
 }
 
 /// A nested function inside a compiled script (`Const::Func`).
@@ -287,10 +396,13 @@ impl serde::Serialize for FuncRef {
     fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         // Children first, so a function's own index is known once it is done.
         let bytes = wire_encode(self.get()).map_err(serde::ser::Error::custom)?;
+        let at = Rc::as_ptr(self.get()) as *const () as usize;
         let index = ENCODE.with(|st| {
-            st.borrow_mut().as_mut().map(|table| {
-                table.push(bytes);
-                table.len() - 1
+            st.borrow_mut().as_mut().map(|cx| {
+                cx.table.push(bytes);
+                let index = cx.table.len() - 1;
+                cx.index.entry(at).or_insert(index as u32);
+                index
             })
         });
         let Some(index) = index else {
@@ -315,12 +427,18 @@ impl<'de> serde::Deserialize<'de> for FuncRef {
         let ctx = DECODE
             .with(|st| st.borrow().clone())
             .ok_or_else(|| serde::de::Error::custom("no decode in progress"))?;
-        Ok(FuncRef(Rc::new(FuncSlot {
+        let slot = Rc::new(FuncSlot {
             ready: std::cell::OnceCell::new(),
-            pending: RefCell::new(Some((index, ctx))),
+            pending: RefCell::new(Some((index, ctx.clone()))),
             head: Some(head),
             closure_slots: std::cell::OnceCell::new(),
-        })))
+        });
+        if let Some(r) = ctx.refs.borrow_mut().get_mut(index) {
+            if r.strong_count() == 0 {
+                *r = Rc::downgrade(&slot);
+            }
+        }
+        Ok(FuncRef(slot))
     }
 }
 
@@ -503,12 +621,36 @@ fn cache_path(dir: &Path, src: &str) -> PathBuf {
 ///
 /// Layout after the header: the function count, each function's length,
 /// then the functions back to back. The script itself is the last one.
+///
+/// An expanded call names the function it was copied from by that
+/// function's index, which may come after it in the table; so the table is
+/// made twice, the second time with the first time's indices (the order
+/// does not depend on them, which the second pass checks).
 pub fn encode(proto: &FuncProto, src: &str) -> Result<Vec<u8>, String> {
-    let prev = ENCODE.with(|st| st.replace(Some(Vec::new())));
-    let root = wire_encode(proto);
-    let table = ENCODE.with(|st| std::mem::replace(&mut *st.borrow_mut(), prev));
-    let mut table = table.unwrap_or_default();
-    table.push(root.map_err(|e| e.to_string())?);
+    let pass = |known: HashMap<usize, u32>| -> Result<EncodeCtx, String> {
+        let prev = ENCODE.with(|st| {
+            st.replace(Some(EncodeCtx {
+                table: Vec::new(),
+                index: HashMap::new(),
+                known,
+            }))
+        });
+        let root = wire_encode(proto);
+        let cx = ENCODE.with(|st| std::mem::replace(&mut *st.borrow_mut(), prev));
+        let mut cx = cx.ok_or("code cache: encode state lost")?;
+        cx.table.push(root.map_err(|e| e.to_string())?);
+        Ok(cx)
+    };
+    let first = pass(HashMap::new())?;
+    let table = if first.index.is_empty() {
+        first.table
+    } else {
+        let second = pass(first.index.clone())?;
+        if second.index != first.index || second.table.len() != first.table.len() {
+            return Err("code cache: function order differs between passes".into());
+        }
+        second.table
+    };
 
     let mut body = Vec::with_capacity(table.iter().map(|f| f.len() + 4).sum::<usize>() + 4);
     body.extend_from_slice(&(table.len() as u32).to_le_bytes());
@@ -565,6 +707,7 @@ pub fn decode(bytes: &[u8], src: &str) -> Option<FuncProto> {
         source_info: Rc::new(SourceInfo::new(Rc::from(src))),
         strings: RefCell::new(HashMap::new()),
         table: rest.to_vec(),
+        refs: RefCell::new(vec![std::rc::Weak::new(); spans.len()]),
         spans,
     });
     ctx.function(count as usize - 1).ok()
