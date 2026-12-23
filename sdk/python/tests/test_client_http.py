@@ -191,5 +191,95 @@ class StreamParserTests(unittest.TestCase):
         self.assertEqual(events[3]["status"], "completed")
 
 
+class _SessionRoutesHandler(http.server.BaseHTTPRequestHandler):
+    """Answers by path like the server does for one finished session, cut
+    down to the fields the client reads: `GET /sessions/{id}` carries `input`
+    but no call log, and `GET /sessions/{id}/checkpoint` carries the call log
+    and manifest but no `input`. Records the body of every POST."""
+
+    view = {
+        "id": "s-1",
+        "run_id": "r-1",
+        "status": "completed",
+        "input": {"question": "q"},
+        "output": {"answer": "a"},
+        "error": None,
+        "call_count": 1,
+    }
+    checkpoint = {
+        "id": "s-1",
+        "run_id": "r-1",
+        "status": "completed",
+        "call_log": [{
+            "seq": 1,
+            "function": "prompt",
+            "args": {"text": "Q: q"},
+            "result": "a",
+            "duration_ms": 3,
+            "timestamp": "2026-01-01T00:00:00Z",
+        }],
+        "snapshot_manifest": {"run_id": "r-1", "call_log_len": 1},
+    }
+    posted: list[dict] = []
+
+    def _send(self, status: int, payload: dict) -> None:
+        body = json.dumps(payload).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self) -> None:  # noqa: N802 - stdlib naming
+        if self.path == "/sessions/s-1":
+            self._send(200, self.view)
+        elif self.path == "/sessions/s-1/checkpoint":
+            self._send(200, self.checkpoint)
+        else:
+            self._send(404, {"error": "Session not found"})
+
+    def do_POST(self) -> None:  # noqa: N802 - stdlib naming
+        length = int(self.headers["Content-Length"])
+        _SessionRoutesHandler.posted.append(json.loads(self.rfile.read(length)))
+        self._send(201, {"id": "s-2", "status": "completed", "output": {"answer": "a"}})
+
+    def log_message(self, *args: object) -> None:
+        pass
+
+
+class GetCheckpointTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.server = http.server.HTTPServer(("127.0.0.1", 0), _SessionRoutesHandler)
+        threading.Thread(target=cls.server.serve_forever, daemon=True).start()
+        port = cls.server.server_address[1]
+        cls.client = AgentClient(f"http://127.0.0.1:{port}", retries=0, timeout_seconds=5)
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        cls.server.shutdown()
+        cls.server.server_close()
+
+    def setUp(self) -> None:
+        _SessionRoutesHandler.posted = []
+
+    def test_get_checkpoint_by_id_keeps_the_session_input(self) -> None:
+        checkpoint = self.client.get_checkpoint("s-1")
+        self.assertEqual(checkpoint.session_id, "s-1")
+        self.assertEqual(checkpoint.input, {"question": "q"})
+        self.assertEqual(checkpoint.call_log, _SessionRoutesHandler.checkpoint["call_log"])
+        self.assertEqual(
+            checkpoint.snapshot_manifest,
+            _SessionRoutesHandler.checkpoint["snapshot_manifest"],
+        )
+
+    def test_replay_of_checkpoint_fetched_by_id_sends_the_original_input(self) -> None:
+        self.client.replay(self.client.get_checkpoint("s-1"))
+        self.assertEqual(len(_SessionRoutesHandler.posted), 1)
+        body = _SessionRoutesHandler.posted[0]
+        self.assertEqual(body["input"], {"question": "q"})
+        self.assertEqual(body["replay_from"], _SessionRoutesHandler.checkpoint["call_log"])
+
+
 if __name__ == "__main__":
     unittest.main()

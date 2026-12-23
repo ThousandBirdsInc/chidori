@@ -341,6 +341,7 @@ class SessionApiTests(_MockLlmTestCase):
         session = self.client.run({"question": "checkpoint me"})
         checkpoint = self.client.get_checkpoint(session.id)
         self.assertEqual(checkpoint.session_id, session.id)
+        self.assertEqual(checkpoint.input, {"question": "checkpoint me"})
         self.assertGreaterEqual(len(checkpoint.call_log), 1)
         self.assertEqual(checkpoint.call_log[0]["function"], "prompt")
 
