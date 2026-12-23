@@ -455,13 +455,8 @@ class AgentClient:
         the id (e.g. after a server restart where the local Session handle
         is gone).
         """
-        data = self._get(f"/sessions/{session_id}/checkpoint")
-        return Checkpoint(
-            session_id=session_id,
-            input=data.get("input", {}),
-            call_log=data.get("call_log", []),
-            snapshot_manifest=data.get("snapshot_manifest"),
-        )
+        # The checkpoint route returns no `input`; the session view has it.
+        return self.get_session(session_id).checkpoint()
 
     def get_snapshot_manifest(self, session_id: str) -> dict:
         """Fetch runtime snapshot manifest metadata for a session.
